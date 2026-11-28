@@ -21,15 +21,20 @@
 //! CPU-heavy ONNX work can still move to the blocking pool on the multi-thread runtime
 //! built by [`crate::runtime::executor`], which is what `main` uses.
 
+use std::collections::HashMap;
+use std::convert::Infallible;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use axum::Router;
-use axum::extract::Request;
+use axum::body::Bytes;
+use axum::extract::{Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
+use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
 use rmcp::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, Implementation, InitializeRequestParams,
@@ -43,6 +48,9 @@ use rmcp::transport::streamable_http_server::{
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::mpsc;
+use tokio_stream::StreamExt;
+use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use super::server::{ClientInfo, McpServer, SERVER_NAME, advertised_tools};
 use crate::error::{Error, Result};
@@ -216,6 +224,30 @@ impl HttpServer {
             )
         })
     }
+
+    /// Handle one raw JSON-RPC frame for the legacy SSE transport.
+    async fn handle_jsonrpc(&self, request: &Value) -> Option<Value> {
+        let mut store = self.store.lock().await;
+        let mut server = McpServer::new(
+            &mut store,
+            self.project_id,
+            &self.project_name,
+            &self.project_external_id,
+            &self.permalink,
+            &self.vault,
+        )
+        .with_read_only(self.read_only);
+        if let Some(provider) = &self.provider {
+            server = server.with_provider(Arc::clone(provider));
+        }
+        if let Some(reranker) = &self.reranker {
+            server = server
+                .with_reranker(Arc::clone(reranker))
+                .with_reranker_candidates(self.reranker_candidates)
+                .with_reranker_max_document_chars(self.reranker_max_document_chars);
+        }
+        server.handle(request).await
+    }
 }
 
 /// One MCP session, as `rmcp` drives it.
@@ -340,6 +372,116 @@ pub async fn serve_on(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
     serve_on_guarded(server, listener, path, HostAllowlist::default(), shutdown).await
+}
+
+struct SseState {
+    backend: Arc<HttpServer>,
+    sessions: StdMutex<HashMap<String, mpsc::UnboundedSender<Value>>>,
+}
+
+async fn sse_connect(
+    State(state): State<Arc<SseState>>,
+) -> Sse<impl tokio_stream::Stream<Item = std::result::Result<Event, Infallible>>> {
+    let id = uuid::Uuid::now_v7().to_string();
+    let (sender, receiver) = mpsc::unbounded_channel();
+    {
+        let mut sessions = state
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        sessions.insert(id.clone(), sender);
+    }
+    let endpoint = Event::default()
+        .event("endpoint")
+        .data(format!("/messages/?session_id={id}"));
+    let messages = UnboundedReceiverStream::new(receiver).map(|value| {
+        Ok::<_, Infallible>(
+            Event::default()
+                .event("message")
+                .data(serde_json::to_string(&value).unwrap_or_default()),
+        )
+    });
+    Sse::new(tokio_stream::iter([Ok(endpoint)]).chain(messages))
+}
+
+async fn sse_messages(
+    State(state): State<Arc<SseState>>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let Some(id) = query.get("session_id") else {
+        return (StatusCode::BAD_REQUEST, "missing session_id").into_response();
+    };
+    let Ok(request) = serde_json::from_slice::<Value>(&body) else {
+        return (StatusCode::BAD_REQUEST, "invalid JSON-RPC").into_response();
+    };
+    let sender = state
+        .sessions
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(id)
+        .cloned();
+    let Some(sender) = sender else {
+        return (StatusCode::NOT_FOUND, "unknown session").into_response();
+    };
+    let Some(response) = state.backend.handle_jsonrpc(&request).await else {
+        return StatusCode::ACCEPTED.into_response();
+    };
+    if sender.send(response).is_err() {
+        state
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id);
+        return (StatusCode::GONE, "session closed").into_response();
+    }
+    StatusCode::ACCEPTED.into_response()
+}
+
+/// Serve the legacy SSE transport (`GET /sse`, `POST /messages/`).
+///
+/// The endpoint event names the message URL; JSON-RPC responses are delivered on
+/// the SSE stream, matching the MCP SSE transport older clients expect.
+pub async fn serve_sse_on_guarded(
+    server: HttpServer,
+    listener: TcpListener,
+    allow: HostAllowlist,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<()> {
+    let addr = listener.local_addr()?;
+    let loopback = addr.ip().is_loopback();
+    tracing::info!(%addr, loopback, "mcp sse transport listening");
+    if !loopback {
+        tracing::warn!(
+            %addr,
+            "mcp sse is bound beyond loopback without authentication; anyone who can \
+             reach this address can call every tool"
+        );
+    }
+    let state = Arc::new(SseState {
+        backend: Arc::new(server),
+        sessions: StdMutex::new(HashMap::new()),
+    });
+    let mut router = Router::new()
+        .route("/sse", get(sse_connect))
+        .route("/messages", post(sse_messages))
+        .route("/messages/", post(sse_messages))
+        .with_state(state);
+    let guard = (loopback || !allow.is_empty()).then(|| {
+        HostGuard::new(addr.to_string())
+            .with_allowed_hosts(allow.hosts)
+            .with_allowed_origins(allow.origins)
+    });
+    if let Some(guard) = guard {
+        router = router.layer(middleware::from_fn(move |request: Request, next: Next| {
+            let guard = guard.clone();
+            async move { enforce_host_guard(guard, request, next).await }
+        }));
+    }
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown)
+        .await?;
+    Ok(())
 }
 
 /// Extra `Host`/`Origin` values a reverse proxy needs, beyond the bound address.

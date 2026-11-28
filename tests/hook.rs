@@ -10,6 +10,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use auto_memory::hooks::envelope::envelope_from_json;
 use auto_memory::hooks::settings::Settings;
 use auto_memory::hooks::{Harness, build_session_brief};
 use auto_memory::indexing::{RebuildOptions, rebuild_vault};
@@ -202,6 +203,10 @@ fn run_hook(args: &[&str], stdin: &str, home: &Path) -> (i32, String, String) {
         .args(args)
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env(
+            "AUTO_MEMORY_CONFIG_DIR",
+            home.join(".config").join("auto-memory"),
+        )
         // `DSH_HOME` would otherwise point the DeepSeek loader at the developer's
         // real `~/.dsh`, the same leak the `HOME` redirect exists to prevent.
         .env("DSH_HOME", home.join(".dsh"))
@@ -541,6 +546,265 @@ fn cli_hook_survives_an_unusable_user_config() {
         stderr.contains("unusable config"),
         "the hook must say why it ignored the file: {stderr}"
     );
+}
+
+/// `session-start` captures a SPEC-55 envelope by default, before it resolves a
+/// project. The file is named by a UUIDv7 and carries the bounded lifecycle
+/// metadata, not the brief.
+#[test]
+fn cli_session_start_captures_a_lifecycle_envelope() {
+    let (scratch, index) = file_index("hook-wal-capture");
+    let home = scratch.join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    let stdin = format!(
+        r#"{{"hook_event_name":"SessionStart","cwd":"{}","session_id":"s-wal","source":"compact","model":"gpt-5"}}"#,
+        scratch.path().display()
+    );
+    let (code, stdout, stderr) = run_hook(
+        &[
+            "hook",
+            "session-start",
+            "--harness",
+            "codex",
+            "--index",
+            index.to_str().expect("utf8"),
+            "--project",
+            "oracle",
+        ],
+        &stdin,
+        &home,
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("**Project:** oracle"), "{stdout}");
+
+    let inbox = home.join(".config/auto-memory/inbox");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&inbox)
+        .expect("inbox")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    files.sort();
+    assert_eq!(files.len(), 1, "{files:?}");
+    let text = std::fs::read_to_string(&files[0]).expect("read envelope");
+    let envelope = envelope_from_json(&text).expect("parse envelope");
+    assert_eq!(envelope.source, "codex");
+    assert_eq!(envelope.event, "session_started");
+    assert_eq!(envelope.source_session_id, "s-wal");
+    assert_eq!(envelope.project_hint, "oracle");
+    assert_eq!(envelope.payload["trigger"], "compact");
+    assert_eq!(envelope.payload["model"], "gpt-5");
+}
+
+/// Claude's `PreCompact` output is delivered to the model, so it writes an
+/// extractive checkpoint note as well as capturing the event.
+#[test]
+fn cli_pre_compact_claude_writes_an_extractive_checkpoint() {
+    let (scratch, index) = file_index("hook-claude-checkpoint");
+    let home = scratch.join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    let transcript = scratch.join("transcript.jsonl");
+    std::fs::write(
+        &transcript,
+        [
+            r#"{"type":"user","message":{"role":"user","content":"Implement the hook WAL"}}"#,
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"working on it"}]}}"#,
+            r#"{"type":"user","message":{"role":"user","content":"also add status"}}"#,
+        ]
+        .join("\n"),
+    )
+    .expect("transcript");
+    let stdin = format!(
+        r#"{{"hook_event_name":"PreCompact","cwd":"{}","session_id":"claude-wal","trigger":"manual","transcript_path":"{}"}}"#,
+        scratch.path().display(),
+        transcript.display()
+    );
+    let (code, stdout, stderr) = run_hook(
+        &[
+            "hook",
+            "pre-compact",
+            "--harness",
+            "claude",
+            "--index",
+            index.to_str().expect("utf8"),
+            "--project",
+            "oracle",
+        ],
+        &stdin,
+        &home,
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.is_empty(), "PreCompact prints nothing: {stdout}");
+
+    let mut notes: Vec<PathBuf> = walkdir::WalkDir::new(scratch.join("vault/sessions"))
+        .into_iter()
+        .filter_map(Result::ok)
+        .map(|entry| entry.into_path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "md"))
+        .collect();
+    notes.sort();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let note = std::fs::read_to_string(&notes[0]).expect("read note");
+    assert!(note.contains("type: session"), "{note}");
+    assert!(note.contains("claude_session_id: claude-wal"), "{note}");
+    assert!(note.contains("capture: extractive"), "{note}");
+    assert!(
+        note.contains("Opening request: Implement the hook WAL"),
+        "{note}"
+    );
+    assert!(
+        note.contains("session") && note.contains("auto-capture"),
+        "{note}"
+    );
+}
+
+/// Flush archives valid envelopes once, leaves corrupt trace visible, and
+/// records the last flush time.
+#[test]
+fn cli_flush_archives_once_and_keeps_invalid_trace() {
+    let (scratch, index) = file_index("hook-flush");
+    let home = scratch.join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    let stdin = format!(
+        r#"{{"hook_event_name":"SessionStart","cwd":"{}","session_id":"s-flush","source":"startup"}}"#,
+        scratch.path().display()
+    );
+    let (code, _stdout, stderr) = run_hook(
+        &[
+            "hook",
+            "session-start",
+            "--harness",
+            "codex",
+            "--index",
+            index.to_str().expect("utf8"),
+            "--project",
+            "oracle",
+        ],
+        &stdin,
+        &home,
+    );
+    assert_eq!(code, 0, "{stderr}");
+
+    let inbox = home.join(".config/auto-memory/inbox");
+    std::fs::write(inbox.join("broken.json"), "{not json").expect("broken envelope");
+
+    let (code, stdout, stderr) = run_hook(&["hook", "flush"], "", &home);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stdout.contains(
+            "swept 2 envelope(s): 1 archived, 0 duplicate(s), 0 pending, 1 invalid, 0 pruned"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        std::fs::read_to_string(inbox.join(".last-flush"))
+            .expect("last flush")
+            .contains('T')
+    );
+    assert!(inbox.join("broken.json").exists(), "corrupt trace stays");
+    assert_eq!(
+        std::fs::read_dir(inbox.join("processed"))
+            .expect("processed")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+            .count(),
+        1
+    );
+
+    let (code, stdout, _stderr) = run_hook(&["hook", "flush"], "", &home);
+    assert_eq!(code, 0);
+    assert!(
+        stdout.contains(
+            "swept 1 envelope(s): 0 archived, 0 duplicate(s), 0 pending, 1 invalid, 0 pruned"
+        ),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn cli_stop_is_a_json_noop() {
+    let home = tempfile::tempdir().expect("home");
+    let (code, stdout, _stderr) =
+        run_hook(&["hook", "stop", "--harness", "codex"], "", home.path());
+    assert_eq!(code, 0);
+    assert_eq!(stdout.trim(), r#"{"continue":true}"#);
+}
+
+#[test]
+fn cli_status_reports_inbox_and_mapping() {
+    let (scratch, index) = file_index("hook-status");
+    let home = scratch.join("home");
+    std::fs::create_dir_all(home.join(".codex")).expect("codex dir");
+    std::fs::write(
+        home.join(".codex/basic-memory.json"),
+        r#"{"basicMemory":{"primaryProject":"oracle","captureEvents":false}}"#,
+    )
+    .expect("mapping");
+    let (code, stdout, stderr) = run_hook(
+        &[
+            "hook",
+            "status",
+            "--harness",
+            "codex",
+            "--index",
+            index.to_str().expect("utf8"),
+            "--project-dir",
+            scratch.path().to_str().expect("utf8"),
+        ],
+        "",
+        &home,
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("pending envelopes: 0"), "{stdout}");
+    assert!(stdout.contains("settings (codex,"), "{stdout}");
+    assert!(stdout.contains("primary project: oracle"), "{stdout}");
+    assert!(stdout.contains("capture events: off"), "{stdout}");
+    assert!(stdout.contains("auto-memory version:"), "{stdout}");
+}
+
+#[test]
+fn cli_install_and_remove_preserve_user_hooks() {
+    let home = tempfile::tempdir().expect("home");
+    let settings = home.path().join(".claude/settings.json");
+    std::fs::create_dir_all(settings.parent().expect("parent")).expect("claude dir");
+    std::fs::write(
+        &settings,
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"user-hook"}]}]},"permissions":{}}"#,
+    )
+    .expect("settings");
+
+    let (code, stdout, stderr) =
+        run_hook(&["hook", "install", "--harness", "claude"], "", home.path());
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("installed claude hooks"), "{stdout}");
+    let text = std::fs::read_to_string(&settings).expect("read settings");
+    let data: serde_json::Value = serde_json::from_str(&text).expect("json");
+    let session_start = data["hooks"]["SessionStart"].as_array().expect("groups");
+    assert_eq!(session_start.len(), 2, "{text}");
+    assert_eq!(session_start[0]["hooks"][0]["command"], "user-hook");
+    assert!(
+        session_start[1]["hooks"][0]["command"]
+            .as_str()
+            .is_some_and(|command| command.contains("hook session-start --harness claude")),
+        "{text}"
+    );
+    assert!(text.contains("\"PreCompact\""), "{text}");
+    assert!(
+        text.contains("\"permissions\""),
+        "user config survives: {text}"
+    );
+
+    let (code, stdout, stderr) =
+        run_hook(&["hook", "remove", "--harness", "claude"], "", home.path());
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("removed claude hooks"), "{stdout}");
+    let text = std::fs::read_to_string(&settings).expect("read settings");
+    let data: serde_json::Value = serde_json::from_str(&text).expect("json");
+    let session_start = data["hooks"]["SessionStart"].as_array().expect("groups");
+    assert_eq!(session_start.len(), 1, "{text}");
+    assert_eq!(session_start[0]["hooks"][0]["command"], "user-hook");
+    assert!(data["hooks"].get("PreCompact").is_none(), "{text}");
+    assert!(text.contains("\"permissions\""), "{text}");
 }
 
 /// The first-run nudge names the projects the index actually has, so the user learns the

@@ -404,7 +404,7 @@ args = ["mcp", "--vault", "/home/me/vault",
 $BIN mcp --vault "$VAULT" --index "$INDEX" --project "$PROJECT" --read-only
 ```
 
-`--read-only` 会把 6 个写工具从 `tools/list` 里隐藏（20 → 14 个），
+`--read-only` 会把 6 个写工具从 `tools/list` 里隐藏（26 → 20 个），
 调用它们返回错误帧：
 
 ```json
@@ -485,7 +485,7 @@ checksum: unknown
 
 ---
 
-## 8. 工具速查表（20 个）
+## 8. 工具速查表（26 个）
 
 | 分组 | 工具 |
 |---|---|
@@ -494,6 +494,7 @@ checksum: unknown
 | 图 | `build_context` |
 | 目录 | `list_directory` |
 | 活动 | `recent_activity` |
+| POSIX 读 | `cat` `grep` `ls` `find` `tail` `man` |
 | 项目 | `list_memory_projects` `create_memory_project` `delete_project` |
 | Schema | `schema_validate` `schema_infer` `schema_diff` |
 | 诊断 | `auto_memory_diagnostics` |
@@ -550,15 +551,18 @@ $BIN reindex --vault "$VAULT" --index "$INDEX" --project "$PROJECT" --full --emb
 
 ---
 
-## 11. 与参考实现（0.23.2）的差异摘要
+## 11. 与参考实现（0.24.1 本地面）的差异摘要
 
 - 无 Web UI / 云同步 / 账号 / `list_workspaces` / 远程 MCP；
 - 索引**从不改写 vault**：参考实现会给缺 frontmatter 的文件注入
   `title`/`type`/`permalink`，这里由编辑器（Obsidian）负责文件内容；
 - `read_content` 原样返回图片字节（参考实现会经 Pillow 重编码）；
 - `--read-only` 是本端口新增的开关（参考实现没有）；
-- 向量用 BLOB 列 + Rust 打分，不用 `sqlite-vec` 的 `vec0` 虚表（结果等价）；
+- 向量用内置 sqlite-vec 的 `vec0` 虚表，和参考实现同款 KNN；
 - CLI 的 `--title` / `--permalink` 是带值参数，参考实现是开关；
-- 不移植参考 CLI 的 `bm inspect` 检索诊断。
+- `inspect chunks/query` 提供本地检索诊断，freshness 证据比参考实现简化。
 
+0.24.0 带来的行为改动用 `docs/alignment-0.24.md` 记录：块按标题和大小预算切（#1335）、
+块键内容寻址（#1691）、非 mapping 的 frontmatter 块照常索引（#1451）、删除目标时入链保留为
+未解析（#1344）、重排按 8 个一批打分（#1555）、只有带标点的那个词被引号包住（#1657）。
 完整清单见 `docs/usage.md` §8，逐条证据见 `docs/reference.md`。

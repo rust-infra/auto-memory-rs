@@ -109,7 +109,7 @@ found by re-reading all 161 numbered entries against the code, and are now imple
 | #1537 | An editor's scratch copy (`#note.md#`, `.#note.md`, `.swp`) is not a note. |
 | #1539 | An escaped hash in `.bmignore` is a pattern, not a comment. |
 | #1657 | `IT-644 cacheability` quotes only the punctuated word and requires every word, instead of becoming one exact phrase. |
-| #1691 | A chunk key is content-addressed (`type:source_hash:index`), so an edit re-embeds only the text it changed. The owning search row travels in a new `row_key` column: `type:id` beside a hash can no longer encode a row id. A database written before the change is upgraded in place, backfilling `row_key` from the old `type:id:index` key, so nothing is re-embedded by the migration. |
+| #1691 | A chunk key is content-addressed (`type:source_hash:index`), so an edit re-embeds only the text it changed. The owning search row travels in a new `row_key` column: `type:id` beside a hash can no longer encode a row id. A v1 database is upgraded in place, backfilling `row_key` from the old `type:id:index` key, so nothing is re-embedded by the migration. |
 | #1555 | The ONNX reranker scores candidates eight at a time, which bounds the arena without changing a score. |
 
 ### Gaps that remain open
@@ -117,7 +117,7 @@ found by re-reading all 161 numbered entries against the code, and are now imple
 | Upstream | What is missing |
 |---|---|
 | #1335 | Done. Entity-body chunks split on headings and the size budget instead of one per bullet; an oversized section breaks at line boundaries. The 0.23.2 capture holds vectors for the per-bullet texts, so `tests/golden/vector/embeddings-0.24.json` was captured from the local ONNX runtime (`examples/capture_vectors.rs`). That capture is not self-certified: for the 33 chunk texts both captures cover, the two agree to 4.24e-04 per component and 0.99999963 cosine, inside the 5e-4 / 1e-5 the runtime test pins against the reference. Observation and relation chunk texts are unchanged, so `vector_golden` still compares them against the 0.23.2 corpus exactly — the reference remains an independent oracle there. Entity-body rankings could not be replayed (the recordings name documents that no longer exist); they are now derived in-test from the capture, which checks scoring, threshold, aggregation and ordering without re-recording anything. |
-| #1788 | Chunk metadata updates are written per row rather than in one set-based statement. |
+| #1788 | Done. Incoming chunks are staged in a temp table, then written to `search_vector_chunks` and `search_vector_embeddings` with set-based `INSERT ... SELECT` statements. |
 
 ### Upstream items that do not arise in this design
 
@@ -135,10 +135,11 @@ by construction rather than by implementing the fix:
 
 Each of these is a deliberate difference, not a gap:
 
-- **No PDF or Office text extraction.** The reference shells out to `pdf-inspector` and
-  Microsoft's `markitdown`. This port recognises those formats and writes a sidecar that
-  says the text was not extracted, naming the missing tool. An empty sidecar would read as
-  "this document has no text", which is a lie a model would act on.
+- **PDF/Office extraction is opportunistic.** The reference requires `pdf-inspector` and
+  Microsoft's `markitdown`. This port tries `pdftotext`/`pdf-inspector` for PDFs and
+  `markitdown`/`pandoc`/`textutil` for Office files; when no converter is installed it writes
+  the same explicit "not extracted" sidecar naming the missing tool. An empty sidecar would
+  read as "this document has no text", which is a lie a model would act on.
 - **bm25 absolute scores differ from the 0.23.2 capture.** Adding the `cjk_grams` column
   changes FTS5's length normalization. Ranking, membership and `matched_chunk` are still
   pinned exactly; the score assertions now check the invariant that survives a rescale
@@ -146,8 +147,9 @@ Each of these is a deliberate difference, not a gap:
 - **`--read-only` remains this port's own addition.** It hides the six mutating tools and
   refuses them; the annotations derive from the same predicate, so the hint and the
   enforcement cannot disagree.
-- **No `--transport sse`.** stdio and Streamable HTTP are supported; the third reference
-  transport is not.
+- **SSE is the legacy compatibility transport.** `--transport sse` serves `GET /sse` plus
+  `POST /messages/?session_id=…`; stdio and Streamable HTTP remain the default and the
+  recommended transport.
 - **Cloud, workspace and Web surfaces stay out of scope.** `list_workspaces`,
   `bm cloud *`, `bm workspace`, and `ci` are not implemented, by the project's original
   scope decision.
@@ -177,12 +179,14 @@ Unit tests live beside the code they pin: `src/application/{lines,posix,ingest,w
 `src/application/manual.rs`.
 
 The third pass added `examples/capture_vectors.rs` (the #1335 capture tool) and
-`tests/golden/vector/embeddings-0.24.json` (its output). The second pass added
+`tests/golden/vector/embeddings-0.24.json` (its output), plus `tests/embedding_reuse.rs`,
+which pins #1691's observable: after a one-note edit, 62 of 63 chunks are reused and exactly
+one is embedded. The second pass added
 `tests/gaps_group_a.rs` (the #1259/#1495/#1744/#1422 journal
 behaviors) and `tests/gaps_group_b.rs` (#1537/#1539 walks and ignore patterns), plus unit
 tests beside `src/application/search_text.rs` (the two guidance branches) and
 `src/search/query.rs` (#1657's preparation).
 
-The suite is now **57 test binaries / 669 tests**, and
-`./scripts/check-rust.sh` (format, clippy `-D warnings`, the full suite, the doc build and
-the DSH plugin check) is green.
+The suite is now **55 test binaries / 670 tests** (318 lib unit tests, 53 integration
+binaries, and doc tests), and `./scripts/check-rust.sh` (format, clippy `-D warnings`, the full
+suite, the doc build and the DSH plugin check) is green.

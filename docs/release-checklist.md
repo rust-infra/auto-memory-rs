@@ -60,6 +60,8 @@ try to load it — so do not read that check as "semantic search works".
 
 ONNX Runtime is not bundled (the crate builds with `ort`'s `load-dynamic`), which is what makes
 the archives portable; `auto-memory doctor` tells a user whether semantic search is available.
+sqlite-vec **is** statically linked into the binary, so `vec0` storage needs no separate
+extension file or `load_extension` path; the 384-dim vector table is created by migrations.
 
 ## 1c. Container image
 
@@ -125,9 +127,11 @@ docker run --rm -p 8765:8765 \
 - The MCP captures are current: `tools/dump_reference_mcp.py`, `tools/dump_reference_schema_mcp.py`,
   and `tools/dump_reference_chatgpt_mcp.py` reproduce their committed `tests/golden/mcp/*.json`.
 - Pinned suites are green: parser (16 fixtures), storage projection, incremental/full convergence,
-  FTS ordering and scores (1e-6), chunking (78-chunk corpus), vector/hybrid ranking (1e-4),
-  `build_context` + traversal, note mutation, MCP surfaces, schema reports, and the ChatGPT
-  adapters.
+  FTS result order and membership (exact) with bm25 compared as the invariant that survives the
+  `cjk_grams` rescale (non-decreasing, matched rows negative), chunking (heading and size budget,
+  plus the `embeddings-0.24.json` capture that pins the entity-body vectors), vector/hybrid
+  ranking (1e-4, or derived from that capture), `build_context` + traversal, note mutation, MCP
+  surfaces, schema reports, and the ChatGPT adapters.
 - Every deliberate divergence is listed in `specs/mcp-spec.md` §1c or `docs/usage.md` §8, and each
   one is pinned by a test rather than left implicit.
 - Robustness suites are in place: `tests/hardening.rs` (path containment, malformed UTF-8,
@@ -172,15 +176,9 @@ structural happened.
 Nothing from the execution plan's phases is outstanding. What remains is out of scope or an
 accepted internal difference, and each is recorded in the execution plan's `## 0. Progress`:
 
-- **`vec0` storage** — embeddings live in BLOB tables and are scored in Rust instead of in a
-  `sqlite-vec` virtual table. Both paths do exact KNN and every semantic golden matches, so the
-  only observable trace is the reference's `bm inspect`.
-- **Retrieval-inspection diagnostics** — the reference CLI's `bm inspect query` / `bm inspect
-  chunks` and its `orphans` report are not ported; they render internal retrieval stages that
-  this port's golden replays already pin. (`bm doctor` exists here too but does a different job —
-  see §6a.)
 - **Web/Cloud surfaces** — `list_workspaces` and everything else that needs a workspace or cloud
   route, which the project scoped out from the start (no Web UI, no cloud sync).
+- **`update`** — self-update of the Python distribution has no meaning for this Rust binary.
 
 ### 6a. CLI surface against the reference
 
@@ -192,27 +190,28 @@ outputs.
 
 | Reference verb | Port status | Note |
 |---|---|---|
-| `status` | yes | Reports readiness per stage (files, relations, embeddings) with a phase that tells a never-indexed project from an idle one, and `--json`. The reference's `--verbose`/`--wait`/`--local`/`--cloud` are not ported. |
+| `status` | yes | Reports readiness per stage (files, relations, embeddings) with a phase that tells a never-indexed project from an idle one, and `--json`/`--verbose`/`--wait`/`--local`. `--cloud` is refused because cloud routing is out of scope. |
 | `cat`, `grep`, `ls`, `find`, `tail`, `man` | yes | The POSIX-style read verbs, sharing their logic with the MCP tools of the same names. `ls --tree` is this port's spelling of the reference's `bm tree`. |
+| `recent` | port addition | CLI surface for MCP `recent_activity`: `--timeframe`, repeatable `--type`, `--depth`, `--page`, `--page-size`, and `--json` for the reference rows. |
 | `prune` | yes | Removes index entries the current ignore rules exclude; `--dry-run` and `--yes`. |
 | `project index` | yes | Reindexes one project (`--full` to rebuild). |
 | `wiki` | yes | `status`, `validate`, `rebuild`. |
 | `okf` | yes | `export`, `check`. |
-| `import document` | partial | CSV and text-like formats extract; PDF and Office are recognised and their sidecar records the missing extractor. `import chatgpt`/`memory-json`/`claude` are not ported. |
+| `import` | yes | `document` extracts CSV/text and opportunistically PDF/Office through `pdftotext`/`pdf-inspector`/`markitdown`/`pandoc`/`textutil`; a missing converter produces the explicit "not extracted" sidecar. `chatgpt`, `memory-json`, `claude conversations` and `claude projects` are ported. |
 | `reindex` | yes | Same verb. The port adds `--vault`/`--index` and keeps `--full`/`--embeddings`. |
-| `mcp` | yes | stdio and Streamable HTTP. The reference's third transport, `sse`, is not ported. |
-| `project` | partial | Port: `add`, `list`, `remove`. Reference also has `default`, `move`, `ls`, `info` and the cloud pair `set-cloud`/`set-local`. |
+| `mcp` | yes | stdio, Streamable HTTP, and the legacy SSE transport (`--transport sse`: `GET /sse`, `POST /messages/`). |
+| `project` | partial | Port: `add`, `list`, `remove`, `default`, `index`, `ls`, `info`, `move`. The cloud pair `set-cloud`/`set-local` is out of scope. |
 | `schema` | yes | `validate`, `infer`, `diff` — all three. |
-| `hook` | partial | Port: `session-start`, `pre-compact`. The installer/inbox half (`install`, `remove`, `status`, `flush`, `stop`) is not ported; wiring is manual, see `docs/hooks.md`. |
+| `hook` | yes | `session-start`, `pre-compact`, `stop`, `flush`, `status`, `install`, `remove`; SPEC-55 envelope/inbox WAL and Claude/Pi extractive checkpoints included. `install`/`remove` wire the user-level Claude and Codex configs; see `docs/hooks.md` §8. |
 | `doctor` | different | Same name, different check. The port reports what is usable on this machine (index, model cache, ONNX Runtime); the reference checks file↔database consistency. |
-| `inspect` | no — parked | `query`/`chunks`; internal retrieval stages the golden replays already pin. |
-| `orphans` | no — parked | Entities with no relations; derivable from the relation table. |
-| `format` | no | Runs the configured formatter over `.md`/`.json`/`.canvas` in the vault. The only unported verb that writes user files. |
-| `reset` | no | Drops and recreates the tables. `reindex --full` covers the rebuild half; the drop is not exposed. |
-| `config` | no | `list`/`get`/`set`/`unset` over the reference's `config.json`. The port does not read *that* file and hardcodes the reference **defaults**, so a behavior knob set there is ignored. It does read its own `~/.config/auto-memory/config.json` (`src/config.rs`, now live) — but only for the `index`/`default_project` routing keys, not for any behavior knob. |
-| `tool` | no | Wraps the MCP tools as CLI verbs (`bm tool write-note` …). The port exposes the workflows it needs as first-class verbs instead, which now covers the POSIX surface the reference reaches through `tool`. |
-| `man` | no | Man-page installation; tooling, no behavior. |
-| `update` | no | Self-update of the Python distribution; meaningless for a Rust binary. |
+| `inspect` | different | `chunks` and `query` are ported with reference-shaped JSON. Local freshness evidence is the stored fingerprint/readiness view rather than the reference's full file-lineage detail. |
+| `orphans` | yes | Entities with no incoming or outgoing relation, as JSON (`GraphNode` fields) or text. |
+| `format` | different | Runs `formatter_command` and per-extension `formatters.<ext>` commands over `.md`/`.json`/`.canvas`; supports `{file}`, extension skips and `--dry-run`. The reference's built-in Python `mdformat` fallback is not bundled; configure `formatters.md`/`formatter_command` to an installed formatter. |
+| `reset` | different | Clears every derived row while keeping project registrations (the reference re-reads projects from `config.json`), then recreates the schema. `--reindex` rebuilds every project; `--yes` skips confirmation. |
+| `config` | different | Same name, different file. `show`/`set`/`unset` manage this port's own `~/.config/auto-memory/config.json`: routing keys plus `formatter_command` and `formatters.<ext>`. The reference's `config.json` behavior knobs are still pinned to their defaults. |
+| `tool` | yes | The reference's named wrappers (`write-note`, `read-note`, `delete-note`, `edit-note`, `build-context`, `recent-activity`, `search-notes`, `list-projects`, `list-workspaces`, `schema-*`) plus `tool list`/`tool call` for any MCP tool. `list-workspaces` is empty locally. |
+| `man` | yes | `auto-memory man [topic]`/`--list` prints the packaged manual; `man install [--dir DIR]` writes `man1/auto-memory.1` and one `man3/auto-memory-<topic>.3` per tool page, then warns when the root is absent from `manpath`. |
+| `update` | n/a | Self-update of the Python distribution; meaningless for a Rust binary. |
 | `workspace`, `cloud`, `ci` | no — out of scope | Cloud/Web surfaces, scoped out from the start. |
 
 Port-only verbs, with no reference counterpart: `parse` (dump the parse layer), `watch` (the OS

@@ -2,208 +2,162 @@
 
 > 配套阅读：[vector-pipeline-tutorial.md](vector-pipeline-tutorial.md) §2.3。
 >
-> 代码：`src/search/chunking.rs`。
+> 代码：`src/search/chunking.rs`。行为对齐参考实现 0.24.0 的 #1335 与 #1691，
+> 差异见 [alignment-0.24.md](alignment-0.24.md)。
 >
-> 先记住三句话：
+> 先记住四句话：
 >
-> 1. heading 和 bullet 是段落边界。
-> 2. 短 section 会尽量合并，直到再加一段就超过 900 字符。
-> 3. 超长 paragraph 会按 900 字符开窗，相邻窗口重叠 120 字符。
+> 1. **markdown 标题**（`#` 到 `######`，后面跟空白）是唯一的段落边界；列表项不是。
+> 2. 一个 section 超过 900 字符时，先按**行**边界拆；只有单行本身超长才退回字符窗口（900/120）。
+> 3. 短 section 会合并在同一个 chunk 里，直到再加一段就超过 900 字符。
+> 4. 块键是内容寻址的 `type:source_hash:index`，所以改动一段文字只影响它自己那一块。
 
 ## 1. 示例文档
 
-假设 `simple.md` 最终拼出的 embedding source text 是：
+假设一篇笔记拼出的 embedding source text 是这样的（`compose_row_source_text()` 把
+title、permalink、正文用空行连接）：
 
 ```markdown
+示例标题
+
+projects/demo
+
 # 开场
-[A：100 字正文]
+[A：96 字正文]
 
 ## 中段
-[B：600 字正文]
-
-## 继续
-[C：400 字正文]
+[B：296 字正文]
 
 - 第一条 bullet
 - 第二条 bullet
-bullet 后面的普通文字
 
 ## 长段
-[D：100 字正文]
+[D：96 字正文]
 
-[E：1000 字正文]
+[E：1000 字正文（5 行，每行 200 字），行间没有空行]
 
 - 最后一条 bullet
 ```
 
-方括号中的 `A/B/C/D/E` 是长度标记，不是文件里的真实文字。
+方括号里的 `A/B/C/D/E` 是长度标记，不是文件里的真实文字。正文用重复字母构造，实际长度与
+标记一致。
 
 ## 2. 第一遍：先切 section
 
-函数逐行扫描。看到 heading 或 bullet 时，它先结束前一个 section，再把这一行放进新 section。
+函数逐行扫描。只有遇到标题时，它才结束前一个 section，并把标题行放进新 section。
+列表项、空行、普通段落都不会触发切分。
 
-| Section | 内容 | 大约长度 |
+| Section | 内容 | 长度 |
 |---|---|---:|
-| S1 | `# 开场` + A | 104 |
-| S2 | `## 中段` + B | 604 |
-| S3 | `## 继续` + C | 404 |
-| S4 | `- 第一条 bullet` | 约 20 |
-| S5 | `- 第二条 bullet` + 后面的普通文字 | 约 35 |
-| S6 | `## 长段` + D + 空行 + E | 约 1110 |
-| S7 | `- 最后一条 bullet` | 约 20 |
+| S1 | `示例标题` + 空行 + `projects/demo` | 19 |
+| S2 | `# 开场` + A | 101 |
+| S3 | `## 中段` + B + 两条 bullet | 329 |
+| S4 | `## 长段` + D + E 的 5 行 + 最后一条 bullet | 1123 |
 
 请注意：
 
-- 第一行就是 heading，所以它直接成为 S1。
-- 第二个 heading 结束时，S1 已经被提交。
-- 每个 bullet 也会结束前一个 section。
-- S5 虽然以 bullet 开头，但后面的普通文字没有再次切成新 section。
+- **两条 bullet 没有切开 S3。** 这是 #1335 的核心变化：旧实现让每个列表项独立成块，
+  于是每条 fact 都会在 entity 向量里复制一份；而每条 fact 本来就已经由 observation 行
+  单独向量化了。正文现在把 bullet 打包进同一个 chunk。
+- 第一行是普通文字，空行不切分，所以 title 与 permalink 留在同一个 section 里。
+- 每遇到一个标题就开新 section，即使上一段还远没到 900 字符。
+- 最后一个 bullet 属于 S4，因为它前面没有标题。
+- 只有 S4 超过 900 字符。它不在 sectioning 阶段被切开，而是在第二遍按行拆成两个 chunk。
 
 ## 3. 第二遍：合并和输出 chunk
-
-现在按顺序处理 section：
 
 ```text
 S1  普通文本
      -> current = S1
 
-S2  普通文本
-     -> S1 + 空行 + S2 <= 900
-     -> current = S1 + S2
+S2  以标题开头
+     -> 先输出 current（S1）
+     -> current = S2
 
-S3  普通文本
-     -> current + 空行 + S3 > 900
-     -> 输出 current
-     -> current = S3
+S3  以标题开头
+     -> 先输出 current（S2）
+     -> 未超 900，current = S3
 
-S4  bullet
-     -> 先输出 current
-     -> 再输出 S4 自己
-
-S5  bullet
-     -> current 已经为空
-     -> 直接输出 S5
-
-S6  长 section
-     -> 分为 paragraph D 和 paragraph E
-     -> D 先成为 current
-     -> E 超过 900，先输出 current（包含 heading + D）
-     -> E 再切成 E-900 和 E-220
-     -> E-900 输出，E-220 暂时留在 current
-
-S7  bullet
-     -> 先输出 E-220
-     -> 再输出 S7
+S4  以标题开头
+     -> 先输出 current（S3）
+     -> S4 = 1123 > 900
+     -> current 为空，直接 split_long_section(S4)
 
 结束
      -> current 为空，不需要再输出
 ```
 
-最终得到 8 个 chunk：
+`split_long_section()` 按行装桶：标题与 D 一起进第一个桶，E 的 5 行依次尝试并入，
+桶满就开下一个桶，最后一行 bullet 并入第二个桶。E 的每一行都只有 200 字符，所以
+**没有任何一行被切成两半**。
 
-| Chunk | 内容 |
-|---:|---|
-| 1 | S1 + 空行 + S2 |
-| 2 | S3 |
-| 3 | S4 |
-| 4 | S5 |
-| 5 | `## 长段` + D |
-| 6 | E 的前 900 字符 |
-| 7 | E 的最后 220 字符，其中前 120 字符与 chunk 6 重叠 |
-| 8 | S7 |
+最终得到 5 个 chunk：
+
+| Chunk | 内容 | 长度 |
+|---:|---|---:|
+| 1 | title + permalink | 19 |
+| 2 | `# 开场` + A | 101 |
+| 3 | `## 中段` + B + 两条 bullet | 329 |
+| 4 | `## 长段` + D + E 的前 3 行 | 706 |
+| 5 | E 的后 2 行 + 最后一条 bullet | 416 |
 
 ## 4. 只看条件，不看代码
 
 | 遇到什么 | 函数怎么处理 |
 |---|---|
-| heading | 结束前一段，heading 开始新 section |
-| 短 bullet | 先结束前一段，再把整个 bullet section 独立输出为一个 chunk |
-| 超过 900 字符的 bullet | 不进入 bullet 独立输出规则，先按普通长 section 做 900/120 窗口拆分 |
-| 短普通段落 | 尝试和当前 chunk 合并 |
-| 合并后不超过 900 | 继续累积 |
-| 合并后超过 900 | 先输出旧 chunk，再开始新 chunk |
-| 单个 paragraph 超过 900 | 按 900 字符切成多个窗口 |
-| 窗口不是最后一块 | 下一块从当前末尾往前退回 120 字符 |
-| 最后还有 current | 最后统一输出 |
-| 输入为空 | 直接返回空数组 |
+| 标题行（`#`…`######` + 空白） | 先输出 current，再让这个 section 成为新 current |
+| 普通段落 / 列表项 | 尝试并入 current |
+| 并入后不超过 900 | 继续累积 |
+| 并入后超过 900 | 先输出 current，再以该段开始新 current |
+| section 本身超过 900 | 走 `split_long_section()`：按行装进 900 的预算 |
+| 单行本身超过 900 | 退回字符窗口：每 900 字符一块，相邻窗口重叠 120 |
+| 块尾有空行 | 去掉；块文本要参与哈希，分隔符不能混进来 |
+| 输入为空或全空白 | 直接返回空数组 |
 
-这里的分支有明确优先级：
+优先级只有一层，其余是顺序判断：
 
 ```text
-section > 900
-  -> split_long_section()
+遇到标题
+  -> flush current
 
-否则 section 是 bullet
-  -> flush current，bullet 独立成 chunk
+否则 section > 900
+  -> flush current, split_long_section(section)
 
 否则普通 prose
-  -> 尝试合并到 current_chunk
+  -> 尝试合并到 current
 ```
-
-所以“bullet 独立成 chunk”只对不超过 900 字符的 bullet section 成立。长 bullet 会先被
-字符窗口切分；如果拆分后还有后续 section，最后一个窗口仍可能和其他 section 继续交互。
-具体验证见 C11。
 
 长度计算的是 **Unicode 字符数**，不是 UTF-8 字节数。
 
-## 5. 为什么 bullet 要独立，relation / observation 不需要
+列表项不切分，但**不改变**它的内容：超长 section 按行拆时，一条 bullet 仍是一整行，
+不会被切成两半。只有单独一行超过 900 字符时才会进入字符窗口。
 
-bullet 规则不是按“entity / observation / relation”做判断，而是在更晚的文本层补救。
+## 5. 为什么不按列表项切
 
-真正的关系是：
-
-```text
+```
 解析 Markdown
   -> observation / relation 在 search_index 中各自拥有独立 row
   -> entity row 仍然包含整篇 notes body
-  -> 只有 entity body 里的 bullet 还需要在 chunking 阶段再次拆开
+  -> 每一条 fact 已经由 observation row 独立向量化
 ```
 
-| 来源 | chunking 前已经是什么 | 送给 chunking 的文本 | 需要 bullet 规则吗 |
-|---|---|---|---|
-| entity | 一篇笔记一个 row；正文里可能包含多条 bullet fact | title + permalink + 完整 body | 需要，否则多个 fact 可能挤进同一个 chunk |
-| observation | 一条 observation 已经是一个独立 row | 合成的 title + permalink + category + content | 不需要，row 本身已经原子化 |
-| relation | 一条 relation 已经是一个独立 row | 合成的 title + permalink + relation_type | 不需要，row 本身已经原子化 |
+| 来源 | chunking 前已经是什么 | 送给 chunking 的文本 |
+|---|---|---|
+| entity | 一篇笔记一个 row；正文包含整段 body | title + permalink + 完整 body |
+| observation | 一条 observation 已经是一个独立 row | 合成的 title + permalink + category + content |
+| relation | 一条 relation 已经是一个独立 row | 合成的 title + permalink + relation_type |
 
-例如 relation 在 Markdown 里可能写作：
+旧实现让 entity body 里的每条 bullet 独立成 chunk，本意是让单条 fact 有自己的 retrieval
+vector。但那条 fact 的向量已经由 observation row 提供，entity 侧再切一次只会让同一句话
+以第二个近乎重复的向量出现，既浪费存储又干扰排序。0.24.0 的 #1335 因此把 entity 侧
+的边界换成了标题和大小预算。
 
-```markdown
-- links_to [[projects/alpha]]
-```
-
-但 relation row 拼给 embedding 的文本不是原始 Markdown 行，而是：
-
-```text
-simple -> Alpha Project
-
-oracle/notes/simple/links-to/oracle/projects/alpha
-
-links_to
-```
-
-这里没有 `- ` 这个 bullet 标记，因为 chunking 拿到的是已经解析、解析目标、合成 title 后的 relation 字段。
-
-换成一句话：
-
-> observation 和 relation 的“每项独立”发生在 `search_index` row 层；
-> bullet 规则主要用来让 entity 正文里的列表项获得同等级别的独立性。
-
-但这里要区分“设计目的”和“代码条件”：
-
-- `split_text_into_chunks(text: &str)` 没有 `item_type` 参数，不知道当前是 entity、observation 还是 relation。
-- `is_bullet` 只看传入文本的第一行是不是 `- ` 或 `* ` 开头。
-- observation / relation 通常不会触发它，不是因为代码主动排除了它们，而是因为
-  `compose_row_source_text()` 没有把原始 Markdown bullet 标记放进它们的 source text。
-- 如果某个合成 title 或 content 恰好以 `- ` / `* ` 开头，通用文本逻辑仍可能把它识别成 bullet。
-
-所以准确说法是：**bullet 规则主要服务于 entity body，但实现是通用文本规则，不是 entity 专属分支。**
-
-参考实现 `semantic_chunking.py` 的注释也说明了这个目的：保留 bullet 的边界，
-是让单条 fact 拥有自己的 retrieval vector。
+`split_text_into_chunks(text: &str)` 没有 `item_type` 参数，它看不到行类型，只看到文字。
+分块规则对所有行一致；差异只来自 `compose_row_source_text()` 拼出的文本。
 
 ## 6. 字段什么时候会独立成 chunk
 
-`title`、`permalink`、`category`、`content` 这些都只是字段，不是 chunk 类型。
+`title`、`permalink`、`category`、`content` 都只是字段，不是 chunk 类型。
 `compose_row_source_text()` 把它们用空行连接起来：
 
 ```text
@@ -216,36 +170,14 @@ category
 content
 ```
 
-真正切块时，`split_text_into_chunks()` 看不到字段名，只能看到文字和空行。
+切块时 `split_text_into_chunks()` 看不到字段名，只能看到文字和空行。
 
 - 整段不超过 900 字符时，字段通常合并在同一个 chunk。
-- 整段超过 900 字符时，`split_long_section()` 会把空行当作 paragraph 边界。
-- 如果前面的标题和 permalink 很短，而下一段 content 很长，前缀字段可能先组成一个独立 chunk。
+- 正文里有标题时，标题会强制开新 chunk，于是**前缀字段很容易自成一个 chunk**：
+  上例的 chunk 1 就是 title + permalink，只因为下一个 section 以标题开头。
 - 如果某个字段本身就超过 900 字符，它会进入字符窗口，而不是独占一个完整的 chunk。
 
-例如 entity source text：
-
-```text
-Title
-
-project/notes/example
-
-1000 个 x
-```
-
-会变成：
-
-```text
-chunk 1 = "Title\n\nproject/notes/example"
-chunk 2 = 900 个 x
-chunk 3 = 最后 220 个 x
-```
-
-这就是“字段看起来独立占了 chunk”的原因，但实际决策单位仍然是 paragraph 和 900 字符上限。
-
 ## 7. 这个例子触碰不到的两种情况
-
-这两个分支不能同时放进同一个单次调用。
 
 ### 7.1 空输入
 
@@ -253,50 +185,53 @@ chunk 3 = 最后 220 个 x
 split_text_into_chunks("") -> []
 ```
 
-空输入在 sectioning 之前就返回了，所以它不能和正常文档出现在同一次执行里。
+空输入在 sectioning 之前就返回，不会和正常文档出现在同一次执行里。
 
-### 7.2 最后的 current 是否非空
-
-当前例子最后是 bullet：
+### 7.2 只有标题、没有正文
 
 ```text
-... E-220 -> S7 bullet
+"# A\n\n# B" -> ["# A", "# B"]
 ```
 
-因此：
+第二个标题会 flush 第一个 section，末尾再 flush 一次。两个块都非空，所以都保留。
 
-```text
-遇到 S7 -> 输出 E-220
-结束时  -> current 为空
-```
+## 8. 块键与复用
 
-如果删掉 S7，那么 E-220 会走到最后的统一输出：
+切完块后，每条记录带两个键（`src/search/chunking.rs` 的 `build_chunk_records`）：
 
-```text
-遇到 E-220 -> current = E-220
-结束        -> 输出 current
-```
+| 字段 | 值 | 作用 |
+|---|---|---|
+| `row_key` | `type:id`，如 `entity:10` | 块属于哪一条搜索结果行 |
+| `source_hash` | `SHA-256(块文本)` | 复用判据 |
+| `chunk_key` | `type:source_hash:index`，如 `entity:9f3c…:0` | 在向量表里唯一标识这个块 |
 
-两种情况在代码里只差最后一个 bullet，但走的是不同的结束分支。
+`chunk_key` 不再包含行 id（0.24.0 #1691）。原因在增量：写一篇笔记会删除并重建它的
+search row，行 id 因此变化，而文本没变。旧键 `type:id:index` 让每个块都对不上，
+一次编辑就把整篇笔记重新 embedding。改成内容寻址后，只有文本真的变了的块会重算。
 
-## 8. 对应自动化测试
+`index` 是同一行内块的序号，用来区分一行里文本完全相同的两块。
 
-实现中的 `branch_tour_*` 测试覆盖了这篇文章提到的所有条件、字段边界和防御路径；
-C09 专门验证本文这份示例文档会产生预期的 8 个 chunk；C11 验证超长 bullet 的条件优先级：
+`entity_fingerprint` 是一行名下所有块的 `(chunk_key, source_hash)` 排序后一起哈希，
+用来一眼判断这行的向量是否过期。
 
-| Case | 内容 |
+## 9. 对应自动化测试
+
+`src/search/chunking.rs` 的 12 个单元测试，一个规则至少一个用例：
+
+| 测试 | 钉住的规则 |
 |---|---|
-| C01 | 空输入与纯空白输入 |
-| C02 | heading、bullet、合并以及空 tail |
-| C03 | 普通 section 合并超过 900 后 flush |
-| C04 | 长 section 前已有 current chunk |
-| C05 | 单个 2500 字符 paragraph 的窗口和 overlap |
-| C06 | 空 paragraph、空窗口、bullet item 拆分等 helper 分支 |
-| C07 | 短 paragraph 后接超长 paragraph |
-| C08 | heading / bullet 分类器的边界输入 |
-| C09 | 本文的单一示例文档，验证 8 个 chunk 的形状和长度 |
-| C10 | 字段前缀与长 content 分开，验证 metadata prefix 可以成为独立 chunk |
-| C11 | 超长 bullet 先走长 section 规则，验证条件优先级 |
+| `bullets_are_not_chunk_boundaries` | 列表项不切分 |
+| `a_heading_starts_a_new_chunk` | 标题强制开新块 |
+| `an_oversized_section_breaks_at_line_boundaries` | 超长 section 按行拆，单行不被截断 |
+| `a_single_line_over_the_budget_falls_back_to_a_window` | 单行超长时走 900/120 字符窗口 |
+| `a_chunk_carries_no_trailing_blank_lines` | 块尾空行被去掉 |
+| `branch_tour_empty_input_returns_no_chunks` | 空输入与纯空白输入 |
+| `branch_tour_long_section_flushes_current_chunk` | 长 section 前已有 current 时先 flush |
+| `branch_tour_boundary_classification_edges` | 标题分类器的边界输入（`#title`、`#######`） |
+| `branch_tour_walkthrough_example` | 三个标题 + 列表项的块形状 |
+| `chunk_keys_are_content_addressed_and_name_their_row` | `chunk_key` 与 `row_key` 的职责分离 |
+| `an_unchanged_note_keeps_its_chunk_keys_across_a_rebuild` | 重建后文本未变则键不变 |
+| `fingerprint_is_order_independent` | 指纹与块顺序无关 |
 
 运行：
 
@@ -307,7 +242,14 @@ cargo test -p auto-memory-rs --lib search::chunking::tests::
 分支覆盖率：
 
 ```bash
-cargo llvm-cov --lib --branch --summary-only -- search::chunking::tests::
+cargo llvm-cov --lib --branch --summary-only -- search::chunking
 ```
 
-当前目标运行中，`search/chunking.rs` 的 branch coverage 为 **100%**。
+在本文这次测量中，`search/chunking.rs` 的 branch coverage 为 **73.08%**（52 个分支，
+14 个未覆盖），region 92.41%、function 94.59%、line 93.61%。未覆盖的部分：
+
+- `compose_row_source_text()` 里 observation 与 relation 两个分支：单元测试只构造了
+  entity 行，这两种行的组装由集成测试和 golden 覆盖，不在 `--lib` 的统计里。
+- `split_long_section()` 前已有的 `current` 不为空的分支（`current_chunk` 已被 flush
+  之后又遇到超长 section）：现有用例里超长 section 都紧跟标题，所以走的是空 current。
+- 字符窗口对空段落返回空数组的防御分支：调用方已经保证输入非空。

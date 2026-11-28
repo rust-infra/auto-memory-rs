@@ -15,7 +15,7 @@ use crate::search::chunking::ChunkRecord;
 use crate::search::embedding::cosine_similarity;
 use crate::search::rerank::{rerank_and_paginate, rerank_candidate_limit};
 use crate::search::text::{CONTENT_DISPLAY_LIMIT, SearchPage, TextSearchOptions, truncate_content};
-use crate::storage::{SearchRowView, Store, VectorChunkRow};
+use crate::storage::{SearchRowView, Store, VectorChunkRow, VectorMatchRow};
 
 /// Default minimum cosine similarity (reference `semantic_min_similarity`).
 pub const DEFAULT_MIN_SIMILARITY: f32 = 0.55;
@@ -406,6 +406,38 @@ pub fn aggregate_matches(
         .collect()
 }
 
+/// Aggregate pre-scored `vec0` hits into the same `RowMatch` shape.
+pub fn aggregate_vector_matches(matches: Vec<VectorMatchRow>) -> Vec<RowMatch> {
+    let mut order: Vec<SearchKey> = Vec::new();
+    let mut rows: HashMap<SearchKey, RowMatch> = HashMap::new();
+    for hit in matches {
+        let Some(key) = row_key_from_chunk_key(&hit.row_key) else {
+            continue;
+        };
+        if !rows.contains_key(&key) {
+            order.push(key.clone());
+            rows.insert(
+                key.clone(),
+                RowMatch {
+                    key: key.clone(),
+                    score: hit.similarity,
+                    chunks: Vec::new(),
+                },
+            );
+        }
+        if let Some(row) = rows.get_mut(&key) {
+            if hit.similarity > row.score {
+                row.score = hit.similarity;
+            }
+            row.chunks.push((hit.similarity, hit.chunk_text));
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|key| rows.remove(&key))
+        .collect()
+}
+
 /// Candidate chunk window for a page (`semantic_vector_k` with ten times the page).
 fn candidate_limit(limit: u32, offset: u32) -> u32 {
     (limit + offset)
@@ -422,11 +454,12 @@ async fn ranked_matches(
     k: usize,
     min_similarity: f32,
 ) -> Result<Vec<RowMatch>> {
-    // Get the vector chunks for the project and model.（向量数据）
-    let chunks = store.vector_chunks(project_id, model).await?;
-    // Aggregate the chunks into candidate matches.
-    // 聚合 chunk 到结果行
-    let mut matches = aggregate_matches(&chunks, query_vector, k.min(MAX_VECTOR_K));
+    // The reference executes KNN inside vec0, then groups the nearest chunks by
+    // their search row in Python. `k` bounds the KNN window.
+    let chunks = store
+        .vector_knn(project_id, model, query_vector, k.min(MAX_VECTOR_K))
+        .await?;
+    let mut matches = aggregate_vector_matches(chunks);
     if min_similarity > 0.0 {
         matches.retain(|row| row.score >= min_similarity);
     }

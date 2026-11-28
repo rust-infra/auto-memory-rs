@@ -5,12 +5,41 @@
 //! `search_index`). The FTS5 table is created here but populated by the search
 //! phase, where stemming and CJK channels must match the reference.
 
-use rusqlite::Connection;
+use std::sync::Once;
 
-use crate::error::Result;
+use rusqlite::{Connection, OptionalExtension};
+
+use crate::error::{Error, Result};
 
 /// Current schema version written to `index_metadata`.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
+
+/// The pinned embedding dimension of the bundled model.
+pub const VECTOR_DIMENSIONS: usize = 384;
+
+static REGISTER_VEC: Once = Once::new();
+
+/// Register sqlite-vec as an auto-extension for every connection opened after this
+/// call. Safe to call repeatedly.
+pub fn register_sqlite_vec() {
+    REGISTER_VEC.call_once(|| {
+        // SAFETY: sqlite-vec's entry point has SQLite's extension-init ABI, and the
+        // crate intentionally exposes it as an untyped symbol for this registration.
+        unsafe {
+            type ExtensionInit = unsafe extern "C" fn(
+                *mut rusqlite::ffi::sqlite3,
+                *mut *mut std::os::raw::c_char,
+                *const rusqlite::ffi::sqlite3_api_routines,
+            ) -> std::os::raw::c_int;
+            rusqlite::ffi::sqlite3_auto_extension(Some(std::mem::transmute::<
+                *const (),
+                ExtensionInit,
+            >(
+                sqlite_vec::sqlite3_vec_init as *const (),
+            )));
+        }
+    });
+}
 
 const DDL: &str = r#"
 PRAGMA foreign_keys = ON;
@@ -160,10 +189,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(
     prefix='1,2,3,4'
 );
 
--- Reference DDL (models/search.py), except that the vectors live in a regular
--- BLOB table instead of the sqlite-vec `vec0` virtual table: the reference does
--- exact KNN over normalized vectors, which is what we compute in Rust, and a
--- virtual table would require loading the extension into every connection.
+-- Chunk manifest, mirroring the reference's regular SQLite table. The vectors
+-- themselves live in the `vec0` virtual table below, keyed by this rowid.
 CREATE TABLE IF NOT EXISTS search_vector_chunks (
     id                 INTEGER PRIMARY KEY AUTOINCREMENT,
     entity_id          INTEGER NOT NULL,
@@ -186,17 +213,38 @@ CREATE INDEX IF NOT EXISTS idx_search_vector_chunks_project_entity
 CREATE UNIQUE INDEX IF NOT EXISTS uix_search_vector_chunks_entity_key
     ON search_vector_chunks (project_id, row_key, chunk_key);
 
-CREATE TABLE IF NOT EXISTS search_vector_embeddings (
-    rowid       INTEGER PRIMARY KEY REFERENCES search_vector_chunks(id) ON DELETE CASCADE,
-    embedding   BLOB NOT NULL,
-    source_hash TEXT NOT NULL
+CREATE VIRTUAL TABLE IF NOT EXISTS search_vector_embeddings USING vec0(
+    embedding float[384],
+    +source_hash text
 );
 "#;
 
 /// Create tables if needed and record the schema version.
 pub fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(DDL)?;
-    upgrade_vector_chunk_row_key(conn)?;
+    register_sqlite_vec();
+    let has_metadata = table_exists(conn, "index_metadata")?;
+    if !has_metadata {
+        conn.execute_batch(DDL)?;
+    }
+    let version = if has_metadata {
+        conn.query_row(
+            "SELECT value FROM index_metadata WHERE key = 'schema_version'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(0)
+    } else {
+        0
+    };
+    if version > 0 && version < 2 {
+        upgrade_from_v1(conn)?;
+    }
+    if has_metadata {
+        conn.execute_batch(DDL)?;
+    }
+    upgrade_vector_storage(conn)?;
     conn.execute(
         "INSERT INTO index_metadata (key, value) VALUES ('schema_version', ?1)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -205,24 +253,106 @@ pub fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Add `search_vector_chunks.row_key` to a database written before it existed.
+/// Convert the pre-v3 BLOB vector table into the sqlite-vec `vec0` virtual table.
 ///
-/// Upstream 0.24.0 (#1691) re-keyed chunks by content, which left the search row with no
-/// place in the key. A database from before the change already carries the row in its old
-/// `type:id:index` key, so the column is backfilled exactly and nothing is re-embedded.
-fn upgrade_vector_chunk_row_key(conn: &Connection) -> Result<()> {
-    let mut statement = conn.prepare("PRAGMA table_info(search_vector_chunks)")?;
-    let columns: Vec<String> = statement
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<std::result::Result<_, _>>()?;
-    if columns.is_empty() || columns.iter().any(|column| column == "row_key") {
-        // A fresh database got the column from the DDL, and one already upgraded needs
-        // nothing. Either way this is the no-op path.
+/// Existing vectors are copied byte-for-byte: sqlite-vec accepts the same
+/// little-endian `f32` encoding, so upgrading does not force a re-embedding.
+fn upgrade_vector_storage(conn: &Connection) -> Result<()> {
+    let sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master
+              WHERE type = 'table' AND name = 'search_vector_embeddings'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if sql.as_deref().is_none_or(|sql| sql.contains("USING vec0")) {
         return Ok(());
     }
+    let mut rows: Vec<(i64, Vec<u8>, String)> = Vec::new();
+    {
+        let mut statement =
+            conn.prepare("SELECT rowid, embedding, source_hash FROM search_vector_embeddings")?;
+        let mapped = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in mapped {
+            rows.push(row?);
+        }
+    }
     conn.execute_batch(
-        "ALTER TABLE search_vector_chunks
-             ADD COLUMN row_key TEXT NOT NULL DEFAULT '';
+        "DROP TABLE search_vector_embeddings;
+         CREATE VIRTUAL TABLE search_vector_embeddings USING vec0(
+             embedding float[384],
+             +source_hash text
+         );",
+    )?;
+    let mut insert = conn.prepare(
+        "INSERT INTO search_vector_embeddings (rowid, embedding, source_hash)
+         VALUES (?1, ?2, ?3)",
+    )?;
+    for (rowid, embedding, source_hash) in rows {
+        insert.execute(rusqlite::params![rowid, embedding, source_hash])?;
+    }
+    if let Err(error) = conn.execute(
+        "UPDATE search_vector_chunks
+            SET vector_index = 'sqlite-vec'
+          WHERE vector_index = 'blob'",
+        [],
+    ) {
+        return Err(Error::Sqlite(error));
+    }
+    Ok(())
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut statement = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let columns = statement.query_map([], |row| row.get::<_, String>(1))?;
+    for name in columns {
+        if name? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
+    let mut statement =
+        conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")?;
+    Ok(statement.exists([table])?)
+}
+
+/// Bring a 0.23 index up to the 0.24 shape before the current DDL runs.
+///
+/// The FTS rows and the relation constraints cannot be changed in place. The FTS
+/// table is derived, so the upgrade drops its rows and the next reindex rebuilds
+/// them with the new `cjk_grams` column. Relation rows are copied so `#1344`'s
+/// `ON DELETE SET NULL` applies to an existing index too.
+fn upgrade_from_v1(conn: &Connection) -> Result<()> {
+    if !has_column(conn, "entity", "format")? {
+        conn.execute("ALTER TABLE entity ADD COLUMN format TEXT", [])?;
+    }
+    if !has_column(conn, "observation", "time_kind")? {
+        conn.execute("ALTER TABLE observation ADD COLUMN time_kind TEXT", [])?;
+    }
+    if !has_column(conn, "observation", "valid_start")? {
+        conn.execute("ALTER TABLE observation ADD COLUMN valid_start TEXT", [])?;
+    }
+    if !has_column(conn, "observation", "valid_end")? {
+        conn.execute("ALTER TABLE observation ADD COLUMN valid_end TEXT", [])?;
+    }
+    if !has_column(conn, "search_vector_chunks", "row_key")? {
+        conn.execute(
+            "ALTER TABLE search_vector_chunks ADD COLUMN row_key TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    conn.execute_batch(
+        "
          -- Legacy keys are `type:id:index`, so `type:id` is recovered exactly: the first
          -- colon ends the type, and the second ends the id.
          UPDATE search_vector_chunks
@@ -233,9 +363,27 @@ fn upgrade_vector_chunk_row_key(conn: &Connection) -> Result<()> {
                       + instr(substr(chunk_key, instr(chunk_key, ':') + 1), ':')
                       - 1)
           WHERE row_key = '' AND instr(chunk_key, ':') > 0;
+         DROP TABLE IF EXISTS search_index;
+         ALTER TABLE relation RENAME TO relation_v1;
+         CREATE TABLE relation (
+             id            INTEGER PRIMARY KEY,
+             project_id    INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+             from_id       INTEGER NOT NULL REFERENCES entity(id) ON DELETE CASCADE,
+             to_id         INTEGER REFERENCES entity(id) ON DELETE SET NULL,
+             to_name       TEXT NOT NULL,
+             relation_type TEXT NOT NULL,
+             context       TEXT,
+             UNIQUE (from_id, to_name, relation_type)
+         );
+         INSERT INTO relation
+             (id, project_id, from_id, to_id, to_name, relation_type, context)
+         SELECT id, project_id, from_id, to_id, to_name, relation_type, context
+           FROM relation_v1;
+         DROP TABLE relation_v1;
          DROP INDEX IF EXISTS uix_search_vector_chunks_entity_key;
          CREATE UNIQUE INDEX uix_search_vector_chunks_entity_key
-             ON search_vector_chunks (project_id, row_key, chunk_key);",
+             ON search_vector_chunks (project_id, row_key, chunk_key);
+        ",
     )?;
     Ok(())
 }
@@ -259,11 +407,55 @@ mod tests {
     /// The vector table as it looked before #1691: no `row_key`, and a chunk key that names
     /// the row as `type:id:index`.
     const LEGACY_DDL: &str = "
+        CREATE TABLE index_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO index_metadata (key, value) VALUES ('schema_version', '1');
         CREATE TABLE project (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            external_id TEXT NOT NULL UNIQUE,
             name TEXT NOT NULL UNIQUE,
             permalink TEXT NOT NULL UNIQUE,
             path TEXT NOT NULL
+        );
+        CREATE TABLE entity (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            external_id TEXT NOT NULL UNIQUE,
+            project_id INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+            title TEXT NOT NULL,
+            note_type TEXT NOT NULL,
+            entity_metadata TEXT,
+            content_type TEXT NOT NULL,
+            permalink TEXT,
+            file_path TEXT NOT NULL,
+            checksum TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE observation (
+            id INTEGER PRIMARY KEY,
+            project_id INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+            entity_id INTEGER NOT NULL REFERENCES entity(id) ON DELETE CASCADE,
+            category TEXT NOT NULL DEFAULT 'note',
+            content TEXT NOT NULL,
+            context TEXT,
+            tags TEXT NOT NULL DEFAULT '[]'
+        );
+        CREATE TABLE relation (
+            id INTEGER PRIMARY KEY,
+            project_id INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+            from_id INTEGER NOT NULL REFERENCES entity(id) ON DELETE CASCADE,
+            to_id INTEGER REFERENCES entity(id) ON DELETE CASCADE,
+            to_name TEXT NOT NULL,
+            relation_type TEXT NOT NULL,
+            context TEXT,
+            UNIQUE (from_id, to_name, relation_type)
+        );
+        CREATE VIRTUAL TABLE search_index USING fts5(
+            id UNINDEXED, title, content_stems, content_snippet, permalink,
+            file_path UNINDEXED, type UNINDEXED, project_id UNINDEXED,
+            from_id, to_id, relation_type, entity_id, category, metadata,
+            created_at, updated_at,
+            tokenize='unicode61 tokenchars 0x2F',
+            prefix='1,2,3,4'
         );
         CREATE TABLE search_vector_chunks (
             id                 INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -288,11 +480,22 @@ mod tests {
     ";
 
     fn legacy_connection() -> rusqlite::Connection {
+        register_sqlite_vec();
         let conn = rusqlite::Connection::open_in_memory().expect("open");
         conn.execute_batch(LEGACY_DDL).expect("legacy ddl");
         conn.execute_batch(
-            "INSERT INTO project (id, name, permalink, path)
-                 VALUES (1, 'oracle', 'oracle', '/tmp/vault');
+            "INSERT INTO project (id, external_id, name, permalink, path)
+                 VALUES (1, 'oracle:1', 'oracle', 'oracle', '/tmp/vault');
+             INSERT INTO entity
+                 (id, external_id, project_id, title, note_type, content_type,
+                  file_path, created_at, updated_at)
+                 VALUES (1, 'oracle:2', 1, 'Note', 'note', 'text/markdown',
+                         'note.md', '2026-01-01', '2026-01-01');
+             INSERT INTO observation (id, project_id, entity_id, content, tags)
+                 VALUES (1, 1, 1, 'fact', '[]');
+             INSERT INTO relation
+                 (id, project_id, from_id, to_id, to_name, relation_type)
+                 VALUES (1, 1, 1, 1, 'Note', 'links_to');
              INSERT INTO search_vector_chunks
                  (entity_id, project_id, chunk_key, chunk_text, source_hash,
                   entity_fingerprint, embedding_model, vector_index, embedding_status)
@@ -355,8 +558,19 @@ mod tests {
 
     #[test]
     fn a_fresh_database_gets_the_column_without_a_backfill() {
+        register_sqlite_vec();
         let conn = rusqlite::Connection::open_in_memory().expect("open");
         migrate(&conn).expect("migrate");
+        let vector_sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master
+                  WHERE type = 'table' AND name = 'search_vector_embeddings'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("vec table");
+        assert!(vector_sql.contains("USING vec0"), "{vector_sql}");
+        assert!(vector_sql.contains("float[384]"), "{vector_sql}");
         let mut statement = conn
             .prepare("PRAGMA table_info(search_vector_chunks)")
             .expect("prepare");

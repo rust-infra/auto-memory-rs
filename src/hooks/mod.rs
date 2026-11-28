@@ -13,9 +13,10 @@
 //! post-compaction checkpoint prompt) and `pre-compact` — for the Codex harness.
 //! Tact was added on top of the reference (its hook contract is Codex-shaped, so
 //! it reuses the same engine and differs only in identity, config path, and
-//! phrasing). Not yet ported: the SPEC-55 envelope/inbox WAL, the
-//! `install`/`remove`/`status`/`flush` verbs, transcript extraction, and
-//! auto-capture note writing for Claude/Pi. See `docs/hooks.md`.
+//! phrasing). The lifecycle WAL, the `stop`/`flush`/`status` verbs, transcript
+//! extraction, and auto-capture checkpoint notes are ported here as well; the
+//! plugin packages themselves remain separate from the binary. See
+//! `docs/hooks.md`.
 //!
 //! Contract (identical for Claude Code, Codex, and Tact plugins):
 //!
@@ -25,9 +26,15 @@
 //! exit  : always 0
 //! ```
 
+pub mod archive;
 pub mod brief;
+pub mod capture;
 pub mod checkpoint;
+pub mod checkpoint_note;
+pub mod envelope;
 pub mod event;
+pub mod inbox;
+pub mod install;
 pub mod profiles;
 pub mod settings;
 

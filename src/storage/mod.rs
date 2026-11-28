@@ -8,8 +8,9 @@ pub mod schema;
 pub mod store;
 
 pub use records::{
-    Counts, DirectoryEntityRow, EntityRow, MetadataRow, ObservationRow, ProjectRow, RelatedRow,
-    RelationRow, SearchRowView, VectorChunkRow, VectorRow,
+    Counts, DirectoryEntityRow, EntityRow, InspectChunkRow, InspectSearchMeta, MetadataRow,
+    ObservationRow, ProjectRow, ProjectStats, RelatedRow, RelationRow, SearchRowView,
+    VectorChunkRow, VectorMatchRow, VectorRow,
 };
 pub use schema::SCHEMA_VERSION;
-pub use store::{Store, checksum_bytes, deterministic_uuid};
+pub use store::{Store, VECTOR_INDEX_NAME, checksum_bytes, deterministic_uuid};

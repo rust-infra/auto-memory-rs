@@ -193,18 +193,19 @@ erDiagram
         int id PK
         int entity_id
         int project_id FK
-        text chunk_key "type:id:index"
+        text chunk_key "type:source_hash:index（内容寻址）"
+        text row_key "type:id（块属于哪一行）"
         text chunk_text
         text source_hash "复用判据"
         text entity_fingerprint
         text embedding_model
-        text vector_index "blob"
+        text vector_index "sqlite-vec"
         text embedding_status "pending/ready"
     }
     search_vector_embeddings {
         int rowid PK
-        blob embedding "384 维 f32"
-        text source_hash
+        blob embedding "vec0 float[384]"
+        text source_hash "vec0 auxiliary"
     }
 ```
 
@@ -222,7 +223,7 @@ erDiagram
 | `relation_type [[目标]]`、`[[目标]]` | `relation(row)` | `to_name` 存原文；目标不存在则 `to_id` 为 `NULL`（unresolved） |
 | 文件本身 | `entity.file_path` + `checksum` | checksum 决定"这次要不要重写索引" |
 | ↳ 每一条 entity/observation/relation | 一条 `search_index` 行 | `content_stems` 由**标题/正文/permalink/文件路径/tags 的变体**拼成（`search::index_rows`） |
-| 正文（仅 `--embeddings`） | `search_vector_chunks` + `search_vector_embeddings` | 900 字符切块、120 重叠；向量按 `source_hash` 复用 |
+| 正文（仅 `--embeddings`） | `search_vector_chunks` + `search_vector_embeddings` | 标题 + 900 字符预算切块；向量按 `source_hash` 复用，块键内容寻址 |
 
 三个身份标识，别混：
 
@@ -343,17 +344,18 @@ flowchart LR
 flowchart TB
     A["reindex --embeddings"] --> B["先 reconcile：文本索引对齐 vault"]
     B --> C["semantic_rows<br/>取本项目全部 search_index 行（按 type, id）"]
-    C --> D["chunking：900 字符 / 120 重叠<br/>chunk_key = type:id:index"]
-    D --> E{"source_hash 未变?"}
+    C --> D["chunking：标题 + 900 字符预算<br/>chunk_key = type:source_hash:index"]
+    D --> E{"块键命中且 source_hash 相同?"}
     E -->|"是（复用）"| F["沿用已存向量"]
     E -->|否| G["ONNX bge-small-en-v1.5<br/>384 维、CLS pooling、归一化"]
-    G --> H["写 search_vector_chunks + search_vector_embeddings（BLOB）<br/>embedding_status = ready"]
+    G --> H["写 search_vector_chunks + vec0 search_vector_embeddings<br/>embedding_status = ready"]
     F --> H
     H --> I["EmbeddingReport：chunks / reused / embedded"]
 ```
 
-向量存 BLOB、在 Rust 里算余弦，而不是 `sqlite-vec` 的 `vec0` 虚表：两者都是精确 KNN，
-结果与参考实现逐行相等，区别只落在 `vector_index` 标记（`blob`）上。
+向量存进同款 `vec0` 虚表；检索用 `embedding MATCH ? AND k = ?`，再 join manifest 的
+`rowid/source_hash`，最后把 L2 距离转换成 `1 - d²/2`。`vector_index` 标记与参考实现
+一致，都是 `sqlite-vec`。
 
 ---
 
@@ -404,7 +406,7 @@ flowchart TB
 flowchart TB
     A["query 文本"] --> B["embed_query<br/>bge-small → 384 维"]
     B --> C["候选窗口<br/>无重排：max((page_size+1+offset)×10, 100)<br/>有重排：max(100, candidates×4) + tail×10<br/>tail = max(0, page_size+1+offset − candidates)"]
-    C --> D["逐 chunk 算余弦<br/>chunk_key 解析出 type:id"]
+    C --> D["逐 chunk 算余弦<br/>row_key 给出 type:id"]
     D --> E{"score ≥ min_similarity?"}
     E -->|否| E1["丢弃（默认 0.55）"]
     E -->|是| F["每个检索行只留最佳 chunk<br/>并列按 chunk_key 定序"]
@@ -492,7 +494,7 @@ flowchart TB
 | 混合融合 | `max + 0.3 × min`（`max+0.3*min/v1`） | `search::vector::FUSION_BONUS` |
 | FTS gate | `0.0` | `FTS_GATE_THRESHOLD` |
 | 向量通道过滤扫描上限 | `50000` 行 | `VECTOR_FILTER_SCAN_LIMIT` |
-| chunk 长度 / 重叠 | `900` / `120` 字符 | `search::chunking` |
+| chunk 长度 / 重叠 | `900` / `120` 字符（只有单行超长才用重叠窗口） | `search::chunking` |
 | 小笔记全文阈值 / 命中 chunk 数 | `2000` / `5` | `SMALL_NOTE_CONTENT_LIMIT`、`TOP_CHUNKS_PER_RESULT` |
 | 重排窗口 / 池放大 / 文档截断 | `20` / `×4` / `2000` | `runtime::rerank` |
 | 嵌入模型 / 维度 | `BAAI/bge-small-en-v1.5`（onnx-q）/ `384` | `search::embedding` |
@@ -500,7 +502,7 @@ flowchart TB
 | watch 去抖 / tick | `1000ms` / `100ms` | `indexing::watcher` |
 | SQLite | WAL、`busy_timeout=10000`、`synchronous=NORMAL`、`cache_size=-64000`、`wal_autocheckpoint=1000` | `storage::store` |
 | FTS5 分词 | `unicode61 tokenchars 0x2F`，`prefix='1,2,3,4'` | `storage::schema` |
-| schema 版本 | `1` | `storage::schema::SCHEMA_VERSION` |
+| schema 版本 | `2`（`row_key` 升级，0.24.0 #1691） | `storage::schema::SCHEMA_VERSION` |
 | context 默认 | depth `1`、timeframe `7d`、page `1`、page-size `10`、max-related `10` | `main.rs::context_command` |
 
 ---

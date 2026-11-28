@@ -165,6 +165,7 @@ MCP 默认 `search_type=text`。
 | `zzzz-not-present` | `"zzzz-not-present"*` |
 | `rust AND architecture` | `rust* AND architecture*` |
 | `notes/foo.md` | quoted path，不加尾随 `*` |
+| `IT-644 cacheability` | `"IT-644"* AND cacheability*` |
 
 主要规则：
 
@@ -172,6 +173,11 @@ MCP 默认 `search_type=text`。
 - 多词默认使用 AND。
 - Boolean operator 会被保留。
 - 带空格、标点或路径语义的内容可能被转换成 phrase。
+- **只有带标点的那一个词被引号包住**（0.24.0 的 #1657）：`IT-644 cacheability` 拆成
+  `"IT-644"* AND cacheability*`，两个词各自出现即可、不必相邻。旧实现把整条 query 变成一个
+  phrase，于是持有这两个词的笔记反而搜不到。
+- 带 boolean 算子的 query 走 `prepare_boolean_query`，那条按词引号的路径会跳过，算子不会被
+  引成字面量。
 - title 查询不加 prefix wildcard。
 - 引号会转义，避免用户输入直接成为 FTS5 语法。
 
@@ -496,45 +502,45 @@ let vector_matches = ranked_matches(
 
 ```text
 多个 chunk key
-    ↓ 去掉 chunk index
+    ↓ 读出每块所属的行
 一个 `(type, id)` 结果行 key
 ```
 
-chunk key 的格式是：
+0.24.0 起，chunk key 是内容寻址的，**不再编码行 id**：
 
 ```text
-type:id:index
+chunk_key = type : source_hash : index     例如 entity:7f443bba…:1
+row_key   = type : id                      例如 entity:7
 ```
 
-例如：
+原因（#1691）：一次写入会删除并重插该笔记的 search row，行 id 因此变化，而文本没变。
+把 id 编码进以文本哈希为键的 chunk key 会让每个块都失配，一次编辑就重算整篇。所以行
+改由 `row_key` 携带，向量表的 `row_key` 列存的就是它。
+
+搜索时聚合因此读 `row_key`，不再从 chunk key 里拆行 id：
 
 ```text
-entity:7:0
-entity:7:1
-entity:7:2
-```
-
-这些 chunk key 本身都是唯一的，但转换后：
-
-```rust
-entity:7:0  → SearchKey { item_type: "entity", id: 7 }
-entity:7:1  → SearchKey { item_type: "entity", id: 7 }
-entity:7:2  → SearchKey { item_type: "entity", id: 7 }
+entity:7 的两个块
+    ↓ row_key 相同
+SearchKey { item_type: "entity", id: 7 }
 ```
 
 所以：
 
 ```text
-chunk key 唯一
-row key 不唯一
+chunk key 唯一（内容寻址）
+row key 不唯一（一行多块）
 ```
+
+`row_key` 解析不出来时，这一块会被丢弃，而不是挂到一个猜出来的行上——一个没有归属的
+向量出现在结果里比少一条更糟。
 
 `SearchKey` 同时包含 `item_type` 和 `id`，因此不同表里相同 id 也不会冲突：
 
 ```text
-entity:7:0       → (entity, 7)
-observation:7:0  → (observation, 7)
-relation:7:0     → (relation, 7)
+entity:7        → (entity, 7)
+observation:7   → (observation, 7)
+relation:7      → (relation, 7)
 ```
 
 `RowMatch` 保存聚合后的结果：
@@ -556,9 +562,9 @@ pub struct RowMatch {
 字段使用复数 `chunks`，是因为同一结果行可以有多个 chunk：
 
 ```text
-entity:7:0 ─┐
-entity:7:1 ─┼─> RowMatch(entity, 7)
-entity:7:2 ─┘
+entity:7 的块 0 ─┐
+entity:7 的块 1 ─┼─> RowMatch(entity, 7)
+entity:7 的块 2 ─┘
 ```
 
 聚合循环使用：
@@ -1916,8 +1922,15 @@ floor / (index + 2)
 ```rust
 impl RerankProvider for OnnxRerankProvider {
     fn rerank(&self, query: &str, documents: &[String]) -> Result<Vec<f32>> {
-        let ranked = model.rerank(query, texts, false, None)?;
-        ...
+        // 每 8 个文档一批（0.24.0 #1555），批内按模型返回的下标写回全局位置。
+        for (offset, batch) in documents.chunks(8).enumerate() {
+            let base = offset * 8;
+            let ranked = model.rerank(query, texts, false, None)?;
+            for result in ranked {
+                scores[base + result.index] = squash_logit(result.score)?;
+            }
+        }
+        Ok(scores)
     }
 }
 ```
@@ -1927,6 +1940,9 @@ fastembed 返回的是按模型分数排好序的结果，但 provider 会按照
 ```text
 输入文档顺序 → 模型分数数组
 ```
+
+分批只影响峰值内存，不影响结果：每个文档的分数与批次组成无关。写回时用的是
+`checked_add`，一个报出批外下标的 provider 会得到错误，而不是悄悄写进另一批的槽位。
 
 这是因为 `rerank_and_paginate` 需要自己控制稳定排序和分页语义。
 

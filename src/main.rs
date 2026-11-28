@@ -21,9 +21,12 @@ use tokio::sync::Mutex;
 
 use auto_memory::adapters::mcp::http::{
     DEFAULT_HTTP_HOST, DEFAULT_HTTP_PATH, DEFAULT_HTTP_PORT, HostAllowlist, HttpServer, bind,
-    serve_on_guarded,
+    serve_on_guarded, serve_sse_on_guarded,
 };
 use auto_memory::adapters::mcp::{McpServer, ensure_project};
+use auto_memory::application::activity::{
+    ActivityOptions, recent_context, recent_rows, render_activity_text,
+};
 use auto_memory::application::context::{ContextOptions, build_context, render_plain};
 use auto_memory::application::schema::SchemaService;
 use auto_memory::application::schema_tools;
@@ -32,11 +35,12 @@ use auto_memory::domain::permalink::generate_permalink;
 use auto_memory::domain::search::SearchItemType;
 use auto_memory::domain::timeframe;
 use auto_memory::hooks::{
-    Harness, HookEvent, build_session_brief, checkpoint_prompt, load_harness_settings, mapping_dir,
-    normalize,
+    Harness, HookEvent, build_session_brief, capture, checkpoint_note, checkpoint_prompt,
+    install as hook_install, load_harness_settings, mapping_dir, normalize,
 };
 use auto_memory::indexing::{
-    DEFAULT_WATCH_WINDOW, IndexOptions, IndexService, VaultWatcher, watch_once, watch_vault,
+    DEFAULT_WATCH_WINDOW, IndexOptions, IndexService, RebuildOptions, VaultWatcher, rebuild_vault,
+    watch_once, watch_vault,
 };
 use auto_memory::runtime::{
     DEFAULT_RERANKER_CANDIDATES, DEFAULT_RERANKER_MAX_DOCUMENT_CHARS, MODEL_CACHE_ENV,
@@ -105,6 +109,16 @@ enum Command {
     Find(FindArgs),
     /// Print the last lines of recently updated notes.
     Tail(TailArgs),
+    /// Show recently updated notes and their graph context.
+    Recent(RecentArgs),
+    /// Show entities that have no relations.
+    Orphans(OrphansArgs),
+    /// Inspect retrieval projections.
+    #[command(subcommand)]
+    Inspect(InspectCommand),
+    /// Access the MCP tool surface from the CLI.
+    #[command(subcommand)]
+    Tool(ToolCommand),
     /// Print a manual page, or list the available ones.
     Man(ManArgs),
     /// Import a document as a searchable sidecar note.
@@ -118,6 +132,10 @@ enum Command {
     Okf(OkfCommand),
     /// Remove index entries for files the ignore rules now exclude.
     Prune(PruneArgs),
+    /// Format markdown, JSON, and canvas files with the configured formatter.
+    Format(FormatArgs),
+    /// Drop all derived index rows, keeping project registrations.
+    Reset(ResetArgs),
     /// Read or write the user configuration file.
     #[command(subcommand)]
     Config(ConfigCommand),
@@ -136,6 +154,41 @@ struct PruneArgs {
     /// List what would be removed without removing it.
     #[arg(long)]
     dry_run: bool,
+    /// Skip the confirmation prompt.
+    #[arg(long)]
+    yes: bool,
+}
+
+/// `auto-memory format [path] [--project NAME] [--command CMD]`.
+#[derive(Args)]
+struct FormatArgs {
+    /// File or directory to format; defaults to the whole project.
+    #[arg(value_name = "PATH")]
+    path: Option<PathBuf>,
+    /// Project to format when no path is given.
+    #[arg(long, value_name = "NAME")]
+    project: Option<String>,
+    /// Index database used to resolve the project.
+    #[arg(long, value_name = "DB")]
+    index: Option<PathBuf>,
+    /// Formatter command; `{file}` is replaced with the path.
+    #[arg(long, value_name = "CMD")]
+    command: Option<String>,
+    /// List the files without running the formatter.
+    #[arg(long)]
+    dry_run: bool,
+}
+
+/// `auto-memory reset [--reindex] [--yes]`.
+#[derive(Args)]
+struct ResetArgs {
+    /// Index database (defaults to `AUTO_MEMORY_INDEX`, the user config file, then
+    /// the standard path).
+    #[arg(long, value_name = "DB")]
+    index: Option<PathBuf>,
+    /// Rebuild every project from its vault after clearing.
+    #[arg(long)]
+    reindex: bool,
     /// Skip the confirmation prompt.
     #[arg(long)]
     yes: bool,
@@ -211,6 +264,22 @@ struct WikiArgs {
 enum ImportCommand {
     /// Extract a document's text into a sidecar note beside it.
     Document(ImportDocumentArgs),
+    /// Import a ChatGPT conversations.json export.
+    Chatgpt(ImportChatgptArgs),
+    /// Import a line-delimited memory.json entity/relation log.
+    MemoryJson(ImportMemoryJsonArgs),
+    /// Import a Claude.ai conversations.json export.
+    #[command(subcommand)]
+    Claude(ClaudeImportCommand),
+}
+
+/// `auto-memory import claude <conversations|projects>`.
+#[derive(Subcommand)]
+enum ClaudeImportCommand {
+    /// Import Claude.ai conversations.
+    Conversations(ImportClaudeArgs),
+    /// Import Claude.ai projects and their documents.
+    Projects(ImportClaudeProjectsArgs),
 }
 
 /// `auto-memory import document <path>`.
@@ -231,6 +300,58 @@ struct ImportDocumentArgs {
     /// Replace a sidecar that a previous import wrote.
     #[arg(long)]
     replace: bool,
+}
+
+/// `auto-memory import chatgpt [conversations.json] [--folder DIR]`.
+#[derive(Args)]
+struct ImportChatgptArgs {
+    /// Path to the ChatGPT `conversations.json` export.
+    #[arg(value_name = "FILE", default_value = "conversations.json")]
+    conversations_json: PathBuf,
+    /// Folder below the project root for the imported notes.
+    #[arg(long, value_name = "DIR", default_value = "conversations")]
+    folder: String,
+    #[command(flatten)]
+    posix: PosixArgs,
+}
+
+/// `auto-memory import memory-json [memory.json] [--destination-folder DIR]`.
+#[derive(Args)]
+struct ImportMemoryJsonArgs {
+    /// Path to the line-delimited `memory.json` log.
+    #[arg(value_name = "FILE", default_value = "memory.json")]
+    json_path: PathBuf,
+    /// Optional folder below the project root.
+    #[arg(long = "destination-folder", value_name = "DIR", default_value = "")]
+    destination_folder: String,
+    #[command(flatten)]
+    posix: PosixArgs,
+}
+
+/// `auto-memory import claude [conversations.json] [--folder DIR]`.
+#[derive(Args)]
+struct ImportClaudeArgs {
+    /// Path to the Claude.ai `conversations.json` export.
+    #[arg(value_name = "FILE", default_value = "conversations.json")]
+    conversations_json: PathBuf,
+    /// Folder below the project root for the imported notes.
+    #[arg(long, value_name = "DIR", default_value = "conversations")]
+    folder: String,
+    #[command(flatten)]
+    posix: PosixArgs,
+}
+
+/// `auto-memory import claude projects [projects.json] [--base-folder DIR]`.
+#[derive(Args)]
+struct ImportClaudeProjectsArgs {
+    /// Path to the Claude.ai `projects.json` export.
+    #[arg(value_name = "FILE", default_value = "projects.json")]
+    projects_json: PathBuf,
+    /// Base folder below the project root.
+    #[arg(long, value_name = "DIR", default_value = "projects")]
+    base_folder: String,
+    #[command(flatten)]
+    posix: PosixArgs,
 }
 
 /// Shared flags for the POSIX-style read verbs: which index and project to read.
@@ -325,6 +446,287 @@ struct TailArgs {
     posix: PosixArgs,
 }
 
+/// `auto-memory recent [--timeframe 7d] [--type entity] ...`.
+#[derive(Args)]
+struct RecentArgs {
+    /// Window to inspect, such as `7d`, `24h`, or an ISO date.
+    #[arg(long, value_name = "WINDOW", default_value = "7d")]
+    timeframe: String,
+    /// Item type to include: `entity`, `relation`, or `observation`.
+    #[arg(long = "type", value_name = "TYPE")]
+    types: Vec<String>,
+    /// Relation hops to traverse.
+    #[arg(long, value_name = "N", default_value_t = 1)]
+    depth: u32,
+    /// One-indexed page.
+    #[arg(long, value_name = "N", default_value_t = 1)]
+    page: u32,
+    /// Items per page (maximum 100).
+    #[arg(long, value_name = "N", default_value_t = 10)]
+    page_size: u32,
+    /// Emit the reference JSON rows instead of the briefing.
+    #[arg(long)]
+    json: bool,
+    #[command(flatten)]
+    posix: PosixArgs,
+}
+
+/// `auto-memory orphans [--project NAME] [--json]`.
+#[derive(Args)]
+struct OrphansArgs {
+    /// Emit JSON (`external_id`, `title`, `note_type`, `file_path`).
+    #[arg(long)]
+    json: bool,
+    #[command(flatten)]
+    posix: PosixArgs,
+}
+
+/// `auto-memory inspect <chunks>`.
+#[derive(Subcommand)]
+enum InspectCommand {
+    /// Show search rows and vector chunks for one note.
+    Chunks(InspectChunksArgs),
+    /// Show the retrieval stages behind one query.
+    Query(InspectQueryArgs),
+}
+
+/// `auto-memory inspect chunks <identifier>`.
+#[derive(Args)]
+struct InspectChunksArgs {
+    /// Note path, permalink, or title.
+    identifier: String,
+    /// Emit the reference-shaped JSON response.
+    #[arg(long)]
+    json: bool,
+    #[command(flatten)]
+    posix: PosixArgs,
+}
+
+/// `auto-memory inspect query <query>`.
+#[derive(Args)]
+struct InspectQueryArgs {
+    /// Text query to inspect.
+    query: String,
+    /// Retrieval mode: `text`, `vector`, or `hybrid`.
+    #[arg(long, value_name = "MODE", default_value = "text")]
+    mode: String,
+    /// Result page.
+    #[arg(long, default_value_t = 1)]
+    page: u32,
+    /// Results per page.
+    #[arg(long, default_value_t = 10)]
+    page_size: u32,
+    /// Emit the trace JSON.
+    #[arg(long)]
+    json: bool,
+    #[command(flatten)]
+    posix: PosixArgs,
+    #[command(flatten)]
+    embed: EmbeddingArgs,
+}
+
+/// `auto-memory tool <list|call>`.
+#[derive(Subcommand)]
+enum ToolCommand {
+    /// List the MCP tools this build exposes.
+    List,
+    /// Call one MCP tool with a JSON arguments object.
+    Call(ToolCallArgs),
+    /// Write a note.
+    WriteNote(ToolWriteNoteArgs),
+    /// Read a note.
+    ReadNote(ToolReadNoteArgs),
+    /// Delete a note or directory.
+    DeleteNote(ToolDeleteNoteArgs),
+    /// Edit a note.
+    EditNote(ToolEditNoteArgs),
+    /// Build graph context for a memory URL.
+    BuildContext(ToolBuildContextArgs),
+    /// Show recent activity.
+    RecentActivity(ToolRecentActivityArgs),
+    /// Search notes.
+    SearchNotes(ToolSearchNotesArgs),
+    /// List projects as JSON.
+    ListProjects(ToolListArgs),
+    /// List cloud workspaces (always empty locally).
+    ListWorkspaces(ToolListArgs),
+    /// Validate notes against schemas.
+    SchemaValidate(ToolSchemaArgs),
+    /// Infer a schema from notes.
+    SchemaInfer(ToolSchemaInferArgs),
+    /// Show schema drift.
+    SchemaDiff(ToolSchemaArgs),
+}
+
+/// `auto-memory tool call <name> [--arguments JSON]`.
+#[derive(Args)]
+struct ToolCallArgs {
+    /// MCP tool name, such as `search_notes` or `write_note`.
+    name: String,
+    /// JSON object of tool arguments.
+    #[arg(long, value_name = "JSON", default_value = "{}")]
+    arguments: String,
+    /// Print the structured result instead of the text surface.
+    #[arg(long)]
+    json: bool,
+    #[command(flatten)]
+    posix: PosixArgs,
+}
+
+#[derive(Args)]
+struct ToolWriteNoteArgs {
+    #[arg(long)]
+    title: String,
+    #[arg(long)]
+    folder: String,
+    #[arg(long)]
+    content: Option<String>,
+    #[arg(long = "tag")]
+    tags: Vec<String>,
+    #[arg(long = "type", default_value = "note")]
+    note_type: String,
+    #[arg(long)]
+    overwrite: bool,
+    #[arg(long)]
+    json: bool,
+    #[command(flatten)]
+    posix: PosixArgs,
+}
+
+#[derive(Args)]
+struct ToolReadNoteArgs {
+    identifier: String,
+    #[arg(long = "frontmatter", alias = "include-frontmatter")]
+    include_frontmatter: bool,
+    #[arg(long)]
+    json: bool,
+    #[command(flatten)]
+    posix: PosixArgs,
+}
+
+#[derive(Args)]
+struct ToolDeleteNoteArgs {
+    identifier: String,
+    #[arg(long)]
+    is_directory: bool,
+    #[arg(long)]
+    json: bool,
+    #[command(flatten)]
+    posix: PosixArgs,
+}
+
+#[derive(Args)]
+struct ToolEditNoteArgs {
+    identifier: String,
+    #[arg(long)]
+    operation: String,
+    #[arg(long)]
+    content: String,
+    #[arg(long = "find-text")]
+    find_text: Option<String>,
+    #[arg(long)]
+    section: Option<String>,
+    #[arg(long, default_value_t = 1)]
+    expected_replacements: u64,
+    #[arg(long = "no-replace-subsections")]
+    no_replace_subsections: bool,
+    #[arg(long)]
+    json: bool,
+    #[command(flatten)]
+    posix: PosixArgs,
+}
+
+#[derive(Args)]
+struct ToolBuildContextArgs {
+    url: String,
+    #[arg(long, default_value_t = 1)]
+    depth: u32,
+    #[arg(long, default_value = "7d")]
+    timeframe: String,
+    #[arg(long, default_value_t = 1)]
+    page: u32,
+    #[arg(long, default_value_t = 10)]
+    page_size: u32,
+    #[arg(long, default_value_t = 10)]
+    max_related: u32,
+    #[arg(long)]
+    json: bool,
+    #[command(flatten)]
+    posix: PosixArgs,
+}
+
+#[derive(Args)]
+struct ToolRecentActivityArgs {
+    #[arg(long = "type")]
+    types: Vec<String>,
+    #[arg(long, default_value_t = 1)]
+    depth: u32,
+    #[arg(long, default_value = "7d")]
+    timeframe: String,
+    #[arg(long, default_value_t = 1)]
+    page: u32,
+    #[arg(long, default_value_t = 10)]
+    page_size: u32,
+    #[arg(long)]
+    json: bool,
+    #[command(flatten)]
+    posix: PosixArgs,
+}
+
+#[derive(Args)]
+struct ToolSearchNotesArgs {
+    #[arg(default_value = "")]
+    query: String,
+    #[arg(long)]
+    permalink: bool,
+    #[arg(long)]
+    title: bool,
+    #[arg(long)]
+    vector: bool,
+    #[arg(long)]
+    hybrid: bool,
+    #[arg(long = "after_date", alias = "after-date")]
+    after_date: Option<String>,
+    #[arg(long = "tag")]
+    tags: Vec<String>,
+    #[arg(long)]
+    status: Option<String>,
+    #[arg(long = "type")]
+    note_types: Vec<String>,
+    #[arg(long = "entity-type")]
+    entity_types: Vec<String>,
+    #[arg(long = "category")]
+    categories: Vec<String>,
+    #[arg(long = "meta")]
+    meta: Vec<String>,
+    #[arg(long)]
+    json: bool,
+    #[command(flatten)]
+    posix: PosixArgs,
+}
+
+#[derive(Args)]
+struct ToolListArgs {
+    #[command(flatten)]
+    posix: PosixArgs,
+}
+
+#[derive(Args)]
+struct ToolSchemaArgs {
+    target: Option<String>,
+    #[command(flatten)]
+    posix: PosixArgs,
+}
+
+#[derive(Args)]
+struct ToolSchemaInferArgs {
+    note_type: String,
+    #[arg(long, default_value_t = 0.25)]
+    threshold: f64,
+    #[command(flatten)]
+    posix: PosixArgs,
+}
+
 /// `auto-memory man [topic] [--list]`.
 #[derive(Args)]
 struct ManArgs {
@@ -333,6 +735,9 @@ struct ManArgs {
     /// List the available pages.
     #[arg(long)]
     list: bool,
+    /// Man root to install into (`man install`).
+    #[arg(long, value_name = "DIR")]
+    dir: Option<PathBuf>,
     /// Accepted for symmetry with the other read verbs; the manual is static, so it is
     /// not used. Taking the flag keeps one command line usable for every verb.
     #[command(flatten)]
@@ -460,6 +865,13 @@ struct WatchArgs {
 }
 
 /// `auto-memory mcp --vault <dir> --index <db>`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum McpTransport {
+    Stdio,
+    Http,
+    Sse,
+}
+
 #[derive(Args)]
 struct McpArgs {
     /// Vault directory to serve (defaults to the registered project's vault).
@@ -475,6 +887,9 @@ struct McpArgs {
     /// Serve the Streamable HTTP transport instead of stdio.
     #[arg(long)]
     http: bool,
+    /// Transport: `stdio`, `streamable-http`, or `sse`.
+    #[arg(long, value_name = "TRANSPORT")]
+    transport: Option<String>,
     /// HTTP bind host.
     #[arg(long, value_name = "HOST")]
     host: Option<String>,
@@ -513,6 +928,18 @@ struct StatusArgs {
     /// Report readiness per stage as JSON (upstream 0.24.0 #1414).
     #[arg(long)]
     json: bool,
+    /// Include the vault path and per-stage detail.
+    #[arg(long)]
+    verbose: bool,
+    /// Accepted for reference parity; status is already synchronous.
+    #[arg(long)]
+    wait: bool,
+    /// Force local routing (the only supported route).
+    #[arg(long)]
+    local: bool,
+    /// Force cloud routing; not supported by this port.
+    #[arg(long)]
+    cloud: bool,
 }
 
 /// `auto-memory doctor`.
@@ -550,8 +977,56 @@ enum ProjectCommand {
     Remove(ProjectRemoveArgs),
     /// Show or set the default project.
     Default(ProjectDefaultArgs),
+    /// List files in a project.
+    Ls(ProjectLsArgs),
+    /// Show graph statistics for a project.
+    Info(ProjectInfoArgs),
+    /// Point a project at a new filesystem location.
+    Move(ProjectMoveArgs),
     /// Reindex one project's vault.
     Index(ProjectIndexArgs),
+}
+
+/// `project ls --name <name> [path]`.
+#[derive(Args)]
+struct ProjectLsArgs {
+    /// Project name.
+    #[arg(long, value_name = "NAME")]
+    name: String,
+    /// Optional directory below the project root.
+    #[arg(value_name = "PATH", default_value = "")]
+    path: String,
+    /// Index database (defaults to `AUTO_MEMORY_INDEX`, the user config file, then
+    /// the standard per-user path).
+    #[arg(long, value_name = "DB")]
+    index: Option<PathBuf>,
+}
+
+/// `project info <name>`.
+#[derive(Args)]
+struct ProjectInfoArgs {
+    /// Project name or permalink.
+    name: String,
+    /// Index database (defaults to `AUTO_MEMORY_INDEX`, the user config file, then
+    /// the standard per-user path).
+    #[arg(long, value_name = "DB")]
+    index: Option<PathBuf>,
+    /// Emit JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+/// `project move <name> <new-path>`.
+#[derive(Args)]
+struct ProjectMoveArgs {
+    /// Project name or permalink.
+    name: String,
+    /// New absolute (or cwd-relative) path.
+    new_path: String,
+    /// Index database (defaults to `AUTO_MEMORY_INDEX`, the user config file, then
+    /// the standard per-user path).
+    #[arg(long, value_name = "DB")]
+    index: Option<PathBuf>,
 }
 
 /// `project index <name>`.
@@ -729,10 +1204,11 @@ struct SchemaInferArgs {
     text: bool,
 }
 
-/// `auto-memory hook <session-start|pre-compact>`.
+/// `auto-memory hook <verb>`.
 #[derive(Args)]
 struct HookArgs {
-    /// Hook verb: `session-start` or `pre-compact`.
+    /// Hook verb: `session-start`, `pre-compact`, `stop`, `flush`, `status`,
+    /// `install`, or `remove`.
     verb: String,
     /// Harness emitting the hook (`claude`, `codex`, `pi`, `tact`, or
     /// `deepseek`).
@@ -748,6 +1224,9 @@ struct HookArgs {
     /// Project directory the mapping is resolved against.
     #[arg(long, value_name = "DIR")]
     project_dir: Option<PathBuf>,
+    /// Retention window in days for `flush` (archived and unresolved trace).
+    #[arg(long, value_name = "DAYS", default_value_t = 30)]
+    older_than_days: u64,
 }
 
 /// `auto-memory search --index <db> --project <permalink> [filters] <query>`.
@@ -830,11 +1309,17 @@ fn main() -> ExitCode {
         Command::Ls(args) => async_command(ls_command(args)),
         Command::Find(args) => async_command(find_command(args)),
         Command::Tail(args) => async_command(tail_command(args)),
+        Command::Recent(args) => async_command(recent_command(args)),
+        Command::Orphans(args) => async_command(orphans_command(args)),
+        Command::Inspect(command) => async_command(inspect_command(command)),
+        Command::Tool(command) => async_command(tool_command(command)),
         Command::Man(args) => man_command(args),
         Command::Import(command) => async_command(import_command(command)),
         Command::Wiki(command) => async_command(wiki_command(command)),
         Command::Okf(command) => async_command(okf_command(command)),
         Command::Prune(args) => async_command(prune_command(args)),
+        Command::Format(args) => async_command(format_command(args)),
+        Command::Reset(args) => async_command(reset_command(args)),
         Command::Context(args) => async_command(context_command(args)),
         Command::Schema(command) => async_command(schema_command(command)),
         Command::Hook(args) => async_command(hook_command(args)),
@@ -1201,13 +1686,23 @@ fn print_schema_outcome(payload: &serde_json::Value, text: &str, text_surface: b
     println!("{}", auto_memory::pycompat::python_json_dumps(payload));
 }
 
-/// `auto-memory hook <session-start|pre-compact> --harness <name>`.
+/// `auto-memory hook <verb> [--harness <name>]`.
 ///
 /// The harness lifecycle entry point. It reads one JSON object on stdin and
 /// prints context on stdout; stdout stays clean because the verb prints exactly
 /// once. Every failure is **fail-open** (exit 0): a hook is advisory and must
 /// never disrupt an agent session.
 async fn hook_command(args: HookArgs) -> ExitCode {
+    if args.verb == "flush" {
+        println!("{}", hook_install::flush(args.older_than_days));
+        return ExitCode::SUCCESS;
+    }
+    if args.verb == "stop" {
+        // Retired Stop hooks from older installs must finish without blocking.
+        println!("{{\"continue\":true}}");
+        return ExitCode::SUCCESS;
+    }
+
     let harness = match args.harness.as_deref() {
         None => Harness::Claude,
         Some(value) => match Harness::parse(value) {
@@ -1231,11 +1726,15 @@ async fn hook_command(args: HookArgs) -> ExitCode {
             }
         },
     };
+    let operator = matches!(args.verb.as_str(), "install" | "remove");
     // A hook verb never fails the caller; diagnostics go to stderr and the
     // process still exits 0.
     if let Err(message) = run_hook(&args.verb, harness, &args).await {
         tracing::warn!("hook {} failed: {message}", args.verb);
         eprintln!("auto-memory hook {}: {message}", args.verb);
+        if operator {
+            return ExitCode::FAILURE;
+        }
     }
     ExitCode::SUCCESS
 }
@@ -1245,18 +1744,53 @@ async fn run_hook(verb: &str, harness: Harness, args: &HookArgs) -> Result<(), S
     let hook_event = match verb {
         "session-start" => HookEvent::SessionStarted,
         "pre-compact" => HookEvent::CompactionImminent,
+        "status" => {
+            let directory = args
+                .project_dir
+                .clone()
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("."));
+            println!("{}", hook_install::status(harness, &directory));
+            return Ok(());
+        }
+        "install" => {
+            println!("{}", hook_install::install(harness)?);
+            return Ok(());
+        }
+        "remove" => {
+            println!("{}", hook_install::remove(harness)?);
+            return Ok(());
+        }
         other => return Err(format!("unknown hook verb: {other}")),
     };
     let payload = read_hook_payload();
     let event = normalize(harness, hook_event, &payload);
 
     let mapping = mapping_dir(args.project_dir.as_deref(), &event.cwd);
-    let (settings, configured) = load_harness_settings(harness, &mapping);
+    let (mut settings, configured) = load_harness_settings(harness, &mapping);
+    // An explicit `--project` is a deliberate route for this invocation, so the
+    // trace records it even before the project row is resolved.
+    if args.project.is_some() {
+        settings.primary_project = args.project.clone();
+    }
+    let capture_folder = if settings.capture_folder.is_empty() {
+        harness.profile().default_capture_folder
+    } else {
+        settings.capture_folder.as_str()
+    };
+    capture::capture(&event, &settings, &mapping, capture_folder);
 
     // Codex, Tact, and the DeepSeek Harness ignore PreCompact stdout and ask for
     // the checkpoint from the post-compaction SessionStart instead, so there is
-    // nothing to print here.
+    // nothing to print here. Claude and Pi take the extractive checkpoint path.
     if matches!(hook_event, HookEvent::CompactionImminent) {
+        if !harness.checkpoint_after_compaction() {
+            if let Err(message) = auto_checkpoint(harness, args, &event, &settings, &mapping).await
+            {
+                tracing::warn!("hook pre-compact checkpoint failed: {message}");
+                eprintln!("auto-memory hook pre-compact: checkpoint write failed: {message}");
+            }
+        }
         return Ok(());
     }
 
@@ -1294,7 +1828,6 @@ async fn run_hook(verb: &str, harness: Harness, args: &HookArgs) -> Result<(), S
     let permalink = permalink.value;
     // An explicit `--project` overrides the mapping; reflect it in the brief so
     // the header and placement guidance name the project actually queried.
-    let mut settings = settings;
     settings.primary_project = Some(permalink.clone());
 
     let index = resolve_index(args.index.clone(), index_from_environment(), &user).value;
@@ -1334,6 +1867,58 @@ async fn run_hook(verb: &str, harness: Harness, args: &HookArgs) -> Result<(), S
         .collect();
     println!("{brief}");
     Ok(())
+}
+
+/// Write the extractive checkpoint for a harness whose `PreCompact` output is
+/// delivered to the model (Claude Code and Pi).
+async fn auto_checkpoint(
+    harness: Harness,
+    args: &HookArgs,
+    event: &auto_memory::hooks::event::NormalizedHookEvent,
+    settings: &auto_memory::hooks::settings::Settings,
+    mapping: &Path,
+) -> Result<(), String> {
+    let Some(permalink) = args
+        .project
+        .clone()
+        .or_else(|| settings.primary_project.clone())
+    else {
+        // A checkpoint must land somewhere intentional; never the default graph.
+        return Ok(());
+    };
+
+    let conversation = checkpoint_note::transcript_turns(&event.transcript_path, harness);
+    if conversation.is_empty() || !conversation.iter().any(|(role, _)| role == "user") {
+        return Ok(());
+    }
+
+    let working_directory = if event.cwd.is_empty() {
+        mapping.to_string_lossy().into_owned()
+    } else {
+        event.cwd.clone()
+    };
+    let draft = checkpoint_note::build_checkpoint(
+        harness.profile(),
+        event,
+        &conversation,
+        &permalink,
+        &working_directory,
+        settings,
+    )?;
+
+    let user = load_user_config();
+    let index = resolve_index(args.index.clone(), index_from_environment(), &user).value;
+    let mut store = Store::open(&index)
+        .await
+        .map_err(|error| format!("failed to open index {}: {error}", index.display()))?;
+    let Some(project) = store
+        .project_by_permalink(&permalink)
+        .await
+        .map_err(|error| format!("failed to read project {permalink}: {error}"))?
+    else {
+        return Err(format!("project not found: {permalink}"));
+    };
+    checkpoint_note::write_checkpoint(&mut store, &project, &draft).await
 }
 
 /// Read the harness hook payload from stdin; junk or an interactive shell
@@ -1461,7 +2046,10 @@ fn config_show_command(args: ConfigShowArgs) -> ExitCode {
 /// this build does not know, so accepting a typo here would look like it worked
 /// and then vanish on the next write.
 fn config_key_error(key: &str) -> String {
-    format!("unknown config key: {key} (expected `index` or `default_project`)")
+    format!(
+        "unknown config key: {key} (expected `index`, `default_project`, \
+         `formatter_command`, or `formatters.<ext>`)"
+    )
 }
 
 fn config_set_command(args: ConfigSetArgs) -> ExitCode {
@@ -1482,6 +2070,12 @@ fn config_set_command(args: ConfigSetArgs) -> ExitCode {
     match key.as_str() {
         "index" => config.index = Some(PathBuf::from(value)),
         "default_project" => config.default_project = Some(value),
+        "formatter_command" => config.formatter_command = Some(value),
+        _ if key.starts_with("formatters.") => {
+            config
+                .formatters
+                .insert(key["formatters.".len()..].to_ascii_lowercase(), value);
+        }
         other => {
             eprintln!("{}", config_key_error(other));
             return ExitCode::FAILURE;
@@ -1518,6 +2112,12 @@ fn config_unset_command(args: ConfigUnsetArgs) -> ExitCode {
     match key.as_str() {
         "index" => config.index = None,
         "default_project" => config.default_project = None,
+        "formatter_command" => config.formatter_command = None,
+        _ if key.starts_with("formatters.") => {
+            config
+                .formatters
+                .remove(key["formatters.".len()..].to_ascii_lowercase().as_str());
+        }
         other => {
             eprintln!("{}", config_key_error(other));
             return ExitCode::FAILURE;
@@ -1541,8 +2141,193 @@ async fn project_command(command: ProjectCommand) -> ExitCode {
         ProjectCommand::List(args) => project_list_command(args).await,
         ProjectCommand::Remove(args) => project_remove_command(args).await,
         ProjectCommand::Default(args) => project_default_command(args).await,
+        ProjectCommand::Ls(args) => project_ls_command(args).await,
+        ProjectCommand::Info(args) => project_info_command(args).await,
+        ProjectCommand::Move(args) => project_move_command(args).await,
         ProjectCommand::Index(args) => project_index_command(args).await,
     }
+}
+
+/// Resolve one project row by name or permalink.
+async fn project_lookup(
+    index: Option<PathBuf>,
+    identifier: &str,
+) -> std::result::Result<(Store, auto_memory::storage::ProjectRow), String> {
+    let Some((index, _user)) = cli_index(index) else {
+        return Err("could not resolve the index".to_owned());
+    };
+    let store = Store::open(&index)
+        .await
+        .map_err(|error| format!("failed to open index {}: {error}", index.display()))?;
+    let project = store
+        .projects()
+        .await
+        .map_err(|error| format!("failed to read projects: {error}"))?
+        .into_iter()
+        .find(|row| row.name == identifier || row.permalink == identifier)
+        .ok_or_else(|| format!("project not found: {identifier}"))?;
+    Ok((store, project))
+}
+
+/// `project ls --name <name> [path]` — recursively list project files.
+async fn project_ls_command(args: ProjectLsArgs) -> ExitCode {
+    let ProjectLsArgs { name, path, index } = args;
+    let (_, project) = match project_lookup(index, &name).await {
+        Ok(target) => target,
+        Err(message) => {
+            eprintln!("Error: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let root = PathBuf::from(&project.path);
+    if Path::new(&path).is_absolute() {
+        eprintln!("Error: Path must be relative to the project root");
+        return ExitCode::FAILURE;
+    }
+    let target = if path.trim().is_empty() {
+        root.clone()
+    } else {
+        root.join(path.trim())
+    };
+    let canonical_root = match root.canonicalize() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("Error: Path not found: {} ({error})", root.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let canonical_target = match target.canonicalize() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("Error: Path not found: {} ({error})", target.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    if !canonical_target.starts_with(&canonical_root) {
+        eprintln!("Error: Path must stay within the project root");
+        return ExitCode::FAILURE;
+    }
+    if !canonical_target.is_dir() {
+        eprintln!("Error: Path is not a directory: {}", target.display());
+        return ExitCode::FAILURE;
+    }
+
+    let mut files: Vec<(u64, String)> = Vec::new();
+    for entry in walkdir::WalkDir::new(&canonical_target)
+        .into_iter()
+        .filter_map(Result::ok)
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(relative) = entry.path().strip_prefix(&canonical_root) else {
+            continue;
+        };
+        let size = entry.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+        files.push((size, relative.to_string_lossy().replace('\\', "/")));
+    }
+    files.sort_by(|left, right| left.1.cmp(&right.1));
+    if files.is_empty() {
+        println!("No files found in {name} (LOCAL)");
+        return ExitCode::SUCCESS;
+    }
+    println!("\nFiles in {name} (LOCAL):");
+    for (size, relative) in &files {
+        println!("  {size:10} {relative}");
+    }
+    println!("\nTotal: {} files", files.len());
+    ExitCode::SUCCESS
+}
+
+/// `project info <name>` — graph statistics for one project.
+async fn project_info_command(args: ProjectInfoArgs) -> ExitCode {
+    let ProjectInfoArgs { name, index, json } = args;
+    let (store, project) = match project_lookup(index, &name).await {
+        Ok(target) => target,
+        Err(message) => {
+            eprintln!("Error: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let stats = match store.project_stats(project.id).await {
+        Ok(stats) => stats,
+        Err(error) => {
+            eprintln!("Error: failed to read statistics: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if json {
+        print_json(&json!({
+            "name": project.name,
+            "permalink": project.permalink,
+            "path": project.path,
+            "statistics": {
+                "total_entities": stats.entities,
+                "total_observations": stats.observations,
+                "total_relations": stats.relations,
+                "total_unresolved_relations": stats.unresolved_relations,
+                "isolated_entities": stats.isolated_entities,
+            },
+            "embedding_status": Value::Null,
+        }));
+        return ExitCode::SUCCESS;
+    }
+    println!("Project: {}", project.name);
+    println!("Path:    {}", project.path);
+    println!("Permalink: {}", project.permalink);
+    println!("Knowledge Graph:");
+    println!("  Entities:     {}", stats.entities);
+    println!("  Observations: {}", stats.observations);
+    println!("  Relations:    {}", stats.relations);
+    println!("  Unresolved:   {}", stats.unresolved_relations);
+    println!("  Isolated:     {}", stats.isolated_entities);
+    ExitCode::SUCCESS
+}
+
+/// `project move <name> <new-path>` — update the configured path only.
+async fn project_move_command(args: ProjectMoveArgs) -> ExitCode {
+    let ProjectMoveArgs {
+        name,
+        new_path,
+        index,
+    } = args;
+    let (store, project) = match project_lookup(index, &name).await {
+        Ok(target) => target,
+        Err(message) => {
+            eprintln!("Error: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let expanded = if let Some(rest) = new_path.strip_prefix("~/") {
+        std::env::var_os("HOME").map_or_else(
+            || PathBuf::from(&new_path),
+            |home| PathBuf::from(home).join(rest),
+        )
+    } else if new_path == "~" {
+        std::env::var_os("HOME").map_or_else(|| PathBuf::from(&new_path), PathBuf::from)
+    } else {
+        PathBuf::from(&new_path)
+    };
+    let absolute = match std::path::absolute(&expanded) {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("Error: invalid path {new_path:?}: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let path = absolute.to_string_lossy().replace('\\', "/");
+    if let Err(error) = store
+        .upsert_project(&project.name, &project.permalink, &path)
+        .await
+    {
+        eprintln!("Error moving project: {error}");
+        return ExitCode::FAILURE;
+    }
+    println!("moved project '{}' to {path}", project.name);
+    println!();
+    println!("IMPORTANT: only the project configuration was updated.");
+    println!("Move the project's files to {path} yourself; the old copy is untouched.");
+    ExitCode::SUCCESS
 }
 
 /// `project add <name> <path>` — register a vault, then index it.
@@ -2606,6 +3391,7 @@ async fn mcp_command(args: McpArgs) -> ExitCode {
         index,
         project,
         http,
+        transport,
         host,
         port,
         path,
@@ -2615,6 +3401,18 @@ async fn mcp_command(args: McpArgs) -> ExitCode {
         embed,
         rerank,
     } = args;
+    let transport = match transport.as_deref() {
+        Some("stdio") => McpTransport::Stdio,
+        Some("streamable-http") | Some("http") => McpTransport::Http,
+        Some("sse") => McpTransport::Sse,
+        Some(other) => {
+            return usage(&format!(
+                "unknown transport: {other} (expected stdio, streamable-http, or sse)"
+            ));
+        }
+        None if http => McpTransport::Http,
+        None => McpTransport::Stdio,
+    };
     let Some((index, user)) = cli_index(index) else {
         return ExitCode::FAILURE;
     };
@@ -2655,7 +3453,11 @@ async fn mcp_command(args: McpArgs) -> ExitCode {
         vault = %vault.display(),
         index = %index.display(),
         read_only,
-        transport = if http { "http" } else { "stdio" },
+        transport = match transport {
+            McpTransport::Stdio => "stdio",
+            McpTransport::Http => "streamable-http",
+            McpTransport::Sse => "sse",
+        },
         "mcp server starting"
     );
     // The providers are built once and handed to whichever transport runs, so the two
@@ -2691,7 +3493,7 @@ async fn mcp_command(args: McpArgs) -> ExitCode {
     let reranker_candidates = rerank.reranker_candidates;
     let reranker_max_chars = rerank.reranker_max_chars;
 
-    if http {
+    if matches!(transport, McpTransport::Http | McpTransport::Sse) {
         let host = host.as_deref().unwrap_or(DEFAULT_HTTP_HOST);
         let port = port.unwrap_or(DEFAULT_HTTP_PORT);
         let path = path.as_deref().unwrap_or(DEFAULT_HTTP_PATH);
@@ -2731,10 +3533,22 @@ async fn mcp_command(args: McpArgs) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        return match serve_on_guarded(server, listener, path, allow, shutdown_signal()).await {
+        let served = if transport == McpTransport::Sse {
+            serve_sse_on_guarded(server, listener, allow, shutdown_signal()).await
+        } else {
+            serve_on_guarded(server, listener, path, allow, shutdown_signal()).await
+        };
+        return match served {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("mcp http server failed: {error}");
+                eprintln!(
+                    "mcp {} server failed: {error}",
+                    if transport == McpTransport::Sse {
+                        "sse"
+                    } else {
+                        "http"
+                    }
+                );
                 ExitCode::FAILURE
             }
         };
@@ -2937,7 +3751,16 @@ async fn status_command(args: StatusArgs) -> ExitCode {
         index,
         project: permalink,
         json,
+        verbose,
+        wait,
+        local: _local,
+        cloud,
     } = args;
+    if cloud {
+        eprintln!("cloud routing is not supported by this port; use --local");
+        return ExitCode::FAILURE;
+    }
+    let _ = wait;
     let Some((index, _user)) = cli_index(index) else {
         return ExitCode::FAILURE;
     };
@@ -2981,6 +3804,7 @@ async fn status_command(args: StatusArgs) -> ExitCode {
     let report = serde_json::json!({
         "project": project.name,
         "permalink": project.permalink,
+        "path": project.path,
         "phase": phase,
         "stages": {
             // The files stage is ready when every markdown file has an entity row.
@@ -3002,6 +3826,9 @@ async fn status_command(args: StatusArgs) -> ExitCode {
     }
     println!("project:   {}", project.name);
     println!("permalink: {}", project.permalink);
+    if verbose {
+        println!("path:      {}", project.path);
+    }
     println!("phase:     {phase}");
     println!(
         "files:     {} on disk, {} indexed",
@@ -3009,6 +3836,21 @@ async fn status_command(args: StatusArgs) -> ExitCode {
     );
     println!("relations: {}", counts.relations);
     println!("observations: {}", counts.observations);
+    if verbose {
+        println!(
+            "stages:    files={} relations={} embeddings=unknown",
+            if files_on_disk as i64 <= counts.entities {
+                "ready"
+            } else {
+                "behind"
+            },
+            if counts.entities > 0 || files_on_disk == 0 {
+                "ready"
+            } else {
+                "behind"
+            }
+        );
+    }
     ExitCode::SUCCESS
 }
 
@@ -3426,6 +4268,761 @@ async fn tail_command(args: TailArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// `auto-memory recent` — recent activity with the same graph context as the
+/// MCP `recent_activity` tool.
+async fn recent_command(args: RecentArgs) -> ExitCode {
+    let RecentArgs {
+        timeframe: window,
+        types: requested_types,
+        depth,
+        page,
+        page_size,
+        json,
+        posix,
+    } = args;
+    if page == 0 {
+        return usage("page must be >= 1");
+    }
+    if page_size == 0 || page_size > 100 {
+        return usage("page-size must be between 1 and 100");
+    }
+    if !(1..=5).contains(&depth) {
+        return usage("depth must be between 1 and 5");
+    }
+
+    let (store, name, _vault) = match posix_target(posix.index, posix.project).await {
+        Ok(target) => target,
+        Err(message) => return usage(&message),
+    };
+    let project = match store.projects().await {
+        Ok(rows) => rows.into_iter().find(|row| row.name == name),
+        Err(error) => return usage(&error.to_string()),
+    };
+    let Some(project) = project else {
+        return usage(&format!("project not found: {name}"));
+    };
+
+    let type_filter_applied = !requested_types.is_empty();
+    let mut types = Vec::new();
+    for raw in &requested_types {
+        match raw.to_lowercase().parse::<SearchItemType>() {
+            Ok(item_type) => types.push(item_type),
+            Err(_) => {
+                return usage(&format!(
+                    "unknown type: {raw} (expected entity, relation, or observation)"
+                ));
+            }
+        }
+    }
+    if types.is_empty() {
+        types.push(SearchItemType::Entity);
+    }
+    let since = match timeframe::parse_timeframe(&window) {
+        Ok(since) => since,
+        Err(error) => return usage(&error.to_string()),
+    };
+    let activity = match recent_context(
+        &store,
+        project.id,
+        &ActivityOptions {
+            types,
+            depth,
+            page,
+            page_size,
+            max_related: 10,
+            since: Some(since),
+            type_filter_applied,
+        },
+    )
+    .await
+    {
+        Ok(activity) => activity,
+        Err(error) => return usage(&error.to_string()),
+    };
+
+    if json {
+        match serde_json::to_string_pretty(&recent_rows(&activity)) {
+            Ok(text) => println!("{text}"),
+            Err(error) => return usage(&format!("failed to serialize activity: {error}")),
+        }
+    } else {
+        println!(
+            "{}",
+            render_activity_text(
+                &project.name,
+                &activity,
+                &window,
+                Some(&project.external_id),
+                type_filter_applied,
+            )
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+/// `auto-memory orphans` — entities without any relation.
+async fn orphans_command(args: OrphansArgs) -> ExitCode {
+    let OrphansArgs { json, posix } = args;
+    let (store, name, _vault) = match posix_target(posix.index, posix.project).await {
+        Ok(target) => target,
+        Err(message) => return usage(&message),
+    };
+    let Some(project) = (match store.projects().await {
+        Ok(rows) => rows,
+        Err(error) => return usage(&error.to_string()),
+    })
+    .into_iter()
+    .find(|row| row.name == name) else {
+        return usage(&format!("project not found: {name}"));
+    };
+    let rows = match store.orphan_entities(project.id).await {
+        Ok(rows) => rows,
+        Err(error) => return usage(&error.to_string()),
+    };
+    if json {
+        let payload: Vec<Value> = rows
+            .iter()
+            .map(|row| {
+                json!({
+                    "external_id": row.external_id,
+                    "title": row.title,
+                    "note_type": row.note_type,
+                    "file_path": row.file_path,
+                })
+            })
+            .collect();
+        print_json(&Value::Array(payload));
+        return ExitCode::SUCCESS;
+    }
+    if rows.is_empty() {
+        println!("No orphan entities in project '{}'", project.name);
+        return ExitCode::SUCCESS;
+    }
+    println!(
+        "{}: Entities Without Relations ({} total)",
+        project.name,
+        rows.len()
+    );
+    println!("TITLE\tFILE PATH\tTYPE");
+    for row in rows {
+        println!("{}\t{}\t{}", row.title, row.file_path, row.note_type);
+    }
+    ExitCode::SUCCESS
+}
+
+/// `auto-memory inspect <chunks>`.
+async fn inspect_command(command: InspectCommand) -> ExitCode {
+    match command {
+        InspectCommand::Chunks(args) => inspect_chunks_command(args).await,
+        InspectCommand::Query(args) => inspect_query_command(args).await,
+    }
+}
+
+async fn inspect_chunks_command(args: InspectChunksArgs) -> ExitCode {
+    let InspectChunksArgs {
+        identifier,
+        json,
+        posix,
+    } = args;
+    let (store, name, _vault) = match posix_target(posix.index, posix.project).await {
+        Ok(target) => target,
+        Err(message) => return usage(&message),
+    };
+    let Some(project) = (match store.projects().await {
+        Ok(rows) => rows,
+        Err(error) => return usage(&error.to_string()),
+    })
+    .into_iter()
+    .find(|row| row.name == name) else {
+        return usage(&format!("project not found: {name}"));
+    };
+    let identifier = identifier
+        .strip_prefix("memory://")
+        .unwrap_or(&identifier)
+        .trim_matches('/');
+    let entity = match store.entity_by_permalink(project.id, identifier).await {
+        Ok(Some(entity)) => Some(entity),
+        Ok(None) => None,
+        Err(error) => return usage(&error.to_string()),
+    };
+    let entity = if entity.is_some() {
+        entity
+    } else {
+        match store.entity_by_file_path(project.id, identifier).await {
+            Ok(Some(entity)) => Some(entity),
+            Ok(None) => match store
+                .entity_by_file_path(project.id, &format!("{identifier}.md"))
+                .await
+            {
+                Ok(Some(entity)) => Some(entity),
+                Ok(None) => match store.entities_by_title(project.id, identifier).await {
+                    Ok(rows) => rows.into_iter().next(),
+                    Err(error) => return usage(&error.to_string()),
+                },
+                Err(error) => return usage(&error.to_string()),
+            },
+            Err(error) => return usage(&error.to_string()),
+        }
+    };
+    let Some(entity) = entity else {
+        return usage(&format!("note not found: {identifier}"));
+    };
+    let inspection = match auto_memory::application::inspect::inspect_chunks(
+        &store, project.id, &entity,
+    )
+    .await
+    {
+        Ok(inspection) => inspection,
+        Err(error) => return usage(&error.to_string()),
+    };
+    if json {
+        match serde_json::to_string_pretty(&inspection) {
+            Ok(text) => println!("{text}"),
+            Err(error) => return usage(&format!("failed to serialize inspection: {error}")),
+        }
+    } else {
+        println!(
+            "{}",
+            auto_memory::application::inspect::render_chunks_text(&inspection)
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+async fn inspect_query_command(args: InspectQueryArgs) -> ExitCode {
+    let InspectQueryArgs {
+        query,
+        mode,
+        page,
+        page_size,
+        json,
+        posix,
+        embed,
+    } = args;
+    if page == 0 || page_size == 0 {
+        return usage("page and page-size must be >= 1");
+    }
+    let (store, name, _vault) = match posix_target(posix.index, posix.project).await {
+        Ok(target) => target,
+        Err(message) => return usage(&message),
+    };
+    let Some(project) = (match store.projects().await {
+        Ok(rows) => rows,
+        Err(error) => return usage(&error.to_string()),
+    })
+    .into_iter()
+    .find(|row| row.name == name) else {
+        return usage(&format!("project not found: {name}"));
+    };
+
+    let mode = mode.to_ascii_lowercase();
+    let (stage, results, total, model) = match mode.as_str() {
+        "text" => {
+            let page = match store
+                .search_text(
+                    project.id,
+                    &TextSearchOptions {
+                        query: Some(query.clone()),
+                        page,
+                        page_size,
+                        ..TextSearchOptions::default()
+                    },
+                )
+                .await
+            {
+                Ok(page) => page,
+                Err(error) => return usage(&error.to_string()),
+            };
+            ("fts", page.results, page.total, None)
+        }
+        "vector" | "hybrid" => {
+            let provider = match embedding_provider(&embed) {
+                Ok(provider) => provider,
+                Err(message) => {
+                    eprintln!("Error: {message}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let query_vector = match provider.embed_query(&query) {
+                Ok(vector) => vector,
+                Err(error) => {
+                    eprintln!("Error: failed to embed the query: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let options = VectorSearchOptions {
+                page,
+                page_size,
+                ..VectorSearchOptions::default()
+            };
+            let page = if mode == "hybrid" {
+                search_hybrid(
+                    &store,
+                    project.id,
+                    &query,
+                    &query_vector,
+                    provider.model_name(),
+                    &options,
+                    None,
+                )
+                .await
+            } else {
+                search_vector(
+                    &store,
+                    project.id,
+                    &query_vector,
+                    provider.model_name(),
+                    &options,
+                    None,
+                )
+                .await
+            };
+            let page = match page {
+                Ok(page) => page,
+                Err(error) => return usage(&error.to_string()),
+            };
+            (
+                if mode == "hybrid" { "hybrid" } else { "vector" },
+                page.results,
+                page.total,
+                Some(provider.model_name().to_owned()),
+            )
+        }
+        other => {
+            return usage(&format!(
+                "unknown mode: {other} (expected text, vector, or hybrid)"
+            ));
+        }
+    };
+
+    let result_values: Vec<Value> = results
+        .into_iter()
+        .enumerate()
+        .filter_map(|(rank, result)| {
+            let mut value = serde_json::to_value(result).ok()?;
+            value["rank"] = Value::from(rank + 1);
+            Some(value)
+        })
+        .collect();
+    let trace = json!({
+        "query": { "text": query, "retrieval_mode": mode },
+        "window": {
+            "limit": page_size,
+            "offset": (page - 1) * page_size,
+            "candidate_limit": page_size,
+            "rerank_pool": 0,
+        },
+        "engine": {
+            "embedding_model": model,
+            "vector_index": if mode == "text" {
+                Value::Null
+            } else {
+                Value::from(auto_memory::storage::VECTOR_INDEX_NAME)
+            },
+            "ready_rows": Value::Null,
+            "pending_rows": Value::Null,
+            "other_identity_rows": Value::Null,
+            "fusion_formula": if mode == "hybrid" { "max + 0.3 * min" } else { "" },
+            "min_similarity": if mode == "text" { 0.0 } else { 0.55 },
+            "min_similarity_source": "config",
+            "reranker": {
+                "enabled": false,
+                "model": Value::Null,
+                "candidates": 0,
+                "applied": false,
+                "skipped_reason": "not configured",
+            },
+        },
+        "stages": [{
+            "name": stage,
+            "count_in": total,
+            "count_out": result_values.len(),
+            "dropped": total.saturating_sub(result_values.len()),
+            "ms": Value::Null,
+            "relaxed_fallback_used": Value::Null,
+        }],
+        "results": result_values,
+        "rejections": [],
+    });
+    if json {
+        print_json(&trace);
+        return ExitCode::SUCCESS;
+    }
+    println!("Retrieval query: {query} ({mode})");
+    println!(
+        "Stage {stage}: {total} in, {} shown",
+        trace["results"].as_array().map_or(0, Vec::len)
+    );
+    for result in trace["results"].as_array().into_iter().flatten() {
+        println!(
+            "  {}. [{}] {}  {}",
+            result["rank"].as_u64().unwrap_or(0),
+            result["type"].as_str().unwrap_or(""),
+            result["title"].as_str().unwrap_or(""),
+            result["file_path"].as_str().unwrap_or("")
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+/// `auto-memory tool <list|call>` — the MCP tool surface from the CLI.
+async fn tool_command(command: ToolCommand) -> ExitCode {
+    match command {
+        ToolCommand::List => {
+            for definition in auto_memory::adapters::mcp::server::tool_definitions() {
+                let name = definition["name"].as_str().unwrap_or_default();
+                let description = definition["description"].as_str().unwrap_or_default();
+                println!("{name}\t{description}");
+            }
+            ExitCode::SUCCESS
+        }
+        ToolCommand::Call(args) => {
+            let ToolCallArgs {
+                name,
+                arguments,
+                json,
+                posix,
+            } = args;
+            let arguments: Value = match serde_json::from_str(&arguments) {
+                Ok(value @ Value::Object(_)) => value,
+                Ok(_) => return usage("--arguments must be a JSON object"),
+                Err(error) => return usage(&format!("invalid --arguments JSON: {error}")),
+            };
+            tool_call(&name, arguments, json, posix).await
+        }
+        ToolCommand::WriteNote(args) => tool_write_note(args).await,
+        ToolCommand::ReadNote(args) => tool_read_note(args).await,
+        ToolCommand::DeleteNote(args) => tool_delete_note(args).await,
+        ToolCommand::EditNote(args) => tool_edit_note(args).await,
+        ToolCommand::BuildContext(args) => tool_build_context(args).await,
+        ToolCommand::RecentActivity(args) => tool_recent_activity(args).await,
+        ToolCommand::SearchNotes(args) => tool_search_notes(args).await,
+        ToolCommand::ListProjects(args) => {
+            tool_call(
+                "list_memory_projects",
+                json!({"output_format": "json"}),
+                true,
+                args.posix,
+            )
+            .await
+        }
+        ToolCommand::ListWorkspaces(_) => {
+            println!("[]");
+            ExitCode::SUCCESS
+        }
+        ToolCommand::SchemaValidate(args) => {
+            let mut arguments = json!({"output_format": "json"});
+            if let Some(target) = args.target {
+                if target.contains('/') || target.contains('.') {
+                    arguments["identifier"] = Value::String(target);
+                } else {
+                    arguments["note_type"] = Value::String(target);
+                }
+            }
+            tool_call("schema_validate", arguments, true, args.posix).await
+        }
+        ToolCommand::SchemaInfer(args) => {
+            tool_call(
+                "schema_infer",
+                json!({
+                    "note_type": args.note_type,
+                    "threshold": args.threshold,
+                    "output_format": "json",
+                }),
+                true,
+                args.posix,
+            )
+            .await
+        }
+        ToolCommand::SchemaDiff(args) => {
+            let Some(note_type) = args.target else {
+                return usage("schema-diff requires a note type");
+            };
+            tool_call(
+                "schema_diff",
+                json!({"note_type": note_type, "output_format": "json"}),
+                true,
+                args.posix,
+            )
+            .await
+        }
+    }
+}
+
+async fn tool_call(name: &str, arguments: Value, json: bool, posix: PosixArgs) -> ExitCode {
+    let (mut store, project_name, vault) = match posix_target(posix.index, posix.project).await {
+        Ok(target) => target,
+        Err(message) => return usage(&message),
+    };
+    let Some(project) = (match store.projects().await {
+        Ok(rows) => rows,
+        Err(error) => return usage(&error.to_string()),
+    })
+    .into_iter()
+    .find(|row| row.name == project_name) else {
+        return usage(&format!("project not found: {project_name}"));
+    };
+    let mut server = McpServer::new(
+        &mut store,
+        project.id,
+        &project.name,
+        &project.external_id,
+        &project.permalink,
+        &vault,
+    );
+    let frame = server
+        .handle(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments },
+        }))
+        .await;
+    let Some(frame) = frame else {
+        return ExitCode::SUCCESS;
+    };
+    if let Some(error) = frame.get("error") {
+        eprintln!(
+            "Error: {}",
+            error["message"].as_str().unwrap_or("tool call failed")
+        );
+        return ExitCode::FAILURE;
+    }
+    let result = &frame["result"];
+    let is_error = result["isError"].as_bool() == Some(true);
+    if json {
+        let payload = result
+            .get("structuredContent")
+            .filter(|value| !value.is_null())
+            .map_or_else(|| result.clone(), Clone::clone);
+        let payload = payload
+            .as_object()
+            .filter(|object| object.len() == 1 && object.contains_key("result"))
+            .map_or(payload.clone(), |object| object["result"].clone());
+        print_json(&payload);
+    } else if let Some(content) = result["content"].as_array() {
+        for item in content {
+            if let Some(text) = item["text"].as_str() {
+                println!("{text}");
+            }
+        }
+    } else {
+        print_json(result);
+    }
+    if is_error {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn read_stdin_text() -> String {
+    use std::io::Read;
+    let mut text = String::new();
+    let _ = std::io::stdin().read_to_string(&mut text);
+    text
+}
+
+async fn tool_write_note(args: ToolWriteNoteArgs) -> ExitCode {
+    let ToolWriteNoteArgs {
+        title,
+        folder,
+        content,
+        tags,
+        note_type,
+        overwrite,
+        json,
+        posix,
+    } = args;
+    let content = content.unwrap_or_else(read_stdin_text);
+    tool_call(
+        "write_note",
+        json!({
+            "title": title,
+            "directory": folder,
+            "content": content,
+            "tags": tags,
+            "note_type": note_type,
+            "overwrite": overwrite,
+        }),
+        json,
+        posix,
+    )
+    .await
+}
+
+async fn tool_read_note(args: ToolReadNoteArgs) -> ExitCode {
+    let ToolReadNoteArgs {
+        identifier,
+        include_frontmatter,
+        json,
+        posix,
+    } = args;
+    let mut arguments = json!({
+        "identifier": identifier,
+        "include_frontmatter": include_frontmatter,
+    });
+    if json {
+        arguments["output_format"] = Value::String("json".to_owned());
+    }
+    tool_call("read_note", arguments, json, posix).await
+}
+
+async fn tool_delete_note(args: ToolDeleteNoteArgs) -> ExitCode {
+    let ToolDeleteNoteArgs {
+        identifier,
+        is_directory,
+        json,
+        posix,
+    } = args;
+    let mut arguments = json!({
+        "identifier": identifier,
+        "is_directory": is_directory,
+        "output_format": "json",
+    });
+    if !json {
+        arguments["output_format"] = Value::String("text".to_owned());
+    }
+    tool_call("delete_note", arguments, json, posix).await
+}
+
+async fn tool_edit_note(args: ToolEditNoteArgs) -> ExitCode {
+    let ToolEditNoteArgs {
+        identifier,
+        operation,
+        content,
+        find_text,
+        section,
+        expected_replacements,
+        no_replace_subsections,
+        json,
+        posix,
+    } = args;
+    let mut arguments = json!({
+        "identifier": identifier,
+        "operation": operation,
+        "content": content,
+        "expected_replacements": expected_replacements,
+        "replace_subsections": !no_replace_subsections,
+    });
+    if let Some(find_text) = find_text {
+        arguments["find_text"] = Value::String(find_text);
+    }
+    if let Some(section) = section {
+        arguments["section"] = Value::String(section);
+    }
+    if json {
+        arguments["output_format"] = Value::String("json".to_owned());
+    }
+    tool_call("edit_note", arguments, json, posix).await
+}
+
+async fn tool_build_context(args: ToolBuildContextArgs) -> ExitCode {
+    let ToolBuildContextArgs {
+        url,
+        depth,
+        timeframe,
+        page,
+        page_size,
+        max_related,
+        json,
+        posix,
+    } = args;
+    tool_call(
+        "build_context",
+        json!({
+            "url": url,
+            "depth": depth,
+            "timeframe": timeframe,
+            "page": page,
+            "page_size": page_size,
+            "max_related": max_related,
+            "output_format": if json { "json" } else { "text" },
+        }),
+        json,
+        posix,
+    )
+    .await
+}
+
+async fn tool_recent_activity(args: ToolRecentActivityArgs) -> ExitCode {
+    let ToolRecentActivityArgs {
+        types,
+        depth,
+        timeframe,
+        page,
+        page_size,
+        json,
+        posix,
+    } = args;
+    let mut arguments = json!({
+        "depth": depth,
+        "timeframe": timeframe,
+        "page": page,
+        "page_size": page_size,
+        "output_format": if json { "json" } else { "text" },
+    });
+    if !types.is_empty() {
+        arguments["type"] = Value::Array(types.into_iter().map(Value::String).collect());
+    }
+    tool_call("recent_activity", arguments, json, posix).await
+}
+
+async fn tool_search_notes(args: ToolSearchNotesArgs) -> ExitCode {
+    let ToolSearchNotesArgs {
+        query,
+        permalink,
+        title,
+        vector,
+        hybrid,
+        after_date,
+        tags,
+        status,
+        note_types,
+        entity_types,
+        categories,
+        meta,
+        json,
+        posix,
+    } = args;
+    let search_type = if hybrid {
+        "hybrid"
+    } else if vector {
+        "vector"
+    } else if permalink {
+        "permalink"
+    } else if title {
+        "title"
+    } else {
+        "text"
+    };
+    let mut metadata = serde_json::Map::new();
+    for expression in meta {
+        let Some((key, value)) = expression.split_once('=') else {
+            return usage("--meta expects key=value");
+        };
+        metadata.insert(key.to_owned(), Value::String(value.to_owned()));
+    }
+    tool_call(
+        "search_notes",
+        json!({
+            "query": query,
+            "search_type": search_type,
+            "after_date": after_date,
+            "tags": tags,
+            "status": status,
+            "note_types": note_types,
+            "entity_types": entity_types,
+            "categories": categories,
+            "metadata_filters": metadata,
+            "output_format": if json { "json" } else { "text" },
+        }),
+        json,
+        posix,
+    )
+    .await
+}
+
 /// Drop the `- [category] ...` lines a concept's body carries.
 ///
 /// The bundle renders observations from their parsed categories, so leaving the raw lines
@@ -3588,6 +5185,220 @@ async fn prune_command(args: PruneArgs) -> ExitCode {
         if removed == 1 { "y" } else { "ies" }
     );
     ExitCode::SUCCESS
+}
+
+/// `auto-memory reset` — clear derived rows, keeping the project registry.
+async fn reset_command(args: ResetArgs) -> ExitCode {
+    let ResetArgs {
+        index,
+        reindex,
+        yes,
+    } = args;
+    let Some((index, _user)) = cli_index(index) else {
+        return ExitCode::FAILURE;
+    };
+    println!(
+        "This deletes the index rows only; markdown notes are untouched. \
+         Use --reindex to rebuild immediately."
+    );
+    if !yes {
+        eprint!("Reset the database index? [y/N] ");
+        use std::io::Write as _;
+        let _ = std::io::stderr().flush();
+        let mut answer = String::new();
+        if std::io::stdin().read_line(&mut answer).is_err()
+            || !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+        {
+            println!("aborted");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let mut store = match Store::open(&index).await {
+        Ok(store) => store,
+        Err(error) => {
+            eprintln!("failed to open index {}: {error}", index.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(error) = store.reset_index().await {
+        eprintln!("failed to reset index: {error}");
+        return ExitCode::FAILURE;
+    }
+    println!("Database reset complete");
+
+    if reindex {
+        let projects = match store.projects().await {
+            Ok(projects) => projects,
+            Err(error) => {
+                eprintln!("failed to read projects: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if projects.is_empty() {
+            println!("No projects configured. Skipping reindex.");
+        } else {
+            println!(
+                "Rebuilding search index for {} project(s)...",
+                projects.len()
+            );
+            for project in projects {
+                if let Err(error) = rebuild_vault(
+                    &mut store,
+                    project.id,
+                    Path::new(&project.path),
+                    &RebuildOptions::new(&project.permalink),
+                )
+                .await
+                {
+                    eprintln!("reindex failed for {}: {error}", project.name);
+                    return ExitCode::FAILURE;
+                }
+            }
+            println!("Reindex complete");
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// `auto-memory format` — run the configured formatter over project files.
+async fn format_command(args: FormatArgs) -> ExitCode {
+    let FormatArgs {
+        path,
+        project,
+        index,
+        command,
+        dry_run,
+    } = args;
+    let user = load_user_config();
+    if let UserConfig::Malformed { path, error } = &user {
+        eprintln!("Error: unusable config {}: {error}", path.display());
+        return ExitCode::FAILURE;
+    }
+    let (default_formatter, formatters) = match &user {
+        UserConfig::Loaded { config, .. } => {
+            (config.formatter_command.clone(), config.formatters.clone())
+        }
+        _ => (None, std::collections::BTreeMap::new()),
+    };
+    let default_formatter = command.or(default_formatter);
+    if default_formatter.is_none() && formatters.is_empty() {
+        eprintln!(
+            "No formatter configured. Set one with:\n  \
+             auto-memory config set formatter_command \"prettier --write {{file}}\"\n  \
+             or: auto-memory config set formatters.md \"mdformat {{file}}\""
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let files: Vec<PathBuf> = if let Some(path) = path {
+        if !path.exists() {
+            eprintln!("Path not found: {}", path.display());
+            return ExitCode::FAILURE;
+        }
+        if path.is_file() {
+            vec![path]
+        } else {
+            formattable_files(&path)
+        }
+    } else {
+        let (_store, _project, vault) = match posix_target(index, project).await {
+            Ok(target) => target,
+            Err(message) => return usage(&message),
+        };
+        formattable_files(&vault)
+    };
+
+    if files.is_empty() {
+        println!("No files found to format.");
+        return ExitCode::SUCCESS;
+    }
+    if dry_run {
+        for file in &files {
+            println!("would format: {}", file.display());
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let mut formatted = 0;
+    let mut skipped = 0;
+    let mut errors = 0;
+    for file in &files {
+        let extension = file
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase);
+        let formatter = extension
+            .as_deref()
+            .and_then(|extension| formatters.get(extension))
+            .cloned()
+            .or_else(|| default_formatter.clone());
+        let Some(formatter) = formatter else {
+            skipped += 1;
+            continue;
+        };
+        let quoted = shell_quote(file);
+        let rendered = if formatter.contains("{file}") {
+            formatter.replace("{file}", &quoted)
+        } else {
+            format!("{formatter} {quoted}")
+        };
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&rendered)
+            .output();
+        match output {
+            Ok(output) if output.status.success() => formatted += 1,
+            Ok(output) => {
+                errors += 1;
+                eprintln!(
+                    "{}: formatter exited {}: {}",
+                    file.display(),
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+            Err(error) => {
+                errors += 1;
+                eprintln!("{}: could not run formatter: {error}", file.display());
+            }
+        }
+    }
+    println!("Formatted: {formatted} file(s)");
+    if skipped > 0 {
+        println!("Skipped: {skipped} file(s) (no formatter for extension)");
+    }
+    if errors > 0 {
+        eprintln!("Errors: {errors} file(s)");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+fn formattable_files(root: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = walkdir::WalkDir::new(root)
+        .into_iter()
+        .filter_map(Result::ok)
+        .map(|entry| entry.into_path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| {
+                        matches!(
+                            extension.to_ascii_lowercase().as_str(),
+                            "md" | "json" | "canvas"
+                        )
+                    })
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+fn shell_quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
 }
 
 /// `auto-memory okf <export|check>` — write or validate an OKF bundle.
@@ -3978,7 +5789,165 @@ fn render_wiki_outcome(outcome: &auto_memory::application::wiki::PageOutcome) ->
 async fn import_command(command: ImportCommand) -> ExitCode {
     match command {
         ImportCommand::Document(args) => import_document_command(args).await,
+        ImportCommand::Chatgpt(args) => import_chatgpt_command(args).await,
+        ImportCommand::MemoryJson(args) => import_memory_json_command(args).await,
+        ImportCommand::Claude(command) => match command {
+            ClaudeImportCommand::Conversations(args) => import_claude_command(args).await,
+            ClaudeImportCommand::Projects(args) => import_claude_projects_command(args).await,
+        },
     }
+}
+
+async fn import_chatgpt_command(args: ImportChatgptArgs) -> ExitCode {
+    let ImportChatgptArgs {
+        conversations_json,
+        folder,
+        posix,
+    } = args;
+    if !conversations_json.is_file() {
+        eprintln!("Error: File not found: {}", conversations_json.display());
+        return ExitCode::FAILURE;
+    }
+    let (mut store, project) = match import_target(posix).await {
+        Ok(target) => target,
+        Err(message) => return usage(&message),
+    };
+    match auto_memory::application::imports::import_chatgpt(
+        &mut store,
+        &project,
+        &conversations_json,
+        &folder,
+    )
+    .await
+    {
+        Ok(summary) => {
+            println!("Imported {} conversations", summary.conversations);
+            println!("Containing {} messages", summary.messages);
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("Error during import: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn import_claude_command(args: ImportClaudeArgs) -> ExitCode {
+    let ImportClaudeArgs {
+        conversations_json,
+        folder,
+        posix,
+    } = args;
+    if !conversations_json.is_file() {
+        eprintln!("Error: File not found: {}", conversations_json.display());
+        return ExitCode::FAILURE;
+    }
+    let (mut store, project) = match import_target(posix).await {
+        Ok(target) => target,
+        Err(message) => return usage(&message),
+    };
+    match auto_memory::application::imports::import_claude(
+        &mut store,
+        &project,
+        &conversations_json,
+        &folder,
+    )
+    .await
+    {
+        Ok(summary) => {
+            println!("Imported {} conversations", summary.conversations);
+            println!("Containing {} messages", summary.messages);
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("Error during import: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn import_claude_projects_command(args: ImportClaudeProjectsArgs) -> ExitCode {
+    let ImportClaudeProjectsArgs {
+        projects_json,
+        base_folder,
+        posix,
+    } = args;
+    if !projects_json.is_file() {
+        eprintln!("Error: File not found: {}", projects_json.display());
+        return ExitCode::FAILURE;
+    }
+    let (mut store, project) = match import_target(posix).await {
+        Ok(target) => target,
+        Err(message) => return usage(&message),
+    };
+    match auto_memory::application::imports::import_claude_projects(
+        &mut store,
+        &project,
+        &projects_json,
+        &base_folder,
+    )
+    .await
+    {
+        Ok(summary) => {
+            println!("Imported {} project documents", summary.documents);
+            println!("Imported {} prompt templates", summary.prompts);
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("Error during import: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn import_memory_json_command(args: ImportMemoryJsonArgs) -> ExitCode {
+    let ImportMemoryJsonArgs {
+        json_path,
+        destination_folder,
+        posix,
+    } = args;
+    if !json_path.is_file() {
+        eprintln!("Error: File not found: {}", json_path.display());
+        return ExitCode::FAILURE;
+    }
+    let (mut store, project) = match import_target(posix).await {
+        Ok(target) => target,
+        Err(message) => return usage(&message),
+    };
+    match auto_memory::application::imports::import_memory_json(
+        &mut store,
+        &project,
+        &json_path,
+        &destination_folder,
+    )
+    .await
+    {
+        Ok(summary) => {
+            println!("Created {} entities", summary.entities);
+            println!("Added {} relations", summary.relations);
+            println!("Skipped {} entities", summary.skipped_entities);
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("Error during import: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Resolve the import target and return the mutable store it writes through.
+async fn import_target(
+    posix: PosixArgs,
+) -> std::result::Result<(Store, auto_memory::storage::records::ProjectRow), String> {
+    let (store, name, _vault) = posix_target(posix.index, posix.project).await?;
+    let project = store
+        .projects()
+        .await
+        .map_err(|error| format!("failed to read projects: {error}"))?
+        .into_iter()
+        .find(|row| row.name == name)
+        .ok_or_else(|| format!("project not found: {name}"))?;
+    Ok((store, project))
 }
 
 async fn import_document_command(args: ImportDocumentArgs) -> ExitCode {
@@ -4106,6 +6075,9 @@ async fn import_document_command(args: ImportDocumentArgs) -> ExitCode {
 
 /// `auto-memory man` — print a manual page.
 fn man_command(args: ManArgs) -> ExitCode {
+    if args.topic.as_deref() == Some("install") {
+        return install_man_pages(args.dir);
+    }
     if args.list || args.topic.is_none() {
         print!("{}", auto_memory::application::manual::render_index());
         return ExitCode::SUCCESS;
@@ -4119,6 +6091,110 @@ fn man_command(args: ManArgs) -> ExitCode {
         None => usage(&format!(
             "no manual entry for '{topic}'; try `auto-memory man --list`"
         )),
+    }
+}
+
+fn install_man_pages(directory: Option<PathBuf>) -> ExitCode {
+    let root = directory.unwrap_or_else(|| {
+        std::env::var_os("HOME").map_or_else(
+            || PathBuf::from(".local/share/man"),
+            |home| PathBuf::from(home).join(".local/share/man"),
+        )
+    });
+    let man1 = root.join("man1");
+    let man3 = root.join("man3");
+    for directory in [&man1, &man3] {
+        if let Err(error) = std::fs::create_dir_all(directory) {
+            eprintln!("could not create {}: {error}", directory.display());
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let main_page = ".TH AUTO-MEMORY 1\n.SH NAME\nauto-memory \\- local-first markdown knowledge base\n\
+        .SH SYNOPSIS\n.B auto-memory\nCOMMAND [OPTIONS]\n.SH DESCRIPTION\n\
+        Markdown in an Obsidian vault is the durable state; SQLite holds a rebuildable \
+        full-text and vector index. The MCP server exposes the graph to agents.\n\
+        .SH SEE ALSO\nauto-memory-search-notes(3), auto-memory-read-note(3), auto-memory-man(3)\n";
+    let path = man1.join("auto-memory.1");
+    if let Err(error) = std::fs::write(&path, main_page) {
+        eprintln!("could not write {}: {error}", path.display());
+        return ExitCode::FAILURE;
+    }
+    println!("installed {}", path.display());
+
+    for page in auto_memory::application::manual::pages() {
+        let path = man3.join(format!("auto-memory-{}.3", page.name));
+        let content = markdown_man_page(page.name, page.body);
+        if let Err(error) = std::fs::write(&path, content) {
+            eprintln!("could not write {}: {error}", path.display());
+            return ExitCode::FAILURE;
+        }
+        println!("installed {}", path.display());
+    }
+
+    if let Ok(output) = std::process::Command::new("manpath").output()
+        && output.status.success()
+    {
+        let root = root.to_string_lossy();
+        let listed = String::from_utf8_lossy(&output.stdout);
+        if !listed
+            .split(':')
+            .any(|entry| entry.trim_end_matches('/') == root)
+        {
+            eprintln!(
+                "warning: {root} is not on your manpath; add it with:\n  \
+                 export MANPATH=\"{root}:$MANPATH\""
+            );
+        }
+    }
+    println!("\nTry: man auto-memory");
+    ExitCode::SUCCESS
+}
+
+fn markdown_man_page(name: &str, body: &str) -> String {
+    let mut out = format!(
+        ".TH \"AUTO-MEMORY-{}\" \"3\"\n.SH NAME\n{name} \\- Auto Memory manual page\n",
+        name.to_uppercase()
+    );
+    let mut in_code = false;
+    for line in body.lines() {
+        if line.starts_with("```") {
+            out.push_str(if in_code { ".fi\n" } else { ".nf\n" });
+            in_code = !in_code;
+            continue;
+        }
+        if in_code {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        if let Some(title) = line.strip_prefix("## ") {
+            out.push_str(&format!(".SS {title}\n"));
+        } else if let Some(title) = line.strip_prefix("# ") {
+            out.push_str(&format!(".SH {title}\n"));
+        } else if let Some(item) = line.strip_prefix("- ") {
+            out.push_str(".IP \\(bu 2\n");
+            out.push_str(&escape_man(item));
+            out.push('\n');
+        } else if line.starts_with('|') {
+            out.push_str(&escape_man(line));
+            out.push('\n');
+        } else if line.is_empty() {
+            out.push_str(".PP\n");
+        } else {
+            out.push_str(&escape_man(line));
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn escape_man(line: &str) -> String {
+    let escaped = line.replace('\\', "\\\\");
+    if escaped.starts_with('.') || escaped.starts_with('\'') {
+        format!("\\&{escaped}")
+    } else {
+        escaped
     }
 }
 

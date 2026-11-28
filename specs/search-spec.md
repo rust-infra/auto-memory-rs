@@ -53,6 +53,8 @@ Table DDL in `models/search.py` (see `docs/data-format.md` §9). Tokenizer:
 - Chunking is ported and verified against `tests/golden/vector/chunks.json`
   (captured by `tools/dump_reference_vectors.py --no-embeddings`): 78 chunks with identical
   `(permalink, chunk_text, source_hash)` triples, no duplicate chunk keys.
+  This is the frozen 0.23.2 corpus; the current 0.24.1 port cuts 63 chunks on the same
+  fixture vault. See `docs/alignment-0.24.md` for the #1335 heading-and-budget change.
 - Implemented constants: `MAX_VECTOR_CHUNK_CHARS = 900`, `VECTOR_CHUNK_OVERLAP_CHARS = 120`,
   `semantic_min_similarity = 0.55`, `semantic_vector_k = 100`.
 - Ranking keeps the best chunk per `(type, id)` row, filters below the similarity threshold,
@@ -78,21 +80,21 @@ Table DDL in `models/search.py` (see `docs/data-format.md` §9). Tokenizer:
   `SMALL_NOTE_CONTENT_LIMIT = 2000` characters; otherwise the best
   `TOP_CHUNKS_PER_RESULT = 5` chunk texts joined by `\n---\n`.
 - **Storage and CLI (8b):** `search_vector_chunks` + `search_vector_embeddings` mirror the
-  reference tables, except that vectors are BLOBs scored in Rust instead of a sqlite-vec
-  `vec0` table (`vector_index = 'blob'`); the reference does exact KNN too, so the math is the
-  same (`d² = 2 - 2·cos` for normalized vectors). `reindex --embeddings` embeds only chunks
-  whose `source_hash` changed (reference upsert semantics) and replaces the project's vector
-  rows transactionally. `search --vector|--hybrid [--min-similarity F]` runs the legs and
-  `--embedding-fixture <json>` replays captured vectors offline.
+  reference tables. The vectors live in the sqlite-vec `vec0` virtual table
+  `(embedding float[384], +source_hash text)`, keyed by the manifest rowid, and
+  `vector_index = 'sqlite-vec'`. Retrieval runs `embedding MATCH ? AND k = ?` in SQLite, joins
+  on `(rowid, source_hash)`, and converts L2 distance to `1 - d²/2`. `reindex --embeddings`
+  embeds only chunks whose `source_hash` changed (reference upsert semantics) and replaces the
+  project's vector rows transactionally. `search --vector|--hybrid [--min-similarity F]` runs
+  the legs and `--embedding-fixture <json>` replays captured vectors offline.
 - **Verified end-to-end:** `tests/vector_golden.rs::stored_vector_index_replays_reference_search`
   builds the vector index through `IndexService::reindex_embeddings`, then matches
   `search/vector-local-index.json` **and** `search/hybrid-rust.json` (rank order, `matched_chunk`
   exact, scores within 1e-4); `tests/cli_golden.rs` does the same through the CLI. The live ONNX
   path was also run manually (`reindex --embeddings` + `search --vector/--hybrid`), producing the
   same order with scores inside the same 1e-4 envelope.
-- **Still open (8b):** the reranker (reference default off), vector-leg filters beyond
-  `entity_types` (the reference prefilters those through an FTS pass), and `vec0`-level storage
-  parity.
+- **Resolved after 8b:** the reranker (8c), vector-leg filters (15b), and `vec0`-level storage
+  parity (now).
 
 ## 4. Hybrid fusion (V)
 

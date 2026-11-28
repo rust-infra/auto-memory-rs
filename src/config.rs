@@ -9,6 +9,7 @@
 //! precedence chains; this module owns loading the file and resolving them, so
 //! the CLI and the hook cannot drift apart on "which index".
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -44,6 +45,10 @@ pub struct Config {
     /// files are the ones that use camelCase (`primaryProject`), because they follow
     /// their host's conventions.
     pub default_project: Option<String>,
+    /// External formatter command; `{file}` is replaced with the path.
+    pub formatter_command: Option<String>,
+    /// Per-extension formatter commands, keyed by extension without the dot.
+    pub formatters: BTreeMap<String, String>,
 }
 
 impl Default for Config {
@@ -57,6 +62,8 @@ impl Default for Config {
             update_permalinks_on_move: false,
             index: None,
             default_project: None,
+            formatter_command: None,
+            formatters: BTreeMap::new(),
         }
     }
 }
@@ -89,6 +96,23 @@ impl Config {
         }
         if let Some(project) = &self.default_project {
             object.insert("default_project".to_owned(), Value::String(project.clone()));
+        }
+        if let Some(command) = &self.formatter_command {
+            object.insert(
+                "formatter_command".to_owned(),
+                Value::String(command.clone()),
+            );
+        }
+        if !self.formatters.is_empty() {
+            object.insert(
+                "formatters".to_owned(),
+                Value::Object(
+                    self.formatters
+                        .iter()
+                        .map(|(key, value)| (key.clone(), Value::String(value.clone())))
+                        .collect(),
+                ),
+            );
         }
         Ok(format!(
             "{}\n",

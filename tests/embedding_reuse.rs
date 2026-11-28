@@ -68,6 +68,36 @@ async fn a_reindex_without_edits_reuses_every_chunk() {
     };
     assert!(first.chunks > 0, "the fixture has chunks");
     assert_eq!(first.embedded, first.chunks);
+    let (table_sql, marker, embeddings): (String, String, i64) = store
+        .with_connection(|connection| {
+            let table_sql: String = connection
+                .query_row(
+                    "SELECT sql FROM sqlite_master
+                      WHERE type = 'table' AND name = 'search_vector_embeddings'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("vec table");
+            let marker: String = connection
+                .query_row(
+                    "SELECT DISTINCT vector_index FROM search_vector_chunks",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("marker");
+            let embeddings: i64 = connection
+                .query_row("SELECT count(*) FROM search_vector_embeddings", [], |row| {
+                    row.get(0)
+                })
+                .expect("embeddings");
+            Ok::<_, rusqlite::Error>((table_sql, marker, embeddings))
+        })
+        .await
+        .expect("storage inspection")
+        .expect("storage rows");
+    assert!(table_sql.contains("USING vec0"), "{table_sql}");
+    assert_eq!(marker, "sqlite-vec");
+    assert_eq!(embeddings as usize, first.chunks);
 
     let second = {
         let mut service = auto_memory::indexing::service::IndexService::new(

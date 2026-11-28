@@ -244,7 +244,7 @@ auto-memory-tact`）。仍未 push——本地 catalog 走的是 HEAD 的 git tr
    `tact-ui plugin install auto-memory-tact@<marketplace>`。
 2. **过信任检查**：`tact-ui hooks list` 会把它列在 "Needs review"，`tact-ui hooks trust`（或
    `--all`）之后才会执行；改过命令就要重新 review（`crates/tact/src/config/cli.rs:126-157`）。
-3. MCP 路线（想要 20 个工具而不只是 briefing）：
+3. MCP 路线（想要 26 个工具而不只是 briefing）：
 
    ```bash
    tact-ui mcp add auto-memory --user \

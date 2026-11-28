@@ -127,6 +127,150 @@ fn project_add_can_skip_indexing() {
     assert_eq!(payload["projects"][0]["entities"], 0);
 }
 
+#[test]
+fn project_ls_walks_the_registered_vault() {
+    let (_dir, vault, index) = scratch();
+    let (_, ok) = run_json(&[
+        "project",
+        "add",
+        "oracle",
+        &vault.to_string_lossy(),
+        "--index",
+        &index,
+        "--json",
+    ]);
+    assert!(ok);
+    let (stdout, ok) = run(&["project", "ls", "--name", "oracle", "--index", &index]);
+    assert!(ok, "{stdout}");
+    assert!(stdout.contains("Files in oracle (LOCAL):"), "{stdout}");
+    assert!(stdout.contains("notes/simple.md"), "{stdout}");
+    assert!(stdout.contains("Total:"), "{stdout}");
+}
+
+#[test]
+fn project_info_reports_graph_statistics() {
+    let dir = Scratch::new("cli-project-info");
+    let vault = dir.join("vault");
+    std::fs::create_dir_all(&vault).expect("vault");
+    std::fs::write(
+        vault.join("a.md"),
+        "# A\n\n- [Note] fact\n- links_to [[b]]\n- links_to [[Missing]]\n",
+    )
+    .expect("a");
+    std::fs::write(vault.join("b.md"), "# B\n").expect("b");
+    std::fs::write(vault.join("c.md"), "# C\n").expect("c");
+    let index = dir.join("memory.db");
+    let (_, ok) = run_json(&[
+        "project",
+        "add",
+        "oracle",
+        &vault.to_string_lossy(),
+        "--index",
+        &index.to_string_lossy(),
+        "--json",
+    ]);
+    assert!(ok);
+
+    let (payload, ok) = run_json(&[
+        "project",
+        "info",
+        "oracle",
+        "--index",
+        &index.to_string_lossy(),
+        "--json",
+    ]);
+    assert!(ok, "{payload}");
+    assert_eq!(payload["name"], "oracle");
+    assert_eq!(payload["statistics"]["total_entities"], 3);
+    assert_eq!(payload["statistics"]["total_observations"], 1);
+    assert_eq!(payload["statistics"]["total_relations"], 2);
+    assert_eq!(payload["statistics"]["total_unresolved_relations"], 1);
+    assert_eq!(payload["statistics"]["isolated_entities"], 1);
+}
+
+#[test]
+fn project_move_updates_the_path_without_moving_files() {
+    let (dir, vault, index) = scratch();
+    let (_, ok) = run_json(&[
+        "project",
+        "add",
+        "oracle",
+        &vault.to_string_lossy(),
+        "--index",
+        &index,
+        "--json",
+    ]);
+    assert!(ok);
+    let moved = dir.join("moved-project");
+    let (stdout, ok) = run(&[
+        "project",
+        "move",
+        "oracle",
+        &moved.to_string_lossy(),
+        "--index",
+        &index,
+    ]);
+    assert!(ok, "{stdout}");
+    assert!(
+        stdout.contains("only the project configuration was updated"),
+        "{stdout}"
+    );
+
+    let (payload, ok) = run_json(&["project", "list", "--index", &index, "--json"]);
+    assert!(ok);
+    let project = payload["projects"]
+        .as_array()
+        .expect("projects")
+        .iter()
+        .find(|project| project["name"] == "oracle")
+        .expect("oracle");
+    assert_eq!(
+        project["path"],
+        moved.to_string_lossy().replace('\\', "/"),
+        "{payload}"
+    );
+    assert!(
+        vault.join("notes/simple.md").is_file(),
+        "the old vault must be untouched"
+    );
+}
+
+#[test]
+fn reset_clears_rows_keeps_projects_and_can_reindex() {
+    let dir = Scratch::new("cli-reset");
+    let vault = dir.join("vault");
+    std::fs::create_dir_all(&vault).expect("vault");
+    std::fs::write(vault.join("a.md"), "# A\n\n- [Note] fact\n").expect("a");
+    let index = dir.join("memory.db");
+    let index = index.to_string_lossy().into_owned();
+    let (_, ok) = run_json(&[
+        "project",
+        "add",
+        "oracle",
+        &vault.to_string_lossy(),
+        "--index",
+        &index,
+        "--json",
+    ]);
+    assert!(ok);
+
+    let (stdout, ok) = run(&["reset", "--yes", "--index", &index]);
+    assert!(ok, "{stdout}");
+    assert!(stdout.contains("Database reset complete"), "{stdout}");
+    let (payload, ok) = run_json(&["project", "info", "oracle", "--index", &index, "--json"]);
+    assert!(ok, "{payload}");
+    assert_eq!(payload["statistics"]["total_entities"], 0);
+    assert_eq!(payload["statistics"]["total_observations"], 0);
+
+    let (stdout, ok) = run(&["reset", "--reindex", "--yes", "--index", &index]);
+    assert!(ok, "{stdout}");
+    assert!(stdout.contains("Reindex complete"), "{stdout}");
+    let (payload, ok) = run_json(&["project", "info", "oracle", "--index", &index, "--json"]);
+    assert!(ok, "{payload}");
+    assert_eq!(payload["statistics"]["total_entities"], 1);
+    assert_eq!(payload["statistics"]["total_observations"], 1);
+}
+
 /// `--permalink` decouples the generated-permalink prefix from the display name.
 #[test]
 fn project_add_honours_an_explicit_permalink() {

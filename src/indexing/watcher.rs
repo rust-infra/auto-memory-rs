@@ -124,7 +124,7 @@ impl IgnoreRules {
     /// Mirrors `should_ignore_path`: directory patterns match any path part, glob
     /// patterns match each part and the full relative path.
     ///
-    /// Comment lines are removed by [`read_bmignore`], not here. That ordering is what
+    /// Comment lines are removed by the `.bmignore` reader, not here. That ordering is what
     /// makes an escaped hash distinguishable from a comment (upstream 0.24.0 #1539): once
     /// `\#*#` has been unescaped to `#*#`, re-checking the leading `#` at match time would
     /// archive the very pattern the escape was there to keep.

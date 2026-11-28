@@ -25,6 +25,7 @@
 //!   text rather than knowledge.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
@@ -119,6 +120,8 @@ pub struct Extraction {
     pub truncated: bool,
     /// Number of lines the source had, when it is line-oriented.
     pub line_count: Option<usize>,
+    /// Whether text was actually produced (a PDF/Office file may need an external tool).
+    pub extracted: bool,
 }
 
 /// Extract `source`'s text.
@@ -146,13 +149,68 @@ pub fn extract(source: &Path, format: DocumentFormat) -> Result<Extraction> {
         }
         // Recognised but not extractable here: the sidecar records why, rather than
         // claiming the document was empty.
-        other => Ok(Extraction {
-            format: other,
-            text: String::new(),
-            truncated: false,
-            line_count: None,
-        }),
+        other => {
+            let extracted = extract_external(source, other);
+            Ok(match extracted {
+                Some(text) => {
+                    let line_count = text.lines().count();
+                    let truncated = text.chars().count() > TEXT_PREVIEW_CHARS;
+                    Extraction {
+                        format: other,
+                        text: if truncated {
+                            text.chars().take(TEXT_PREVIEW_CHARS).collect()
+                        } else {
+                            text
+                        },
+                        truncated,
+                        line_count: Some(line_count),
+                        extracted: true,
+                    }
+                }
+                None => Extraction {
+                    format: other,
+                    text: String::new(),
+                    truncated: false,
+                    line_count: None,
+                    extracted: false,
+                },
+            })
+        }
     }
+}
+
+/// Try the external converters the reference shells out to, plus common local
+/// equivalents. A missing tool is not an error: the sidecar records that the text
+/// was not extracted.
+fn extract_external(source: &Path, format: DocumentFormat) -> Option<String> {
+    let path = source.to_string_lossy();
+    let attempts: Vec<(&str, Vec<&str>)> = match format {
+        DocumentFormat::Pdf => vec![
+            ("pdftotext", vec![path.as_ref(), "-"]),
+            ("pdf-inspector", vec![path.as_ref()]),
+            ("pdf_inspector", vec![path.as_ref()]),
+        ],
+        DocumentFormat::Word => vec![
+            ("markitdown", vec![path.as_ref()]),
+            ("pandoc", vec![path.as_ref(), "-t", "plain"]),
+            (
+                "textutil",
+                vec!["-stdout", "-convert", "txt", path.as_ref()],
+            ),
+        ],
+        DocumentFormat::PowerPoint | DocumentFormat::Excel => {
+            vec![("markitdown", vec![path.as_ref()])]
+        }
+        DocumentFormat::Csv | DocumentFormat::Text => Vec::new(),
+    };
+    attempts.into_iter().find_map(|(program, args)| {
+        let output = Command::new(program).args(args).output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        (!text.trim().is_empty()).then(|| text.into_owned())
+    })
 }
 
 /// Render a bounded CSV preview as a Markdown table.
@@ -188,6 +246,7 @@ fn extract_csv(text: &str) -> Extraction {
         text: out,
         truncated,
         line_count: Some(total),
+        extracted: true,
     }
 }
 
@@ -229,6 +288,7 @@ fn extract_text(text: &str) -> Extraction {
         text: body,
         truncated,
         line_count: Some(line_count),
+        extracted: true,
     }
 }
 
@@ -304,7 +364,9 @@ pub fn build_sidecar(
     // `bm_parse_semantics: false` boundary: a `derived_from` edge is knowledge about the
     // sidecar, while the document's own words are not.
     body.push_str(&format!("- derived_from [[{source_relative}]]\n\n"));
-    if let Some(hint) = extraction.format.extractor_hint() {
+    if !extraction.extracted
+        && let Some(hint) = extraction.format.extractor_hint()
+    {
         // Not an empty body: an empty sidecar reads as "this document has no text".
         body.push_str(&format!("> [!warning] Not extracted\n>\n> {hint}\n\n"));
         body.push_str(&format!(
@@ -352,10 +414,7 @@ pub fn build_run_note(
             DocumentFormat::Excel => "xlsx",
         }
     ));
-    content.push_str(&format!(
-        "extracted: {}\n",
-        extraction.format.is_extractable()
-    ));
+    content.push_str(&format!("extracted: {}\n", extraction.extracted));
     content.push_str(&format!("truncated: {}\n", extraction.truncated));
     if let Some(count) = extraction.line_count {
         content.push_str(&format!("source_lines: {count}\n"));
@@ -366,7 +425,9 @@ pub fn build_run_note(
     content.push_str(&format!("- source: `{source_relative}`\n"));
     content.push_str(&format!("- sidecar: `{source_relative}.md`\n"));
     content.push_str(&format!("- checksum: `{source_checksum}`\n"));
-    if let Some(hint) = extraction.format.extractor_hint() {
+    if !extraction.extracted
+        && let Some(hint) = extraction.format.extractor_hint()
+    {
         content.push_str(&format!("- status: not extracted\n\n> {hint}\n"));
     } else {
         content.push_str("- status: extracted\n");
@@ -547,6 +608,7 @@ mod tests {
                 text: String::new(),
                 truncated: false,
                 line_count: None,
+                extracted: false,
             });
         let sidecar = build_sidecar("docs/report.pdf", &extraction, "abc");
         assert!(
@@ -566,6 +628,24 @@ mod tests {
         );
         assert!(
             sidecar.content.contains("its text is not in this"),
+            "{}",
+            sidecar.content
+        );
+    }
+
+    #[test]
+    fn an_extracted_pdf_sidecar_carries_the_text_instead_of_the_warning() {
+        let extraction = Extraction {
+            format: DocumentFormat::Pdf,
+            text: "page text\n".to_owned(),
+            truncated: false,
+            line_count: Some(1),
+            extracted: true,
+        };
+        let sidecar = build_sidecar("docs/report.pdf", &extraction, "abc");
+        assert!(sidecar.content.contains("page text"), "{}", sidecar.content);
+        assert!(
+            !sidecar.content.contains("Not extracted"),
             "{}",
             sidecar.content
         );

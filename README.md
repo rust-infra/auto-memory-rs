@@ -4,9 +4,12 @@ A local-first Rust knowledge base: markdown notes in an Obsidian vault are the o
 state, a SQLite index (full-text + vector) is derived from them, and an MCP server exposes the
 resulting knowledge graph to agents.
 
-Behavior is pinned to the reference implementation (0.23.2) and proved by a golden
-corpus captured from it (`tests/golden/`) — see [`docs/reference.md`](docs/reference.md) and
-[`specs/compatibility-spec.md`](specs/compatibility-spec.md).
+Behavior tracks the reference implementation **0.24.1** for the local-first surface. The golden
+corpus in `tests/golden/` was captured from **0.23.2** and stays as an independent oracle: a value
+a 0.24 change did not explain still fails. See [`docs/alignment-0.24.md`](docs/alignment-0.24.md)
+for what moved and where each new behavior is pinned, and
+[`docs/reference.md`](docs/reference.md) plus
+[`specs/compatibility-spec.md`](specs/compatibility-spec.md) for the baseline itself.
 
 ## Quick start
 

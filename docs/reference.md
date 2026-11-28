@@ -79,6 +79,11 @@ Cloud/Postgres paths are out of scope for `auto-memory-rs`.
 | FTS score | `bm25(search_index)`, `ORDER BY score ASC` | `sqlite_search_repository.py` |
 | Vector distance→similarity | L2 from sqlite-vec `vec0`; `max(0, 1 - d²/2)` | `sqlite_search_repository.py:720-727` |
 | Semantic chunk | max 900 chars, overlap 120 chars; chunk_key `type:id:idx`; sha256 source hash | `semantic_chunking.py:12-13,97-99` |
+
+The port diverges on two of these constants, both from upstream 0.24.0: chunk boundaries are
+markdown headings plus the size budget rather than every bullet (#1335), and the chunk key is
+`type:source_hash:index` with the row in a separate `row_key` (#1691). See
+[alignment-0.24.md](alignment-0.24.md).
 | build_context defaults | depth 1, page_size 10 (max 50), max_related 10 (max 100) | `schemas/memory.py` |
 | permalinks_include_project | true (generated permalinks prefixed with project slug) | `config_models.py:625` + golden |
 | ensure_frontmatter_on_sync | true (missing frontmatter is written back to the file) | `config_models.py:620` + golden |
@@ -108,6 +113,12 @@ Cloud/Postgres paths are out of scope for `auto-memory-rs`.
 Captured by `tools/export_reference.py` into `tests/golden/` (16 markdown fixtures,
 15 indexed entities, 47 search rows, 78 vector chunks):
 
+> These counts describe the **0.23.2 capture**, which is left frozen as the independent
+> oracle. The current port indexes 16 entities / 48 search rows / 63 vector chunks on the
+> same vault, because 0.24.0 indexes a non-mapping frontmatter block (#1451) and cuts the
+> entity body on headings rather than bullets (#1335). See
+> [alignment-0.24.md](alignment-0.24.md).
+
 1. **Generated permalinks are project-prefixed** (`oracle/notes/simple`) because
    `permalinks_include_project` defaults to true. An explicit frontmatter `permalink`
    is kept verbatim (`notes/frontmatter-note`).
@@ -117,7 +128,8 @@ Captured by `tools/export_reference.py` into `tests/golden/` (16 markdown fixtur
    This means the reference mutates user markdown during indexing — a decision point for
    `auto-memory-rs` (mirror vs. read-only default).
 3. **Malformed YAML frontmatter files are skipped** (parser warns, batch normalization
-   fails); they are absent from the entity table.
+   fails); they are absent from the entity table. The port no longer copies this: a leading
+   `---` block that is not a mapping is indexed as plain markdown (0.24.0 #1451).
 4. Observation `category` defaults to `note` when the bracket form is absent;
    task markers (`[ ] [x] [/]`), transcript timecodes (`[00:01:02]`), blockquote callouts,
    markdown links, and wikilink-only lines are excluded.
@@ -132,6 +144,7 @@ Captured by `tools/export_reference.py` into `tests/golden/` (16 markdown fixtur
 
 - Rebuilding the fixture vault produces **15 entities / 16 observations / 16 relations**
   — exactly the reference projection — because the malformed-frontmatter file is skipped.
+  (The port's own projection is 16 entities after #1451; this bullet records the reference.)
 - Generated permalinks keep interior hyphens (`duplicates/dup-a/same-title`), are lowercased,
   and get the project prefix; explicit frontmatter permalinks stay verbatim.
 - Relation targets are stored raw (`to_name`), then resolved to `to_id` when a matching
@@ -148,6 +161,7 @@ Captured by `tools/export_reference.py` into `tests/golden/` (16 markdown fixtur
 - Re-indexing compares checksums: unchanged files are skipped (`unchanged`), changed files are
   updated in place, and rows whose file disappeared are pruned.
 - Malformed frontmatter files are skipped on every pass and never disturb healthy rows.
+  The port indexes them instead (0.24.0 #1451) without a permalink; see §6.
 - Incremental reconciliation converges on the same projection as a full rebuild (verified by
   `tests/incremental_golden.rs`).
 
@@ -275,6 +289,10 @@ Captured by `tools/export_reference.py` into `tests/golden/` (16 markdown fixtur
   `embedding_status`, `updated_at`) plus a `vec0` companion table `search_vector_embeddings
   (embedding float[384], +source_hash text)` keyed by the chunk rowid. Vectors are reused while
   `(entity_id, chunk_key, source_hash)` matches. `[V]`
+
+  The port uses the same `vec0` companion table. Its only 0.24.0 difference is the
+  `type:source_hash:index` key with the owning row in a separate `row_key` column (#1691), so
+  an edit reuses the vectors of the text it did not touch without re-embedding.
 
 ## 6g. Filesystem-watcher findings (Phase 6b)
 

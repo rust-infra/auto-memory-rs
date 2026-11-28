@@ -268,7 +268,7 @@ ln -sfn "$PWD/plugins/deepseek/skills/"* ~/.dsh/skills/
 ```
 
 存盘即热插拔，模型侧的工具名是 `mcp__memory__search_notes` / `mcp__memory__write_note` / …。
-`--read-only` 会把 6 个写工具从 `tools/list` 里摘掉（20 → 14）。
+`--read-only` 会把 6 个写工具从 `tools/list` 里摘掉（26 → 20）。
 
 三个坑：
 
@@ -382,12 +382,13 @@ agent = agent.with_user_prompt_submit(move |_agent, prompt: &mut String| {
 `basic_memory.cli.commands.hook`：
 
 ```
-auto-memory hook <session-start|pre-compact> --harness <claude|codex|pi|tact|deepseek> \
+auto-memory hook <session-start|pre-compact|stop|flush|status|install|remove> \
+    [--harness <claude|codex|pi|tact|deepseek>] \
     [--index <db>] [--project <permalink>] [--project-dir <dir>]
 ```
 
 契约与 §1 完全一致：stdin 一个 JSON 对象，stdout 只放 brief，**任何失败都 exit 0**
-（fail-open）。实现分层：
+（fail-open；`install`/`remove` 是操作员命令，配置损坏时 exit 1）。实现分层：
 
 | 文件 | 作用 |
 |---|---|
@@ -396,6 +397,11 @@ auto-memory hook <session-start|pre-compact> --harness <claude|codex|pi|tact|dee
 | `src/hooks/settings.rs` | 合并 user / project 配置（`.codex/basic-memory.json` 的 `basicMemory` 块、`.tact/auto-memory.json` 与 `$DSH_HOME/auto-memory.json` 的 `autoMemory` 块、`.claude/settings.json`、`.pi/basic-memory.json`）；坏文件 **fail-closed** |
 | `src/hooks/brief.rs` | 组装 SessionStart brief（fenced 数据 + 截断边界 + 写作指引） |
 | `src/hooks/checkpoint.rs` | 压缩后的 checkpoint 提示（附 host 元数据；按 harness 选提示文本，元数据键沿用 skill 的 `codex_turn_id`） |
+| `src/hooks/envelope.rs` | SPEC-55 envelope：UUIDv7 id、分钟级幂等键、严格反序列化 |
+| `src/hooks/inbox.rs` | append-only 本地 WAL：原子写、`processed/` 归档、保留期、非阻塞 flush 锁 |
+| `src/hooks/archive.rs` | `flush` 的分类与归档；损坏/未来版本的 envelope 留在原地 |
+| `src/hooks/checkpoint_note.rs` | JSONL transcript 抽取与 Claude/Pi 的 extractive checkpoint 笔记 |
+| `src/hooks/install.rs` | `install`/`remove`/`status`：按命令形状识别自己的 hook，原子改 harness 配置 |
 
 **`tact` 和 `deepseek` 是 port 自己加的 harness**（参考实现没有）：两者的 hook 契约都和
 Codex 同源，stdin 字段也对得上（`session_id` / `cwd` / `source` / `turn_id` / `model`，只有
@@ -435,16 +441,34 @@ README。**三个 host 都忽略 PreCompact 的 stdout**，所以 checkpoint 请
 一次会话看到两套 `am-*`（`auto-memory-rs:am-checkpoint` 和
 `auto-memory-tact:am-checkpoint`），模型可能挑错。
 
-已实现的两个 verb 之外，参考实现还有 `hook stop|flush|status|install|remove`、SPEC-55
-envelope/inbox WAL、transcript 抽取与自动 capture 笔记、以及 claude-code / pi 插件包，
-**本切片尚未移植**。仓库里旧的 `tools/auto-memory-hook.py` 仍可用（§2），与内建前端并存。
+`hook` 前端现在覆盖参考实现的全部 verb：
+
+- `session-start` / `pre-compact`：brief 与 checkpoint；两者在 `captureEvents` 打开时先把
+  生命周期事件写入 `~/.config/auto-memory/inbox/`（`AUTO_MEMORY_CONFIG_DIR` 可覆盖）。
+- `stop`：旧安装的 Stop hook 得到 `{"continue":true}`，不阻塞宿主。
+- `flush`：把合法 envelope 归档到 `inbox/processed/`，按 UUIDv7 时间戳清理超过
+  `--older-than-days`（默认 30）的归档；损坏或未来版本的 envelope 保留待查。
+- `status`：inbox 深度、上次 flush、映射摘要、版本与 `uv`。
+- `install` / `remove`：只支持 `claude` 与 `codex`，写入 user-level
+  `~/.claude/settings.json` / `~/.codex/hooks.json`；用 `hook <verb> --harness <name>`
+  命令形状做所有权标记，删除时保留用户自己的 hook。
+
+Claude Code / Pi 的**插件包本身**不在这个仓库里（二进制已能接受两者的 hook payload）；
+仓库里旧的 `tools/auto-memory-hook.py` 仍可用（§2），与内建前端并存。
 
 ---
 
-## 9. 目前的能力缺口
+## 9. CLI 的 `recent_activity` 等价命令
 
-脚本用 `search --after-date <window>` 近似"最近活动"，因为 **CLI 没有 `recent_activity`
-的等价命令**（MCP 有 `recent_activity`，CLI 只有 `search` / `context` / `status`）。
-要做真正的 briefing（按项目、按时间窗、带关系摘要），加一个
-`auto-memory recent --index … --project … --timeframe 7d` 子命令即可——复用现成的
-`application::activity`，改动很小。需要的话告诉我。
+`auto-memory recent` 直接复用 MCP `recent_activity` 的 `application::activity`：
+
+```bash
+auto-memory recent --index "$INDEX" --project oracle --timeframe 7d
+auto-memory recent --timeframe 30d --type observation --json
+auto-memory recent --page 2 --page-size 20 --depth 2
+```
+
+默认输出与 MCP 相同的 briefing（最近笔记、observations、connections 和摘要）；
+`--json` 输出 `recent_activity` 的五字段行（`type`/`title`/`permalink`/`file_path`/
+`created_at`）。`--type` 可重复，省略时和 MCP 一样只看 entity；`--depth` 限制在
+1–5，`--page-size` 限制在 1–100。

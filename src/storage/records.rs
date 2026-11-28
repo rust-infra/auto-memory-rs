@@ -117,6 +117,21 @@ pub struct VectorChunkRow {
     pub embedding: Vec<f32>,
 }
 
+/// One `vec0` KNN hit joined to its chunk manifest row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VectorMatchRow {
+    /// Owning entity id, used as the reference tie-breaker.
+    pub entity_id: i64,
+    /// Content-addressed chunk key.
+    pub chunk_key: String,
+    /// Owning search row (`type:id`).
+    pub row_key: String,
+    /// Chunk text for `matched_chunk`.
+    pub chunk_text: String,
+    /// Similarity converted from vec0's L2 distance.
+    pub similarity: f32,
+}
+
 /// One row to write into the vector index.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VectorRow {
@@ -204,6 +219,62 @@ pub struct Counts {
     pub observations: i64,
     /// Indexed relations.
     pub relations: i64,
+}
+
+/// Graph statistics for one project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ProjectStats {
+    /// Indexed entities.
+    pub entities: i64,
+    /// Indexed observations.
+    pub observations: i64,
+    /// Indexed relations.
+    pub relations: i64,
+    /// Relations whose target did not resolve.
+    pub unresolved_relations: i64,
+    /// Entities with no relation in either direction.
+    pub isolated_entities: i64,
+}
+
+/// One search row attached to an entity, for retrieval inspection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InspectSearchMeta {
+    /// `entity`, `observation`, or `relation`.
+    #[serde(rename = "type")]
+    pub item_type: String,
+    /// Row id within its type.
+    pub id: i64,
+    /// Display title.
+    pub title: Option<String>,
+    /// Observation category.
+    pub category: Option<String>,
+    /// Relation label.
+    pub relation_type: Option<String>,
+    /// Indexed snippet.
+    pub content_preview: Option<String>,
+}
+
+/// One stored vector chunk, for retrieval inspection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InspectChunkRow {
+    /// Content-addressed chunk key.
+    pub chunk_key: String,
+    /// Owning search row (`type:id`).
+    pub row_key: String,
+    /// Chunk text.
+    pub text: String,
+    /// Hash of the chunk text.
+    pub source_hash: String,
+    /// Embedding model.
+    pub embedding_model: String,
+    /// Vector backend marker.
+    pub vector_index: String,
+    /// Entity fingerprint at embedding time.
+    pub entity_fingerprint: String,
+    /// `ready` or `pending`.
+    pub status: String,
+    /// Storage timestamp.
+    pub updated_at: String,
 }
 
 /// One entity's path, title, and stringified frontmatter, for the POSIX `find` tool.

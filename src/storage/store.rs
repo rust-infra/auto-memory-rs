@@ -14,8 +14,9 @@ use crate::search::chunking::SemanticRow;
 use crate::search::index_rows::{SearchIndexWriteRow, entity_row, observation_row, relation_row};
 use crate::search::text::{SearchPage, TextSearchOptions, search_text};
 use crate::storage::records::{
-    Counts, DirectoryEntityRow, EntityRow, MetadataRow, ObservationRow, ProjectRow, RelatedRow,
-    RelationRow, SearchRowView, VectorChunkRow, VectorRow,
+    Counts, DirectoryEntityRow, EntityRow, InspectChunkRow, InspectSearchMeta, MetadataRow,
+    ObservationRow, ProjectRow, ProjectStats, RelatedRow, RelationRow, SearchRowView,
+    VectorChunkRow, VectorMatchRow, VectorRow,
 };
 use crate::storage::schema;
 
@@ -57,11 +58,7 @@ where
 }
 
 /// Value written to `search_vector_chunks.vector_index` for the local backend.
-///
-/// The reference stores `sqlite-vec` there and keeps vectors in a `vec0` table; we
-/// keep the column so the metadata stays comparable, but the vectors live in
-/// `search_vector_embeddings` as BLOBs and are scored in Rust.
-pub const VECTOR_INDEX_NAME: &str = "blob";
+pub const VECTOR_INDEX_NAME: &str = "sqlite-vec";
 
 /// Per-connection SQLite profile, mirroring the reference's `_configure_sqlite_connection`.
 ///
@@ -275,6 +272,7 @@ impl Store {
             std::fs::create_dir_all(parent)?;
         }
         let path = path.to_owned();
+        schema::register_sqlite_vec();
         let conn = tokio_rusqlite::Connection::open(path)
             .await
             .map_err(Error::from)?;
@@ -284,6 +282,7 @@ impl Store {
 
     /// Open a throwaway in-memory index (used by tests and short-lived CLIs).
     pub async fn open_in_memory() -> Result<Self> {
+        schema::register_sqlite_vec();
         let conn = tokio_rusqlite::Connection::open_in_memory()
             .await
             .map_err(Error::from)?;
@@ -746,6 +745,13 @@ impl Store {
             let transaction = conn.transaction()?;
             transaction.execute(
                 "DELETE FROM search_index WHERE project_id = ?1",
+                [project.id],
+            )?;
+            transaction.execute(
+                "DELETE FROM search_vector_embeddings
+                  WHERE rowid IN (
+                      SELECT id FROM search_vector_chunks WHERE project_id = ?1
+                  )",
                 [project.id],
             )?;
             transaction.execute(
@@ -1255,41 +1261,72 @@ impl Store {
             let now = timeframe::now_storage_timestamp();
             let tx = conn.transaction()?;
             tx.execute(
+                "DELETE FROM search_vector_embeddings
+                  WHERE rowid IN (
+                      SELECT id FROM search_vector_chunks WHERE project_id = ?1
+                  )",
+                [project_id],
+            )?;
+            tx.execute(
                 "DELETE FROM search_vector_chunks WHERE project_id = ?1",
                 [project_id],
             )?;
-            {
-                let mut insert_chunk = tx.prepare(
+            if !rows.is_empty() {
+                // #1788: stage the incoming batch, then write the metadata rows in one
+                // set-based statement instead of one INSERT per chunk.
+                tx.execute_batch(
+                    "CREATE TEMP TABLE _incoming_vector_chunks (
+                         entity_id         INTEGER NOT NULL,
+                         row_key           TEXT NOT NULL,
+                         chunk_key         TEXT NOT NULL,
+                         chunk_text        TEXT NOT NULL,
+                         source_hash       TEXT NOT NULL,
+                         entity_fingerprint TEXT NOT NULL,
+                         embedding         BLOB NOT NULL
+                     );
+                     DELETE FROM _incoming_vector_chunks;",
+                )?;
+                {
+                    let mut insert_stage = tx.prepare(
+                        "INSERT INTO _incoming_vector_chunks
+                            (entity_id, row_key, chunk_key, chunk_text, source_hash,
+                             entity_fingerprint, embedding)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    )?;
+                    for row in &rows {
+                        insert_stage.execute(params![
+                            row.entity_id,
+                            row.row_key,
+                            row.chunk_key,
+                            row.chunk_text,
+                            row.source_hash,
+                            row.entity_fingerprint,
+                            encode_vector(&row.embedding),
+                        ])?;
+                    }
+                }
+                tx.execute(
                     "INSERT INTO search_vector_chunks
                         (entity_id, project_id, chunk_key, row_key, chunk_text, source_hash,
                          entity_fingerprint, embedding_model, vector_index, embedding_status,
                          updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'ready', ?10)",
+                     SELECT entity_id, ?1, chunk_key, row_key, chunk_text, source_hash,
+                            entity_fingerprint, ?2, ?3, 'ready', ?4
+                       FROM _incoming_vector_chunks",
+                    params![project_id, model, VECTOR_INDEX_NAME, now],
                 )?;
-                let mut insert_embedding = tx.prepare(
+                tx.execute(
                     "INSERT INTO search_vector_embeddings (rowid, embedding, source_hash)
-                     VALUES (?1, ?2, ?3)",
+                     SELECT c.id, s.embedding, s.source_hash
+                       FROM search_vector_chunks c
+                       JOIN _incoming_vector_chunks s
+                         ON s.entity_id = c.entity_id
+                        AND s.row_key = c.row_key
+                        AND s.chunk_key = c.chunk_key
+                      WHERE c.project_id = ?1",
+                    [project_id],
                 )?;
-                for row in &rows {
-                    insert_chunk.execute(params![
-                        row.entity_id,
-                        project_id,
-                        row.chunk_key,
-                        row.row_key,
-                        row.chunk_text,
-                        row.source_hash,
-                        row.entity_fingerprint,
-                        model,
-                        VECTOR_INDEX_NAME,
-                        now
-                    ])?;
-                    let rowid = tx.last_insert_rowid();
-                    insert_embedding.execute(params![
-                        rowid,
-                        encode_vector(&row.embedding),
-                        row.source_hash
-                    ])?;
-                }
+                tx.execute("DROP TABLE _incoming_vector_chunks", [])?;
             }
             tx.commit()?;
             Ok(row_count)
@@ -1323,6 +1360,64 @@ impl Store {
                         embedding: decode_vector(&row.get::<_, Vec<u8>>(6)?),
                     })
                 })?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })
+        .await
+    }
+
+    /// The nearest chunks from the sqlite-vec `vec0` index.
+    ///
+    /// Mirrors the reference query: the KNN window is joined back to the manifest
+    /// on `(rowid, source_hash)` and filtered by project, backend, status and model
+    /// identity. `distance` is L2; the caller converts it to the calibrated
+    /// similarity `1 - d² / 2`.
+    pub async fn vector_knn(
+        &self,
+        project_id: i64,
+        model: &str,
+        query_vector: &[f32],
+        k: usize,
+    ) -> Result<Vec<VectorMatchRow>> {
+        if k == 0 || query_vector.is_empty() {
+            return Ok(Vec::new());
+        }
+        let query = encode_vector(query_vector);
+        let model = model.to_owned();
+        let k = k.min(4096) as i64;
+        self.call(move |conn| {
+            let mut statement = conn.prepare(
+                "WITH vector_matches AS MATERIALIZED (
+                     SELECT rowid, distance, source_hash
+                       FROM search_vector_embeddings
+                      WHERE embedding MATCH ?1 AND k = ?2
+                 )
+                 SELECT c.entity_id, c.chunk_key, c.row_key, c.chunk_text,
+                        vector_matches.distance
+                   FROM vector_matches
+                   JOIN search_vector_chunks c
+                     ON c.id = vector_matches.rowid
+                    AND c.source_hash = vector_matches.source_hash
+                  WHERE c.project_id = ?3
+                    AND c.vector_index = ?4
+                    AND c.embedding_status = 'ready'
+                    AND c.embedding_model = ?5
+                  ORDER BY vector_matches.distance ASC, c.entity_id ASC, c.chunk_key ASC
+                  LIMIT ?6",
+            )?;
+            let rows = statement.query_map(
+                params![query, k, project_id, VECTOR_INDEX_NAME, model, k],
+                |row| {
+                    let distance: f64 = row.get(4)?;
+                    let similarity = (1.0 - (distance * distance) / 2.0).clamp(0.0, 1.0);
+                    Ok(VectorMatchRow {
+                        entity_id: row.get(0)?,
+                        chunk_key: row.get(1)?,
+                        row_key: row.get(2)?,
+                        chunk_text: row.get(3)?,
+                        similarity: similarity as f32,
+                    })
+                },
+            )?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
         })
         .await
@@ -1677,6 +1772,151 @@ impl Store {
                 observations: count("observation")?,
                 relations: count("relation")?,
             })
+        })
+        .await
+    }
+
+    /// Graph counts plus unresolved relations and isolated entities.
+    pub async fn project_stats(&self, project_id: i64) -> Result<ProjectStats> {
+        self.call(move |conn| {
+            let count = |table: &str| -> Result<i64> {
+                let sql = format!("SELECT count(*) FROM {table} WHERE project_id = ?1");
+                Ok(conn.query_row(&sql, [project_id], |row| row.get(0))?)
+            };
+            let unresolved_relations = conn.query_row(
+                "SELECT count(*) FROM relation WHERE project_id = ?1 AND to_id IS NULL",
+                [project_id],
+                |row| row.get(0),
+            )?;
+            let isolated_entities = conn.query_row(
+                "SELECT count(*) FROM entity e
+                  WHERE e.project_id = ?1
+                    AND NOT EXISTS (
+                        SELECT 1 FROM relation r
+                         WHERE r.project_id = ?1
+                           AND (r.from_id = e.id OR r.to_id = e.id)
+                    )",
+                [project_id],
+                |row| row.get(0),
+            )?;
+            Ok(ProjectStats {
+                entities: count("entity")?,
+                observations: count("observation")?,
+                relations: count("relation")?,
+                unresolved_relations,
+                isolated_entities,
+            })
+        })
+        .await
+    }
+
+    /// Clear every derived row while keeping project registrations.
+    ///
+    /// The reference deletes its database file and re-reads projects from
+    /// `config.json`; this port keeps projects in the index itself, so deleting the
+    /// file would lose them. Clearing the derived tables is the same observable
+    /// reset without that loss.
+    pub async fn reset_index(&self) -> Result<()> {
+        self.call(|conn| {
+            let transaction = conn.transaction()?;
+            for table in [
+                "search_vector_embeddings",
+                "search_vector_chunks",
+                "search_index",
+                "note_section",
+                "accepted_change",
+                "observation",
+                "relation",
+                "entity",
+            ] {
+                transaction.execute(&format!("DELETE FROM {table}"), [])?;
+            }
+            transaction.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Entities with no incoming or outgoing relation.
+    pub async fn orphan_entities(&self, project_id: i64) -> Result<Vec<EntityRow>> {
+        self.call(move |conn| {
+            let mut statement = conn.prepare(
+                "SELECT e.id, e.external_id, e.title, e.note_type,
+                        e.permalink, e.file_path, e.checksum, e.entity_metadata
+                   FROM entity e
+                  WHERE e.project_id = ?1
+                    AND NOT EXISTS (
+                        SELECT 1 FROM relation r
+                         WHERE r.project_id = ?1
+                           AND (r.from_id = e.id OR r.to_id = e.id)
+                    )
+                  ORDER BY e.title, e.id",
+            )?;
+            let rows = statement
+                .query_map([project_id], map_entity_row)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    /// Search rows owned by one entity, for retrieval inspection.
+    pub async fn inspect_search_rows(
+        &self,
+        project_id: i64,
+        entity_id: i64,
+    ) -> Result<Vec<InspectSearchMeta>> {
+        self.call(move |conn| {
+            let mut statement = conn.prepare(
+                "SELECT type, id, title, category, relation_type, content_snippet
+                   FROM search_index
+                  WHERE project_id = ?1 AND entity_id = ?2
+                  ORDER BY CASE type WHEN 'entity' THEN 0 WHEN 'observation' THEN 1 ELSE 2 END,
+                           id",
+            )?;
+            let rows = statement.query_map(params![project_id, entity_id], |row| {
+                Ok(InspectSearchMeta {
+                    item_type: row.get(0)?,
+                    id: row.get(1)?,
+                    title: row.get(2)?,
+                    category: row.get(3)?,
+                    relation_type: row.get(4)?,
+                    content_preview: row.get(5)?,
+                })
+            })?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })
+        .await
+    }
+
+    /// Stored vector chunks owned by one entity, for retrieval inspection.
+    pub async fn inspect_vector_chunks(
+        &self,
+        project_id: i64,
+        entity_id: i64,
+    ) -> Result<Vec<InspectChunkRow>> {
+        self.call(move |conn| {
+            let mut statement = conn.prepare(
+                "SELECT chunk_key, row_key, chunk_text, source_hash, embedding_model,
+                        vector_index, entity_fingerprint, embedding_status, updated_at
+                   FROM search_vector_chunks
+                  WHERE project_id = ?1 AND entity_id = ?2
+                  ORDER BY row_key, id",
+            )?;
+            let rows = statement.query_map(params![project_id, entity_id], |row| {
+                Ok(InspectChunkRow {
+                    chunk_key: row.get(0)?,
+                    row_key: row.get(1)?,
+                    text: row.get(2)?,
+                    source_hash: row.get(3)?,
+                    embedding_model: row.get(4)?,
+                    vector_index: row.get(5)?,
+                    entity_fingerprint: row.get(6)?,
+                    status: row.get(7)?,
+                    updated_at: row.get(8)?,
+                })
+            })?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
         })
         .await
     }
