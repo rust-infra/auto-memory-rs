@@ -41,7 +41,7 @@ flowchart TB
 
     subgraph CORE["领域与格式（无 IO）"]
         DOM["domain<br/>document / entity / observation / relation<br/>permalink / ids / timeframe / dateparser"]
-        MDP["markdown<br/>frontmatter / observations / relations<br/>wikilinks / parser / serialize / edit"]
+        MDP["markdown<br/>frontmatter / comrak_scan / observations / relations<br/>wikilinks / parser / serialize / edit"]
         GRAPH["graph<br/>memory:// 规范化 + 关系遍历 + 实体解析"]
         SCHEMA["schema<br/>Picoschema 解析 / 校验 / 推断 / 漂移"]
     end
@@ -211,7 +211,8 @@ erDiagram
 
 `search_index` 是 FTS5 虚表（`tokenize='unicode61 tokenchars 0x2F'`，`prefix='1,2,3,4'`），
 列顺序照抄参考实现；`file_path`、`from_id`、`to_id`、`relation_type`、`created_at` 也是
-`UNINDEXED` 携带列，图上为省地方没列。
+`UNINDEXED` 携带列，图上为省地方没列。完整字段表、索引清单、级联行为和 schema 版本迁移见
+[database-schema.md](database-schema.md)。
 
 ### 2.3 一行 Markdown 落到哪几张表
 

@@ -130,7 +130,18 @@ Rules:
 - Inline wikilinks anywhere in prose → implicit relation `links_to` per link:
   `parse_inline_relations` handles nested `[[ ]]`, target normalized via
   `normalize_project_reference`, label/display part after `|` handled. `[G]` display-label detail.
-- `#bm:links_to` suppresses explicit-relation parsing on that line.
+- Links inside inline code spans (`` `[[x]]` ``, including spans that wrap across soft
+  line breaks) and escaped delimiters (`\[[x]]`) do not create relations; fenced and
+  indented code blocks and HTML blocks are excluded too (comrak identifies them).
+  Empty targets produce nothing. `[V] plugins.py`
+- `#bm:links_to` suppresses explicit-relation parsing on that line; a marker inside inline
+  code is literal. `[V] plugins.py`
+- Ordinary Markdown links to project files become `links_to` too. comrak resolves the
+  Markdown syntax (inline/reference links, titles, escapes, entities, code/HTML blocks);
+  the target rules then apply to its `Link` nodes: the author's spelling with `./` added
+  for a bare relative path, percent-encoding decoded, and the query/fragment dropped.
+  URLs, images, folder paths, and backslashes are ignored. A path that climbs past the
+  project root is dropped once the note's own path is known. `[V] path_links.py`
 
 Insertion order (decides relation ids, and therefore `build_context` traversal order): the
 reference keys relations by `(relation_type, to_name)` — first authored occurrence wins — and

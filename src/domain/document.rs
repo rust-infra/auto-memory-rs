@@ -39,8 +39,6 @@ pub struct ParsedDocument {
     pub observations: Vec<Observation>,
     /// Relations in document order (explicit lines, then inline wikilinks).
     pub relations: Vec<Relation>,
-    /// All wikilinks in document order.
-    pub wikilinks: Vec<Wikilink>,
 }
 
 /// Index timestamps for one document.

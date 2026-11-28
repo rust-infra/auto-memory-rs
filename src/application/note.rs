@@ -20,6 +20,7 @@ use crate::markdown::edit::{
     EditOperation, EditOptions, apply_edit_operation, merge_metadata_into_markdown,
 };
 use crate::markdown::parse_document;
+use crate::markdown::path_links::climbs_out_of_project;
 use crate::markdown::serialize::{dump_yaml, write_atomic};
 use crate::storage::Store;
 
@@ -502,7 +503,11 @@ impl<'a> NoteService<'a> {
             note_type: document.frontmatter.note_type.clone(),
             content: document.content.clone(),
             observation_count: document.observations.len(),
-            relation_count: document.relations.len(),
+            relation_count: document
+                .relations
+                .iter()
+                .filter(|relation| !climbs_out_of_project(&relation.target, &document.file_path))
+                .count(),
             checksum: crate::storage::checksum_bytes(text.as_bytes()),
             updated_at,
         })

@@ -6,18 +6,22 @@
 //! even without a category.
 
 use crate::domain::observation::Observation;
+use crate::markdown::comrak_scan::MarkdownScan;
 
 /// Parse observations from a note body, preserving document order.
 pub fn parse_observations(body: &str) -> Vec<Observation> {
+    parse_observations_with_scan(body, &MarkdownScan::scan(body))
+}
+
+pub(crate) fn parse_observations_with_scan(body: &str, scan: &MarkdownScan) -> Vec<Observation> {
     let mut observations = Vec::new();
-    let mut in_fence = false;
-    for raw_line in body.lines() {
-        let trimmed = raw_line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
+    for (line_index, raw_line) in body.lines().enumerate() {
+        // Code and HTML blocks are not prose; comrak supplies their line ranges.
+        if scan.blocked_lines.contains(&line_index) {
             continue;
         }
-        if in_fence || trimmed.starts_with('>') || is_heading(trimmed) {
+        let trimmed = raw_line.trim_start();
+        if trimmed.starts_with('>') || is_heading(trimmed) {
             continue;
         }
         let content = strip_list_marker(trimmed);
@@ -235,5 +239,18 @@ mod tests {
         let observations = parse_observations("- [fact] Body text (primary source)\n");
         assert_eq!(observations[0].content, "Body text");
         assert_eq!(observations[0].context.as_deref(), Some("primary source"));
+    }
+
+    #[test]
+    fn code_and_html_blocks_do_not_produce_observations() {
+        let body = concat!(
+            "```\n- [fact] fenced\n```\n\n",
+            "    - [fact] indented\n\n",
+            "<div>\n- [fact] html\n</div>\n\n",
+            "- [fact] real\n",
+        );
+        let observations = parse_observations(body);
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].content, "real");
     }
 }

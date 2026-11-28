@@ -4,10 +4,10 @@ use std::path::Path;
 
 use crate::domain::document::ParsedDocument;
 use crate::error::Result;
+use crate::markdown::comrak_scan::MarkdownScan;
 use crate::markdown::frontmatter;
-use crate::markdown::observations::parse_observations;
-use crate::markdown::relations::parse_relations;
-use crate::markdown::wikilinks::find_wikilinks;
+use crate::markdown::observations::parse_observations_with_scan;
+use crate::markdown::relations::parse_relations_with_scan;
 
 /// Parse one markdown document.
 ///
@@ -22,9 +22,9 @@ pub fn parse_document(file_path: impl AsRef<Path>, content: &str) -> Result<Pars
     );
 
     let parsed = frontmatter::parse(content, &file_stem)?;
-    let observations = parse_observations(&parsed.body);
-    let relations = parse_relations(&parsed.body);
-    let wikilinks = find_wikilinks(&parsed.body);
+    let scan = MarkdownScan::scan(&parsed.body);
+    let observations = parse_observations_with_scan(&parsed.body, &scan);
+    let relations = parse_relations_with_scan(&parsed.body, &scan);
 
     Ok(ParsedDocument {
         file_path,
@@ -36,7 +36,6 @@ pub fn parse_document(file_path: impl AsRef<Path>, content: &str) -> Result<Pars
         content: parsed.body,
         observations,
         relations,
-        wikilinks,
     })
 }
 
@@ -68,7 +67,6 @@ See also [[notes/simple|Simple]].
         assert_eq!(document.relations.len(), 2);
         assert_eq!(document.relations[0].relation_type.as_str(), "depends_on");
         assert_eq!(document.relations[1].relation_type.as_str(), "links_to");
-        assert_eq!(document.wikilinks.len(), 2);
     }
 
     #[test]

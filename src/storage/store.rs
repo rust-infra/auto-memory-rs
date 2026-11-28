@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use crate::domain::document::{DocumentTimestamps, ParsedDocument};
 use crate::domain::timeframe;
 use crate::error::{Error, Result};
+use crate::markdown::path_links::{climbs_out_of_project, is_path_target, resolve_project_path};
 use crate::search::chunking::SemanticRow;
 use crate::search::index_rows::{SearchIndexWriteRow, entity_row, observation_row, relation_row};
 use crate::search::text::{SearchPage, TextSearchOptions, search_text};
@@ -630,6 +631,11 @@ impl Store {
             let mut seen_relations: std::collections::HashSet<(&str, &str)> =
                 std::collections::HashSet::new();
             for relation in &document.relations {
+                // Upstream drops path targets that climb past the project root when
+                // the note's own location is known; the parser stays context-free.
+                if climbs_out_of_project(&relation.target, &document.file_path) {
+                    continue;
+                }
                 if seen_relations
                     .insert((relation.relation_type.as_str(), relation.target.as_str()))
                 {
@@ -771,41 +777,62 @@ impl Store {
     /// without `.md`, or a bare permalink segment; the reference resolver is more
     /// elaborate and is ported incrementally.
     pub async fn resolve_relations(&self, project_id: i64) -> Result<usize> {
-        let resolved = self.call(move |conn| {
-            let mut statement = conn.prepare(
-                "SELECT r.id, r.to_name FROM relation r WHERE r.project_id = ?1 AND r.to_id IS NULL",
-            )?;
-            let unresolved: Vec<(i64, String)> = statement
-                .query_map([project_id], |row| Ok((row.get(0)?, row.get(1)?)))?
-                .collect::<std::result::Result<_, _>>()?;
-            drop(statement);
+        let resolved = self
+            .call(move |conn| {
+                let mut statement = conn.prepare(
+                    "SELECT r.id, r.to_name, f.file_path
+                   FROM relation r
+                   JOIN entity f ON f.id = r.from_id
+                  WHERE r.project_id = ?1 AND r.to_id IS NULL",
+                )?;
+                let unresolved: Vec<(i64, String, String)> = statement
+                    .query_map([project_id], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    })?
+                    .collect::<std::result::Result<_, _>>()?;
+                drop(statement);
 
-            let mut resolved = 0;
-            for (relation_id, to_name) in unresolved {
-                let target = normalize_target(&to_name);
-                let candidate: Option<i64> = conn
-                    .query_row(
-                        "SELECT id FROM entity
+                let mut resolved = 0;
+                for (relation_id, to_name, source_path) in unresolved {
+                    let target = normalize_target(&to_name);
+                    let candidate: Option<i64> = if is_path_target(target) {
+                        match resolve_project_path(target, Some(&source_path)) {
+                            Some(project_path) => conn
+                                .query_row(
+                                    "SELECT id FROM entity
+                                  WHERE project_id = ?1 AND file_path = ?2
+                                  ORDER BY id LIMIT 1",
+                                    params![project_id, project_path.trim_start_matches('/')],
+                                    |row| row.get(0),
+                                )
+                                .optional()?,
+                            None => None,
+                        }
+                    } else {
+                        conn.query_row(
+                            "SELECT id FROM entity
                           WHERE project_id = ?1
                             AND (permalink = ?2
                                  OR file_path = ?2
                                  OR file_path = ?3
                                  OR replace(file_path, '.md', '') = ?2)
                           ORDER BY id LIMIT 1",
-                        params![project_id, target, format!("{target}.md")],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                if let Some(to_id) = candidate {
-                    conn.execute(
-                        "UPDATE relation SET to_id = ?1 WHERE id = ?2",
-                        params![to_id, relation_id],
-                    )?;
-                    resolved += 1;
+                            params![project_id, target, format!("{target}.md")],
+                            |row| row.get(0),
+                        )
+                        .optional()?
+                    };
+                    if let Some(to_id) = candidate {
+                        conn.execute(
+                            "UPDATE relation SET to_id = ?1 WHERE id = ?2",
+                            params![to_id, relation_id],
+                        )?;
+                        resolved += 1;
+                    }
                 }
-            }
-            Ok(resolved)
-        }).await?;
+                Ok(resolved)
+            })
+            .await?;
         if resolved > 0 {
             self.refresh_relation_search_rows(project_id).await?;
         }
@@ -2141,6 +2168,93 @@ mod tests {
         assert_eq!(counts.entities, 1);
         assert_eq!(counts.observations, 1);
         assert_eq!(counts.relations, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn path_relations_that_climb_out_of_the_project_are_not_stored() {
+        let mut store = store().await;
+        let project_id = store
+            .upsert_project("oracle", "oracle", "/tmp/vault")
+            .await
+            .expect("project");
+        let document = parse_document(
+            "notes/source.md",
+            "See [outside](../../outside.md) and [inside](../other.md).\n",
+        )
+        .expect("parse");
+        store
+            .replace_document(
+                project_id,
+                "oracle",
+                Some("oracle/notes/source"),
+                "abc",
+                &document,
+                &DocumentTimestamps::now(),
+            )
+            .await
+            .expect("insert");
+
+        let relations = store.relations(project_id).await.expect("relations");
+        assert_eq!(relations.len(), 1);
+        assert_eq!(relations[0].to_name, "../other.md");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn path_relations_resolve_against_the_note_that_carries_them() {
+        let mut store = store().await;
+        let project_id = store
+            .upsert_project("oracle", "oracle", "/tmp/vault")
+            .await
+            .expect("project");
+        let guide = parse_document("guides/Guide.md", "# Guide\n").expect("guide");
+        let guide_id = store
+            .replace_document(
+                project_id,
+                "oracle",
+                Some("oracle/guides/Guide"),
+                "guide",
+                &guide,
+                &DocumentTimestamps::now(),
+            )
+            .await
+            .expect("guide insert");
+        let sibling = parse_document("notes/sibling.md", "# Sibling\n").expect("sibling");
+        let sibling_id = store
+            .replace_document(
+                project_id,
+                "oracle",
+                Some("oracle/notes/sibling"),
+                "sibling",
+                &sibling,
+                &DocumentTimestamps::now(),
+            )
+            .await
+            .expect("sibling insert");
+        let source = parse_document(
+            "notes/source.md",
+            "See [guide](../guides/Guide.md) and [sibling](./sibling.md).\n",
+        )
+        .expect("source");
+        store
+            .replace_document(
+                project_id,
+                "oracle",
+                Some("oracle/notes/source"),
+                "source",
+                &source,
+                &DocumentTimestamps::now(),
+            )
+            .await
+            .expect("source insert");
+
+        assert_eq!(
+            store.resolve_relations(project_id).await.expect("resolve"),
+            2
+        );
+        let relations = store.relations(project_id).await.expect("relations");
+        assert_eq!(relations.len(), 2);
+        assert!(relations.iter().any(|row| row.to_id == Some(guide_id)));
+        assert!(relations.iter().any(|row| row.to_id == Some(sibling_id)));
     }
 
     #[tokio::test(flavor = "multi_thread")]

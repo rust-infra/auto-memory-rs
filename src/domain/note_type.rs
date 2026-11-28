@@ -14,9 +14,9 @@
 ///
 /// ```
 /// # use auto_memory::domain::note_type::normalize_note_type;
-/// assert_eq!(normalize_note_type("BasicMemory"), "basic_memory");
-/// assert_eq!(normalize_note_type("Memory Service"), "memory_service");
-/// assert_eq!(normalize_note_type("memory-service"), "memory_service");
+/// assert_eq!(normalize_note_type("AutoMemory"), "auto_memory");
+/// assert_eq!(normalize_note_type("Auto Memory"), "auto_memory");
+/// assert_eq!(normalize_note_type("auto-memory"), "auto_memory");
 /// ```
 pub fn normalize_note_type(note_type: &str) -> String {
     let stripped = note_type.trim();
@@ -56,7 +56,7 @@ mod tests {
 
     #[test]
     fn matches_reference_examples() {
-        assert_eq!(normalize_note_type("BasicMemory"), "basic_memory");
+        assert_eq!(normalize_note_type("AutoMemory"), "auto_memory");
         assert_eq!(normalize_note_type("Memory Service"), "memory_service");
         assert_eq!(normalize_note_type("memory-service"), "memory_service");
         assert_eq!(normalize_note_type("Memory_Service"), "memory_service");

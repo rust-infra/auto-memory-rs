@@ -27,6 +27,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 serde_yaml_ng = "0.10"
+# Markdown syntax (links, reference definitions, code spans/blocks, HTML blocks)
+# is comrak's job. The observation/relation grammars still run on raw source
+# lines, gated by this AST. Default features pull in the CLI and syntax
+# highlighting, which this crate does not need.
+comrak = { version = "1.2.0", default-features = false }
 toml = "0.8"
 thiserror = "2"
 chrono = { version = "0.4.45", features = ["clock", "std", "serde"] }

@@ -8,6 +8,7 @@ use crate::error::Result;
 use crate::indexing::document::{
     LoadOutcome, PermalinkPolicy, load_indexed_document, markdown_files,
 };
+use crate::markdown::path_links::climbs_out_of_project;
 use crate::storage::Store;
 
 /// Options that change how permalinks are generated during a rebuild.
@@ -87,7 +88,14 @@ pub async fn rebuild_vault(
         match load_indexed_document(root, relative_path, &policy)? {
             LoadOutcome::Loaded(indexed) => {
                 report.observations += indexed.document.observations.len();
-                report.relations += indexed.document.relations.len();
+                report.relations += indexed
+                    .document
+                    .relations
+                    .iter()
+                    .filter(|relation| {
+                        !climbs_out_of_project(&relation.target, &indexed.document.file_path)
+                    })
+                    .count();
                 store
                     .replace_document(
                         project_id,
