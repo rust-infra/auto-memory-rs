@@ -367,6 +367,70 @@ fn project_remove_rejects_an_unknown_project() {
     assert!(!ok);
 }
 
+/// `--delete-notes` removes the project directory as well as the index rows.
+#[test]
+fn project_remove_delete_notes_removes_the_vault() {
+    let (_dir, vault, index) = scratch();
+    let (_payload, ok) = run_json(&[
+        "project",
+        "add",
+        "oracle",
+        &vault.to_string_lossy(),
+        "--index",
+        &index,
+        "--json",
+    ]);
+    assert!(ok);
+    assert!(vault.is_dir());
+
+    let (payload, ok) = run_json(&[
+        "project",
+        "remove",
+        "oracle",
+        "--delete-notes",
+        "--index",
+        &index,
+        "--json",
+    ]);
+    assert!(ok, "{payload}");
+    assert_eq!(payload["deleted"], true);
+    assert_eq!(payload["files_deleted"], true);
+    assert!(!vault.exists(), "the project directory must be gone");
+}
+
+/// `--delete-local-files` names a cloud-only cleanup and is refused locally.
+#[test]
+fn project_remove_rejects_delete_local_files_for_a_local_project() {
+    let (_dir, vault, index) = scratch();
+    let (_payload, ok) = run_json(&[
+        "project",
+        "add",
+        "oracle",
+        &vault.to_string_lossy(),
+        "--index",
+        &index,
+        "--json",
+    ]);
+    assert!(ok);
+    let output = Command::new(env!("CARGO_BIN_EXE_auto-memory"))
+        .args([
+            "project",
+            "remove",
+            "oracle",
+            "--delete-local-files",
+            "--index",
+            &index,
+        ])
+        .env("HOME", isolated_home())
+        .env("XDG_CONFIG_HOME", isolated_home().join(".config"))
+        .output()
+        .expect("run auto-memory");
+    assert!(!output.status.success(), "cloud-only flag must be refused");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--delete-notes"), "{stderr}");
+    assert!(vault.is_dir(), "the refusal must not touch the vault");
+}
+
 /// `doctor` exits 0 on a machine where nothing named is broken, whatever the optional
 /// semantic-search pieces look like.
 #[test]

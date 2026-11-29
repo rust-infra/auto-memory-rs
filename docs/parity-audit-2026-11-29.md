@@ -80,11 +80,16 @@ Fixed in this pass, each with a regression test:
   instead of a hard-coded `false`.
 - **`embed: false`** per-entity opt-out is honored by `reindex --embeddings` and by the
   readiness counts.
+- **`reindex` scope** without `--project`/`--vault` refreshes every registered
+  project, `--search` limits the run to text, `--embeddings` to vectors, and a bare
+  run with a configured runtime performs both passes.
+- **`wiki`** accepts `--all`, `--dry-run`, and the `init`/`update` aliases;
+  **`project remove`** accepts `--delete-notes` (removes the local directory) and
+  refuses the cloud-only `--delete-local-files`.
 
 Still open (next batches): H1 is out of scope by decision; H11 per-call project routing;
 CJK retrieval; the 50k vector admission cap; checksum atomicity; the remaining config
-keys; `reindex` all-projects/`--search`; the `wiki`/`project remove` flag gaps; and the
-CLI spellings of the new POSIX arguments (MCP parity landed first).
+keys; and the CLI spellings of the new POSIX arguments (MCP parity landed first).
 
 The sections below are the original audit findings, kept as the evidence record.
 

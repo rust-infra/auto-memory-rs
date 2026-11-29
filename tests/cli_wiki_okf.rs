@@ -292,3 +292,64 @@ fn a_failed_export_leaves_the_previous_bundle_intact() {
         "no staging directory"
     );
 }
+
+#[test]
+fn wiki_rebuild_dry_run_writes_nothing() {
+    let (_dir, vault, index) = seeded_project("wiki-dry-run");
+    let (ok, stdout, stderr) = run(&index, &["wiki", "rebuild", "--dry-run"]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains("would write"), "{stdout}");
+    assert!(!vault.join("index.md").exists(), "dry-run must not write");
+}
+
+#[test]
+fn wiki_init_and_update_alias_rebuild() {
+    let (_dir, vault, index) = seeded_project("wiki-alias");
+    let (ok, _stdout, stderr) = run(&index, &["wiki", "init"]);
+    assert!(ok, "{stderr}");
+    assert!(vault.join("index.md").is_file(), "init writes like rebuild");
+    fs::remove_file(vault.join("index.md")).expect("remove");
+    let (ok, _stdout, stderr) = run(&index, &["wiki", "update"]);
+    assert!(ok, "{stderr}");
+    assert!(
+        vault.join("index.md").is_file(),
+        "update writes like rebuild"
+    );
+}
+
+#[test]
+fn wiki_all_rebuilds_every_registered_project() {
+    let (dir, oracle_vault, index) = seeded_project("wiki-all");
+    let beta_vault = dir.join("beta");
+    fs::create_dir_all(&beta_vault).expect("beta vault");
+    fs::write(
+        beta_vault.join("note.md"),
+        "---\ntitle: Beta\ntype: note\n---\n\n# Beta\n",
+    )
+    .expect("beta note");
+    let output = Command::new(env!("CARGO_BIN_EXE_auto-memory"))
+        .args(["project", "add", "beta"])
+        .arg(&beta_vault)
+        .arg("--index")
+        .arg(&index)
+        .output()
+        .expect("project add beta");
+    assert!(
+        output.status.success(),
+        "project add failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_auto-memory"))
+        .args(["wiki", "rebuild", "--all", "--index"])
+        .arg(&index)
+        .output()
+        .expect("wiki --all");
+    assert!(
+        output.status.success(),
+        "wiki --all failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(oracle_vault.join("index.md").is_file());
+    assert!(beta_vault.join("index.md").is_file());
+}

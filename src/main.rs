@@ -233,7 +233,7 @@ struct OkfCheckArgs {
     json: bool,
 }
 
-/// `auto-memory wiki <status|validate|rebuild>`.
+/// `auto-memory wiki <status|validate|rebuild|init|update>`.
 #[derive(Subcommand)]
 enum WikiCommand {
     /// Report what the projection would do, without writing.
@@ -242,6 +242,10 @@ enum WikiCommand {
     Validate(WikiArgs),
     /// Write the projected `index.md` and `log.md` pages.
     Rebuild(WikiArgs),
+    /// Alias for `rebuild`.
+    Init(WikiArgs),
+    /// Alias for `rebuild`.
+    Update(WikiArgs),
 }
 
 /// Flags shared by the wiki verbs.
@@ -254,6 +258,12 @@ struct WikiArgs {
     /// Project name (defaults to `default_project`, else the single registered one).
     #[arg(long, value_name = "NAME")]
     project: Option<String>,
+    /// Run against every registered project (mutually exclusive with `--project`).
+    #[arg(long)]
+    all: bool,
+    /// Preview generated writes without touching the vault.
+    #[arg(long)]
+    dry_run: bool,
     /// Report as JSON.
     #[arg(long)]
     json: bool,
@@ -832,6 +842,9 @@ struct ReindexArgs {
     /// Rebuild every note instead of reconciling.
     #[arg(long)]
     full: bool,
+    /// Refresh the full-text search index only.
+    #[arg(long)]
+    search: bool,
     /// Refresh the vector index instead of the markdown index.
     #[arg(long)]
     embeddings: bool,
@@ -1110,6 +1123,15 @@ struct ProjectRemoveArgs {
     /// the standard per-user path).
     #[arg(long, value_name = "DB")]
     index: Option<PathBuf>,
+    /// Also delete the project's directory from disk.
+    #[arg(long)]
+    delete_notes: bool,
+    /// Cloud projects only: also delete the local sync directory.
+    #[arg(long)]
+    delete_local_files: bool,
+    /// Skip the confirmation prompt (cloud projects).
+    #[arg(long, short = 'y')]
+    yes: bool,
     /// Emit the result as JSON.
     #[arg(long)]
     json: bool,
@@ -2669,8 +2691,17 @@ async fn project_remove_command(args: ProjectRemoveArgs) -> ExitCode {
     let ProjectRemoveArgs {
         identifier,
         index,
+        delete_notes,
+        delete_local_files,
+        yes: _,
         json,
     } = args;
+    if delete_local_files {
+        return usage(
+            "--delete-local-files applies only to cloud projects; use --delete-notes to \
+             delete a local project's files",
+        );
+    }
     let Some((index, _user)) = cli_index(index) else {
         return ExitCode::FAILURE;
     };
@@ -2687,10 +2718,43 @@ async fn project_remove_command(args: ProjectRemoveArgs) -> ExitCode {
         Ok(Some(_)) => identifier.clone(),
         _ => generate_permalink(&identifier),
     };
+    let project_path = match store.project_by_permalink(&permalink).await {
+        Ok(Some(row)) => Some(PathBuf::from(row.path)),
+        Ok(None) => None,
+        Err(error) => {
+            eprintln!("failed to read project: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     match store.delete_project(&permalink).await {
         Ok(true) => {
+            let mut files_deleted = false;
+            if delete_notes {
+                if let Some(path) = &project_path {
+                    match std::fs::remove_dir_all(path) {
+                        Ok(()) => files_deleted = true,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => {
+                            eprintln!(
+                                "removed the project, but could not delete {}: {error}",
+                                path.display()
+                            );
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+            }
             if json {
-                print_json(&json!({ "name": identifier, "permalink": permalink, "deleted": true }))
+                print_json(&json!({
+                    "name": identifier,
+                    "permalink": permalink,
+                    "deleted": true,
+                    "files_deleted": files_deleted,
+                    "path": project_path.as_ref().map(|p| p.to_string_lossy()),
+                }))
+            } else if files_deleted {
+                println!("removed project '{identifier}' ({permalink}) and its files");
+                ExitCode::SUCCESS
             } else {
                 println!("removed project '{identifier}' ({permalink}); the vault was not touched");
                 ExitCode::SUCCESS
@@ -3323,9 +3387,29 @@ async fn reindex_command(args: ReindexArgs) -> ExitCode {
         index,
         project,
         full,
+        search,
         embeddings,
         embed,
     } = args;
+    // Reference flag resolution: neither flag means the text pass plus vectors when a
+    // semantic runtime is configured; either flag alone runs only that side.
+    let runtime_configured = embed.embedding_fixture.is_some()
+        || embed.model_cache.is_some()
+        || embed.onnx_runtime.is_some();
+    let run_embeddings = embeddings || (!search && !embeddings && runtime_configured);
+    let run_text = search || !embeddings;
+    let provider = if run_embeddings {
+        match embedding_provider(&embed) {
+            Ok(provider) => Some(provider),
+            Err(message) => {
+                eprintln!("Error: {message}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
     let Some((index, user)) = cli_index(index) else {
         return ExitCode::FAILURE;
     };
@@ -3336,64 +3420,114 @@ async fn reindex_command(args: ReindexArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let (name, permalink, vault) = match resolve_project_target(&store, &user, project, vault).await
-    {
-        Ok(target) => target,
-        Err(message) => return usage(&message),
-    };
-    let project_id = match store
-        .upsert_project(&name, &permalink, &vault.to_string_lossy())
-        .await
-    {
-        Ok(id) => id,
-        Err(error) => {
-            eprintln!("failed to register project: {error}");
-            return ExitCode::FAILURE;
+    // Reference `bm reindex`: a named project (or vault) scopes the run; otherwise
+    // every registered project is reindexed.
+    let named_target = project.is_some() || vault.is_some();
+    let targets: Vec<(String, String, PathBuf)> = if named_target {
+        match resolve_project_target(&store, &user, project, vault).await {
+            Ok(target) => vec![target],
+            Err(message) => return usage(&message),
         }
+    } else {
+        let rows = match store.projects().await {
+            Ok(rows) => rows,
+            Err(error) => return usage(&format!("failed to read projects: {error}")),
+        };
+        if rows.is_empty() {
+            return usage(&no_project_message(&store).await);
+        }
+        rows.into_iter()
+            .map(|row| (row.name, row.permalink, PathBuf::from(row.path)))
+            .collect()
     };
-    let index_options = IndexOptions::new(&permalink);
-    let mut service = IndexService::new(&mut store, project_id, &vault, index_options);
+    let aggregate = targets.len() > 1;
+    let mut projects = Vec::new();
+    let mut single_text = None;
+    let mut single_embedding = None;
 
-    // `reindex --embeddings` refreshes only the vector index; the markdown index
-    // is reconciled first so an embeddings-only run still sees the vault (the
-    // reference runs `reindex --full --search` followed by `--embeddings`).
-    if embeddings {
-        if let Err(error) = service.reconcile().await {
-            eprintln!("incremental reindex failed: {error}");
-            return ExitCode::FAILURE;
-        }
-        let provider = match embedding_provider(&embed) {
-            Ok(provider) => provider,
-            Err(message) => {
-                eprintln!("Error: {message}");
+    for (name, permalink, vault) in targets {
+        let project_id = match store
+            .upsert_project(&name, &permalink, &vault.to_string_lossy())
+            .await
+        {
+            Ok(id) => id,
+            Err(error) => {
+                eprintln!("failed to register project {name}: {error}");
                 return ExitCode::FAILURE;
             }
         };
-        return match service.reindex_embeddings(provider.as_ref()).await {
-            Ok(report) => print_json(&report),
-            Err(error) => {
-                eprintln!("embedding reindex failed: {error}");
-                ExitCode::FAILURE
+        let mut service = IndexService::new(
+            &mut store,
+            project_id,
+            &vault,
+            IndexOptions::new(&permalink),
+        );
+
+        // An embeddings-only pass still needs current text rows, so reconcile first
+        // without reporting that prerequisite pass.
+        if embeddings && !run_text {
+            if let Err(error) = service.reconcile().await {
+                eprintln!("incremental reindex failed for {name}: {error}");
+                return ExitCode::FAILURE;
             }
+        }
+
+        let text_report = if run_text {
+            let result = if full {
+                service.full_rebuild().await.map(|report| json!(report))
+            } else {
+                service.reconcile().await.map(|report| json!(report))
+            };
+            match result {
+                Ok(report) => Some(report),
+                Err(error) => {
+                    eprintln!(
+                        "{} reindex failed for {name}: {error}",
+                        if full { "full" } else { "incremental" }
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else {
+            None
         };
+
+        let embedding_report = if run_embeddings {
+            let provider = provider.as_ref().expect("provider built above");
+            match service.reindex_embeddings(provider.as_ref()).await {
+                Ok(report) => Some(json!(report)),
+                Err(error) => {
+                    eprintln!("embedding reindex failed for {name}: {error}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else {
+            None
+        };
+
+        if aggregate {
+            projects.push(json!({
+                "project": name,
+                "permalink": permalink,
+                "index": text_report,
+                "embeddings": embedding_report,
+            }));
+        } else {
+            single_text = text_report;
+            single_embedding = embedding_report;
+        }
     }
 
-    if full {
-        match service.full_rebuild().await {
-            Ok(report) => print_json(&report),
-            Err(error) => {
-                eprintln!("full reindex failed: {error}");
-                ExitCode::FAILURE
-            }
+    if aggregate {
+        return print_json(&json!({ "projects": projects }));
+    }
+    match (single_text, single_embedding) {
+        (Some(text), Some(embedding)) => {
+            print_json(&json!({ "index": text, "embeddings": embedding }))
         }
-    } else {
-        match service.reconcile().await {
-            Ok(report) => print_json(&report),
-            Err(error) => {
-                eprintln!("incremental reindex failed: {error}");
-                ExitCode::FAILURE
-            }
-        }
+        (Some(text), None) => print_json(&text),
+        (None, Some(embedding)) => print_json(&embedding),
+        (None, None) => ExitCode::SUCCESS,
     }
 }
 
@@ -5681,25 +5815,59 @@ fn okf_check_command(args: OkfCheckArgs) -> ExitCode {
     }
 }
 
-/// `auto-memory wiki <status|validate|rebuild>` — project the navigation pages.
+/// `auto-memory wiki <status|validate|rebuild|init|update>` — project the navigation pages.
 async fn wiki_command(command: WikiCommand) -> ExitCode {
     let (verb, args) = match command {
         WikiCommand::Status(args) => ("status", args),
         WikiCommand::Validate(args) => ("validate", args),
-        WikiCommand::Rebuild(args) => ("rebuild", args),
+        WikiCommand::Rebuild(args) | WikiCommand::Init(args) | WikiCommand::Update(args) => {
+            ("rebuild", args)
+        }
     };
     let WikiArgs {
         index,
         project,
+        all,
+        dry_run,
         json,
     } = args;
+    if all && project.is_some() {
+        return usage("use either --project or --all, not both");
+    }
+    if all {
+        let Some((index, _user)) = cli_index(index) else {
+            return ExitCode::FAILURE;
+        };
+        let store = match Store::open(&index).await {
+            Ok(store) => store,
+            Err(error) => {
+                eprintln!("failed to open index {}: {error}", index.display());
+                return ExitCode::FAILURE;
+            }
+        };
+        let rows = match store.projects().await {
+            Ok(rows) => rows,
+            Err(error) => return usage(&error.to_string()),
+        };
+        if rows.is_empty() {
+            return usage(&no_project_message(&store).await);
+        }
+        let mut ok = true;
+        for row in rows {
+            let vault = PathBuf::from(&row.path);
+            ok &= wiki_project(&store, &row, &vault, verb, json, dry_run).await;
+        }
+        return if ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+
     let (store, project_name, vault) = match posix_target(index, project).await {
         Ok(target) => target,
         Err(message) => return usage(&message),
     };
-    // The projection reads the index for titles and tags, and the vault for the pages that
-    // already exist — a page on disk that the index has not caught up with is still a
-    // page a human may have written.
     let Some(row) = (match store.projects().await {
         Ok(rows) => rows,
         Err(error) => return usage(&error.to_string()),
@@ -5708,6 +5876,25 @@ async fn wiki_command(command: WikiCommand) -> ExitCode {
     .find(|row| row.name == project_name) else {
         return usage(&format!("project not found: {project_name}"));
     };
+    if wiki_project(&store, &row, &vault, verb, json, dry_run).await {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// Project one project's wiki pages; `true` when the verb succeeded.
+async fn wiki_project(
+    store: &auto_memory::storage::Store,
+    row: &auto_memory::storage::records::ProjectRow,
+    vault: &Path,
+    verb: &str,
+    json: bool,
+    dry_run: bool,
+) -> bool {
+    // The projection reads the index for titles and tags, and the vault for the pages that
+    // already exist — a page on disk that the index has not caught up with is still a
+    // page a human may have written.
     let notes: Vec<auto_memory::application::wiki::NoteSummary> =
         match store.entities_with_metadata(row.id).await {
             Ok(rows) => rows
@@ -5728,7 +5915,10 @@ async fn wiki_command(command: WikiCommand) -> ExitCode {
                     title: row.title,
                 })
                 .collect(),
-            Err(error) => return usage(&error.to_string()),
+            Err(error) => {
+                eprintln!("{error}");
+                return false;
+            }
         };
     // Upstream 0.24.0 (#1422): the log's entries come from the accepted-change journal,
     // so it lists changes in the order they happened rather than in file order.
@@ -5737,7 +5927,10 @@ async fn wiki_command(command: WikiCommand) -> ExitCode {
         .await
     {
         Ok(changes) => changes,
-        Err(error) => return usage(&error.to_string()),
+        Err(error) => {
+            eprintln!("{error}");
+            return false;
+        }
     };
     let mut existing = std::collections::BTreeMap::new();
     for outcome in
@@ -5755,21 +5948,27 @@ async fn wiki_command(command: WikiCommand) -> ExitCode {
             if json {
                 match serde_json::to_string_pretty(&outcomes) {
                     Ok(rendered) => println!("{rendered}"),
-                    Err(error) => return usage(&error.to_string()),
+                    Err(error) => {
+                        eprintln!("{error}");
+                        return false;
+                    }
                 }
-                return ExitCode::SUCCESS;
+                return true;
             }
             for outcome in &outcomes {
                 println!("{}", render_wiki_outcome(outcome));
             }
-            ExitCode::SUCCESS
+            true
         }
         "validate" => {
             let issues = auto_memory::application::wiki::validate(&outcomes, &notes);
             if json {
                 match serde_json::to_string_pretty(&issues) {
                     Ok(rendered) => println!("{rendered}"),
-                    Err(error) => return usage(&error.to_string()),
+                    Err(error) => {
+                        eprintln!("{error}");
+                        return false;
+                    }
                 }
             } else if issues.is_empty() {
                 println!("ok: the wiki projection is clean");
@@ -5779,32 +5978,29 @@ async fn wiki_command(command: WikiCommand) -> ExitCode {
                 }
             }
             // A violation is a non-zero exit, so a CI job can gate on it.
-            if issues.is_empty() {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            }
+            issues.is_empty()
         }
         _ => {
             let mut written = 0usize;
+            let mut planned = 0usize;
             for outcome in &outcomes {
                 match outcome {
                     auto_memory::application::wiki::PageOutcome::Create { page }
                     | auto_memory::application::wiki::PageOutcome::Update { page } => {
+                        if dry_run {
+                            planned += 1;
+                            continue;
+                        }
                         let target = vault.join(&page.file_path);
                         if let Some(parent) = target.parent()
                             && let Err(error) = std::fs::create_dir_all(parent)
                         {
-                            return usage(&format!(
-                                "could not create {}: {error}",
-                                parent.display()
-                            ));
+                            eprintln!("could not create {}: {error}", parent.display());
+                            return false;
                         }
                         if let Err(error) = std::fs::write(&target, &page.content) {
-                            return usage(&format!(
-                                "could not write {}: {error}",
-                                target.display()
-                            ));
+                            eprintln!("could not write {}: {error}", target.display());
+                            return false;
                         }
                         written += 1;
                     }
@@ -5814,8 +6010,12 @@ async fn wiki_command(command: WikiCommand) -> ExitCode {
                     auto_memory::application::wiki::PageOutcome::Unchanged { .. } => {}
                 }
             }
-            println!("wrote {written} page(s)");
-            ExitCode::SUCCESS
+            if dry_run {
+                println!("would write {planned} page(s)");
+            } else {
+                println!("wrote {written} page(s)");
+            }
+            true
         }
     }
 }

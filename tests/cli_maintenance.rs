@@ -56,6 +56,70 @@ fn run(index: &std::path::Path, args: &[&str]) -> (bool, String, String) {
 }
 
 #[test]
+fn reindex_without_a_project_refreshes_every_registered_project() {
+    let (dir, _vault, index) = project("reindex-all", &[("a.md", "# A\n\n- [fact] alpha\n")]);
+    let beta_vault = dir.join("beta");
+    fs::create_dir_all(&beta_vault).expect("beta vault");
+    fs::write(beta_vault.join("b.md"), "# B\n\n- [fact] beta\n").expect("beta note");
+    let output = Command::new(env!("CARGO_BIN_EXE_auto-memory"))
+        .args(["project", "add", "beta"])
+        .arg(&beta_vault)
+        .arg("--index")
+        .arg(&index)
+        .output()
+        .expect("project add beta");
+    assert!(
+        output.status.success(),
+        "project add failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let (ok, stdout, stderr) = run(&index, &["reindex"]);
+    assert!(ok, "{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    let projects = report["projects"].as_array().expect("projects array");
+    assert_eq!(projects.len(), 2, "{report}");
+    let names: Vec<&str> = projects
+        .iter()
+        .filter_map(|entry| entry["project"].as_str())
+        .collect();
+    assert!(
+        names.contains(&"oracle") && names.contains(&"beta"),
+        "{names:?}"
+    );
+    for entry in projects {
+        assert!(entry["index"].is_object(), "{entry}");
+    }
+}
+
+#[test]
+fn reindex_search_only_leaves_vectors_alone() {
+    let (_dir, _vault, index) = project("reindex-search", &[("a.md", "# A\n\n- [fact] alpha\n")]);
+    let (ok, stdout, stderr) = run(&index, &["reindex", "--search"]);
+    assert!(ok, "{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    assert!(report["added"].is_number(), "{report}");
+    assert!(
+        report.get("embeddings").is_none() && report.get("chunks").is_none(),
+        "--search must not report a vector pass: {report}"
+    );
+}
+
+#[test]
+fn a_default_reindex_with_a_runtime_runs_both_passes() {
+    let (_dir, _vault, index) = project("reindex-both", &[("a.md", "# A\n\n- [fact] alpha\n")]);
+    let fixture = common::repo_root().join("tests/golden/vector/embeddings-reference.json");
+    let (ok, stdout, stderr) = run(
+        &index,
+        &["reindex", "--embedding-fixture", &fixture.to_string_lossy()],
+    );
+    assert!(ok, "{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    assert!(report["index"].is_object(), "{report}");
+    assert!(report["embeddings"].is_object(), "{report}");
+}
+
+#[test]
 fn status_reports_a_phase_and_its_stages() {
     let (_dir, _vault, index) = project(
         "status-phase",
