@@ -96,9 +96,13 @@ Fixed in this pass, each with a regression test:
   per run with a boundary marker, so a later run's phrase is not broken by a character
   repeated earlier in the note.
 
+- **CLI POSIX spellings** `cat` takes `--identifier`, `--max-tokens`,
+  `--include-frontmatter` and `--json`; `find` takes repeatable `--meta`, `--name`,
+  `--depth`, paging and `--json`; `ls` and `grep` paginate, and `grep --semantic` uses
+  the embedding runtime; `man` takes `--page` and `--query`.
+
 Still open (next batches): H1 is out of scope by decision; H11 per-call project routing;
-the remaining config keys; and the CLI spellings of the new POSIX arguments (MCP parity
-landed first).
+and the remaining config keys.
 
 The sections below are the original audit findings, kept as the evidence record.
 

@@ -191,3 +191,123 @@ fn man_fails_on_an_unknown_topic() {
     assert!(!ok);
     assert!(stderr.contains("no manual entry"), "{stderr}");
 }
+
+#[test]
+fn cat_accepts_the_reference_identifier_and_budget_flags() {
+    let (ok, stdout, stderr) = run(
+        "cli-cat-identifier",
+        &[
+            "cat",
+            "--identifier",
+            "notes/frontmatter.md",
+            "--max-tokens",
+            "4",
+            "--include-frontmatter=false",
+        ],
+    );
+    assert!(ok, "cat failed: {stderr}");
+    assert!(
+        !stdout.contains("title:"),
+        "frontmatter was not stripped: {stdout}"
+    );
+    // Four tokens is a 16-character body budget; the note is longer than that.
+    assert!(stdout.contains("truncated"), "{stdout}");
+    assert!(
+        stdout.trim_start().starts_with("# Frontmatter D"),
+        "{stdout}"
+    );
+
+    let (ok, stdout, stderr) = run("cli-cat-json", &["cat", "notes/simple.md", "--json"]);
+    assert!(ok, "cat --json failed: {stderr}");
+    let payload: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    assert!(
+        payload["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("# Simple Note")
+    );
+    assert!(payload["total_lines"].as_u64().unwrap_or(0) > 0);
+}
+
+#[test]
+fn find_accepts_meta_name_depth_paging_and_json() {
+    let (ok, stdout, stderr) = run(
+        "cli-find-meta-json",
+        &[
+            "find",
+            "--meta",
+            "status=active",
+            "--json",
+            "--page-size",
+            "1",
+        ],
+    );
+    assert!(ok, "find failed: {stderr}");
+    let hits: Vec<serde_json::Value> = serde_json::from_str(&stdout).expect("json");
+    assert_eq!(hits.len(), 1, "paging must bound the page: {hits:?}");
+
+    let (ok, stdout, stderr) = run(
+        "cli-find-name",
+        &["find", "--name", "*.md", "--fields", "title"],
+    );
+    assert!(ok, "find --name failed: {stderr}");
+    assert!(stdout.contains("title="), "{stdout}");
+
+    let (ok, stdout, stderr) = run(
+        "cli-find-depth",
+        &["find", "--path", "notes", "--depth", "1"],
+    );
+    assert!(ok, "find --depth failed: {stderr}");
+    assert!(
+        !stdout.contains("nested/deep-note.md"),
+        "depth must exclude a nested note: {stdout}"
+    );
+}
+
+#[test]
+fn ls_pages_its_entries() {
+    let (ok, stdout, stderr) = run(
+        "cli-ls-paged",
+        &["ls", "notes", "--page", "1", "--page-size", "1"],
+    );
+    assert!(ok, "ls failed: {stderr}");
+    assert_eq!(stdout.lines().count(), 1, "one entry per page: {stdout}");
+}
+
+#[test]
+fn man_accepts_page_and_query_spellings() {
+    let (ok, stdout, stderr) = run("cli-man-page-flag", &["man", "--page", "search-notes"]);
+    assert!(ok, "man --page failed: {stderr}");
+    assert!(stdout.contains("# search-notes(3)"), "{stdout}");
+
+    let (ok, stdout, stderr) = run("cli-man-query", &["man", "--query", "grep"]);
+    assert!(ok, "man --query failed: {stderr}");
+    assert!(stdout.contains("grep"), "{stdout}");
+}
+
+#[test]
+fn grep_page_size_bounds_the_match_list() {
+    let (ok, stdout, stderr) = run(
+        "cli-grep-paged",
+        &["grep", "the", "--max-matches", "100", "--page-size", "1"],
+    );
+    assert!(ok, "grep failed: {stderr}");
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+}
+
+#[test]
+fn grep_semantic_uses_the_embedding_runtime() {
+    let fixture = common::repo_root().join("tests/golden/vector/embeddings-reference.json");
+    let (ok, stdout, stderr) = run(
+        "cli-grep-semantic",
+        &[
+            "grep",
+            "rust",
+            "--semantic",
+            "--embedding-fixture",
+            &fixture.to_string_lossy(),
+        ],
+    );
+    assert!(ok, "semantic grep failed: {stderr}");
+    assert!(stdout.contains(".md: "), "{stdout}");
+}

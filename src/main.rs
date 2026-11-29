@@ -380,7 +380,10 @@ struct PosixArgs {
 #[derive(Args)]
 struct CatArgs {
     /// Note path inside its project.
-    path: String,
+    path: Option<String>,
+    /// Reference spelling of `path`.
+    #[arg(long, value_name = "IDENTIFIER")]
+    identifier: Option<String>,
     /// Read only this heading's section.
     #[arg(long, value_name = "HEADING")]
     section: Option<String>,
@@ -393,6 +396,15 @@ struct CatArgs {
     /// Stop after roughly this many characters.
     #[arg(long, value_name = "N")]
     max_chars: Option<usize>,
+    /// Character budget expressed in tokens (4 characters per token).
+    #[arg(long, value_name = "N")]
+    max_tokens: Option<usize>,
+    /// Prepend the note's frontmatter to a whole-note read (default true).
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    include_frontmatter: bool,
+    /// Emit the `cat` result as JSON.
+    #[arg(long)]
+    json: bool,
     #[command(flatten)]
     posix: PosixArgs,
 }
@@ -411,6 +423,17 @@ struct GrepArgs {
     /// Restrict the search to this path.
     #[arg(long, value_name = "PATH")]
     path: Option<String>,
+    /// Search semantically (hybrid) instead of by literal line.
+    #[arg(long)]
+    semantic: bool,
+    /// Page number for the match list.
+    #[arg(long, value_name = "N", default_value_t = 1)]
+    page: usize,
+    /// Matches per page.
+    #[arg(long, value_name = "N", default_value_t = 100)]
+    page_size: usize,
+    #[command(flatten)]
+    embed: EmbeddingArgs,
     #[command(flatten)]
     posix: PosixArgs,
 }
@@ -424,6 +447,12 @@ struct LsArgs {
     /// Recurse into subdirectories.
     #[arg(long)]
     tree: bool,
+    /// Page number.
+    #[arg(long, value_name = "N", default_value_t = 1)]
+    page: usize,
+    /// Entries per page.
+    #[arg(long, value_name = "N", default_value_t = 100)]
+    page_size: usize,
     #[command(flatten)]
     posix: PosixArgs,
 }
@@ -433,12 +462,30 @@ struct LsArgs {
 struct FindArgs {
     /// Predicates such as `status=active` or `confidence>0.6`.
     predicate: Vec<String>,
+    /// Reference spelling of a predicate; repeatable.
+    #[arg(long = "meta", value_name = "EXPR")]
+    meta: Vec<String>,
     /// Comma-separated frontmatter fields to project.
     #[arg(long, value_name = "LIST")]
     fields: Option<String>,
     /// Restrict the search to this path.
     #[arg(long, value_name = "PATH")]
     path: Option<String>,
+    /// File-name glob, e.g. `*.md`.
+    #[arg(long, value_name = "GLOB")]
+    name: Option<String>,
+    /// Maximum directory depth below `path`.
+    #[arg(long, value_name = "N")]
+    depth: Option<u64>,
+    /// Page number.
+    #[arg(long, value_name = "N", default_value_t = 1)]
+    page: usize,
+    /// Hits per page.
+    #[arg(long, value_name = "N", default_value_t = 10)]
+    page_size: usize,
+    /// Emit the hits as JSON.
+    #[arg(long)]
+    json: bool,
     #[command(flatten)]
     posix: PosixArgs,
 }
@@ -742,6 +789,12 @@ struct ToolSchemaInferArgs {
 struct ManArgs {
     /// Page name, such as `search-notes` or `3/search-notes`.
     topic: Option<String>,
+    /// Reference spelling of `topic`.
+    #[arg(long, value_name = "PAGE")]
+    page: Option<String>,
+    /// Search the manual (apropos) instead of naming one page.
+    #[arg(long, value_name = "TEXT")]
+    query: Option<String>,
     /// List the available pages.
     #[arg(long)]
     list: bool,
@@ -4191,12 +4244,19 @@ fn vault_notes(vault: &Path) -> std::result::Result<Vec<(String, String)>, Strin
 async fn cat_command(args: CatArgs) -> ExitCode {
     let CatArgs {
         path,
+        identifier,
         section,
         start_line,
         end_line,
         max_chars,
+        max_tokens,
+        include_frontmatter,
+        json,
         posix,
     } = args;
+    let Some(path) = identifier.or(path) else {
+        return usage("cat requires a note identifier");
+    };
     let (store, project, vault) = match posix_target(posix.index, posix.project).await {
         Ok(target) => target,
         Err(message) => return usage(&message),
@@ -4215,19 +4275,45 @@ async fn cat_command(args: CatArgs) -> ExitCode {
     let Ok(raw) = std::fs::read_to_string(&absolute) else {
         return usage(&format!("no such note: {file_path}"));
     };
-    let body = auto_memory::markdown::serialize::split_frontmatter(&raw)
+    let frontmatter = auto_memory::markdown::serialize::split_frontmatter(&raw)
         .ok()
-        .flatten()
+        .flatten();
+    let body = frontmatter
+        .as_ref()
         .map_or(raw.clone(), |(_, rest)| rest.to_owned());
     let options = auto_memory::application::posix::CatOptions {
-        section,
+        section: section.clone(),
         start_line,
         end_line,
-        max_chars,
+        max_chars: max_chars.or_else(|| max_tokens.map(|tokens| tokens.saturating_mul(4))),
     };
     match auto_memory::application::posix::cat(&file_path, &body, &options) {
         Ok(result) => {
-            print!("{}", auto_memory::application::posix::render_cat(&result));
+            let mut rendered = auto_memory::application::posix::render_cat(&result);
+            // The frontmatter block is part of a whole-note read, not of a section or
+            // line range (which address the body).
+            if include_frontmatter
+                && section.is_none()
+                && start_line.is_none()
+                && end_line.is_none()
+                && let Some((mapping, _)) = &frontmatter
+            {
+                rendered = format!(
+                    "---\n{}---\n\n{rendered}",
+                    auto_memory::markdown::serialize::dump_yaml(mapping)
+                );
+            }
+            if json {
+                return print_json(&json!({
+                    "file_path": result.file_path,
+                    "text": rendered,
+                    "start_line": result.start_line,
+                    "end_line": result.end_line,
+                    "total_lines": result.total_lines,
+                    "truncated": result.truncated,
+                }));
+            }
+            print!("{rendered}");
             ExitCode::SUCCESS
         }
         Err(error) => usage(&error.to_string()),
@@ -4241,12 +4327,68 @@ async fn grep_command(args: GrepArgs) -> ExitCode {
         context_lines,
         max_matches,
         path,
+        semantic,
+        page,
+        page_size,
+        embed,
         posix,
     } = args;
-    let (_store, _project, vault) = match posix_target(posix.index, posix.project).await {
+    if page == 0 || page_size == 0 {
+        return usage("page and page-size must be >= 1");
+    }
+    let (store, project_name, vault) = match posix_target(posix.index, posix.project).await {
         Ok(target) => target,
         Err(message) => return usage(&message),
     };
+    if semantic {
+        let provider = match embedding_provider(&embed) {
+            Ok(provider) => provider,
+            Err(message) => return usage(&message),
+        };
+        let Some(row) = (match store.projects().await {
+            Ok(rows) => rows,
+            Err(error) => return usage(&error.to_string()),
+        })
+        .into_iter()
+        .find(|row| row.name == project_name) else {
+            return usage(&format!("project not found: {project_name}"));
+        };
+        let query_vector = match provider.embed_query(&pattern) {
+            Ok(vector) => vector,
+            Err(error) => return usage(&format!("failed to embed the query: {error}")),
+        };
+        let options = auto_memory::search::vector::VectorSearchOptions {
+            page: page as u32,
+            page_size: page_size as u32,
+            ..auto_memory::search::vector::VectorSearchOptions::default()
+        };
+        let page = match auto_memory::search::vector::search_hybrid(
+            &store,
+            row.id,
+            &pattern,
+            &query_vector,
+            provider.model_name(),
+            &options,
+            None,
+        )
+        .await
+        {
+            Ok(page) => page,
+            Err(error) => return usage(&format!("semantic grep failed: {error}")),
+        };
+        if page.results.is_empty() {
+            return ExitCode::FAILURE;
+        }
+        for row in &page.results {
+            let detail = row
+                .matched_chunk
+                .as_deref()
+                .or(row.content.as_deref())
+                .unwrap_or(&row.title);
+            println!("{}: {detail}", row.file_path);
+        }
+        return ExitCode::SUCCESS;
+    }
     let notes = match vault_notes(&vault) {
         Ok(notes) => notes,
         Err(message) => return usage(&message),
@@ -4268,6 +4410,8 @@ async fn grep_command(args: GrepArgs) -> ExitCode {
     };
     let found =
         auto_memory::application::posix::grep(&scoped, &pattern, context_lines, max_matches);
+    let start = (page - 1).saturating_mul(page_size);
+    let found: Vec<_> = found.into_iter().skip(start).take(page_size).collect();
     if found.is_empty() {
         // A grep that finds nothing prints nothing and exits 1, the way a shell tool does,
         // so a pipeline can branch on it.
@@ -4279,7 +4423,17 @@ async fn grep_command(args: GrepArgs) -> ExitCode {
 
 /// `auto-memory ls` — list a directory.
 async fn ls_command(args: LsArgs) -> ExitCode {
-    let LsArgs { path, tree, posix } = args;
+    let LsArgs {
+        path,
+        tree,
+        page,
+        page_size,
+        posix,
+    } = args;
+    if page == 0 || page_size == 0 {
+        return usage("page and page-size must be >= 1");
+    }
+    let start = (page - 1).saturating_mul(page_size);
     let (store, _project, vault) = match posix_target(posix.index, posix.project).await {
         Ok(target) => target,
         Err(message) => return usage(&message),
@@ -4293,7 +4447,7 @@ async fn ls_command(args: LsArgs) -> ExitCode {
         if mounts.is_empty() {
             return usage("no projects registered");
         }
-        for mount in mounts {
+        for mount in mounts.iter().skip(start).take(page_size) {
             println!("{}/  {}", mount.name, mount.path);
         }
         return ExitCode::SUCCESS;
@@ -4311,7 +4465,7 @@ async fn ls_command(args: LsArgs) -> ExitCode {
             .filter(|file_path| file_path.starts_with(&prefix))
             .collect();
         paths.sort();
-        for file_path in paths {
+        for file_path in paths.into_iter().skip(start).take(page_size) {
             println!("{}", file_path.strip_prefix(&prefix).unwrap_or(file_path));
         }
         return ExitCode::SUCCESS;
@@ -4320,7 +4474,7 @@ async fn ls_command(args: LsArgs) -> ExitCode {
     if entries.is_empty() {
         return usage(&format!("no files in '{trimmed}'"));
     }
-    for entry in entries {
+    for entry in entries.iter().skip(start).take(page_size) {
         if entry.is_directory {
             println!("{}/", entry.name);
         } else {
@@ -4334,10 +4488,19 @@ async fn ls_command(args: LsArgs) -> ExitCode {
 async fn find_command(args: FindArgs) -> ExitCode {
     let FindArgs {
         predicate,
+        meta,
         fields,
         path,
+        name,
+        depth,
+        page,
+        page_size,
+        json,
         posix,
     } = args;
+    if page == 0 || page_size == 0 {
+        return usage("page and page-size must be >= 1");
+    }
     let (store, project, _vault) = match posix_target(posix.index, posix.project).await {
         Ok(target) => target,
         Err(message) => return usage(&message),
@@ -4351,7 +4514,7 @@ async fn find_command(args: FindArgs) -> ExitCode {
         return usage(&format!("project not found: {project}"));
     };
     let mut predicates = Vec::new();
-    for expression in &predicate {
+    for expression in predicate.iter().chain(meta.iter()) {
         match auto_memory::application::posix::MetadataPredicate::parse(expression) {
             Ok(parsed) => predicates.push(parsed),
             Err(error) => return usage(&error.to_string()),
@@ -4377,24 +4540,46 @@ async fn find_command(args: FindArgs) -> ExitCode {
             metadata: row.metadata.clone(),
         })
         .collect();
-    let scoped: Vec<auto_memory::application::posix::FindNote<'_>> = match path.as_deref() {
-        None => notes,
-        Some(path) => {
-            let wanted = path
-                .trim_start_matches('/')
-                .trim_end_matches('/')
-                .to_owned();
-            notes
-                .into_iter()
-                .filter(|note| {
-                    note.file_path == wanted || note.file_path.starts_with(&format!("{wanted}/"))
-                })
-                .collect()
-        }
-    };
+    let scope = path.as_deref().unwrap_or("");
+    let scoped: Vec<auto_memory::application::posix::FindNote<'_>> = notes
+        .into_iter()
+        .filter(|note| {
+            if !matches!(scope, "" | "/") {
+                let wanted = scope.trim_matches('/');
+                if note.file_path != wanted && !note.file_path.starts_with(&format!("{wanted}/")) {
+                    return false;
+                }
+            }
+            if let Some(pattern) = name.as_deref() {
+                let file_name = note.file_path.rsplit('/').next().unwrap_or(&note.file_path);
+                if !auto_memory::indexing::watcher::glob_match(pattern, file_name) {
+                    return false;
+                }
+            }
+            if let Some(depth) = depth {
+                let relative = if matches!(scope, "" | "/") {
+                    note.file_path
+                } else {
+                    note.file_path
+                        .strip_prefix(scope.trim_matches('/'))
+                        .unwrap_or(note.file_path)
+                        .trim_start_matches('/')
+                };
+                if relative.split('/').count() as u64 > depth.max(1) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
     let hits = auto_memory::application::posix::find(&scoped, &predicates, &fields);
+    let start = (page - 1).saturating_mul(page_size);
+    let hits: Vec<_> = hits.into_iter().skip(start).take(page_size).collect();
     if hits.is_empty() {
         return ExitCode::FAILURE;
+    }
+    if json {
+        return print_json(&serde_json::json!(hits));
     }
     println!("{}", auto_memory::application::posix::render_find(&hits));
     ExitCode::SUCCESS
@@ -6324,11 +6509,33 @@ fn man_command(args: ManArgs) -> ExitCode {
     if args.topic.as_deref() == Some("install") {
         return install_man_pages(args.dir);
     }
-    if args.list || args.topic.is_none() {
+    if let Some(query) = args
+        .query
+        .as_deref()
+        .filter(|query| !query.trim().is_empty())
+    {
+        let needle = query.to_ascii_lowercase();
+        let mut lines = Vec::new();
+        for page in auto_memory::application::manual::pages() {
+            if page.name.to_ascii_lowercase().contains(&needle)
+                || page.summary.to_ascii_lowercase().contains(&needle)
+                || page.body.to_ascii_lowercase().contains(&needle)
+            {
+                lines.push(format!("  {}  — {}", page.name, page.summary));
+            }
+        }
+        if lines.is_empty() {
+            return usage(&format!("no manual pages mention '{query}'"));
+        }
+        lines.insert(0, format!("Pages mentioning '{query}':"));
+        println!("{}", lines.join("\n"));
+        return ExitCode::SUCCESS;
+    }
+    if args.list || (args.topic.is_none() && args.page.is_none()) {
         print!("{}", auto_memory::application::manual::render_index());
         return ExitCode::SUCCESS;
     }
-    let topic = args.topic.unwrap_or_default();
+    let topic = args.page.or(args.topic).unwrap_or_default();
     match auto_memory::application::manual::find(&topic) {
         Some(page) => {
             print!("{}", page.body);
