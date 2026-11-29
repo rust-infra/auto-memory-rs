@@ -1,6 +1,7 @@
 //! Transactional access to the rebuildable SQLite index.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, named_params, params};
@@ -1088,6 +1089,158 @@ impl Store {
                 .optional()?;
             Ok(row)
         }).await
+    }
+
+    /// Restore a moved entity's display identity when its destination file does not
+    /// declare one.
+    ///
+    /// Upstream 0.24.1 moves preserve the entity row's title/type while only the
+    /// permalink key is materialized into the file; the reindex pass would otherwise
+    /// derive a new title from the destination filename. FTS entity rows carry the
+    /// title/type too, so both are updated together.
+    pub async fn restore_entity_identity(
+        &mut self,
+        project_id: i64,
+        file_path: &str,
+        title: &str,
+        note_type: &str,
+    ) -> Result<()> {
+        let file_path = file_path.to_owned();
+        let title = title.to_owned();
+        let note_type = note_type.to_owned();
+        self.call(move |conn| {
+            let tx = conn.transaction()?;
+            let entity_id: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM entity WHERE project_id = ?1 AND file_path = ?2",
+                    params![project_id, file_path],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(entity_id) = entity_id else {
+                return Ok(());
+            };
+            tx.execute(
+                "UPDATE entity SET title = ?1, note_type = ?2 WHERE id = ?3",
+                params![title, note_type, entity_id],
+            )?;
+            tx.execute(
+                "UPDATE search_index
+                    SET title = ?1, metadata = json_object('note_type', ?2)
+                  WHERE project_id = ?3 AND type = 'entity' AND entity_id = ?4",
+                params![title, note_type, project_id, entity_id],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Return `desired`, or the first `desired-N` that another note does not own.
+    ///
+    /// Reference `_resolve_schema_permalink`: a permalink owned by the same file is not a
+    /// collision, so re-indexing a note keeps its permalink stable.
+    pub async fn resolve_permalink(
+        &self,
+        project_id: i64,
+        desired: &str,
+        file_path: &str,
+    ) -> Result<String> {
+        let mut candidate = desired.to_owned();
+        let mut suffix = 1u32;
+        loop {
+            match self.entity_by_permalink(project_id, &candidate).await? {
+                None => return Ok(candidate),
+                Some(owner) if owner.file_path == file_path => return Ok(candidate),
+                Some(_) => {
+                    candidate = format!("{desired}-{suffix}");
+                    suffix += 1;
+                }
+            }
+        }
+    }
+
+    /// Entities whose frontmatter sets `embed: false` (and its equivalents).
+    ///
+    /// Reference `entity_embeddings_enabled`: sync and readiness share this opt-out, so
+    /// an opted-out note is neither embedded nor reported as missing vectors.
+    pub async fn embedding_opted_out_entities(&self, project_id: i64) -> Result<HashSet<i64>> {
+        self.call(move |conn| {
+            let mut statement =
+                conn.prepare("SELECT id, entity_metadata FROM entity WHERE project_id = ?1")?;
+            let rows = statement.query_map([project_id], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+            })?;
+            let mut opted_out = HashSet::new();
+            for row in rows {
+                let (id, raw) = row?;
+                let metadata = raw
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Map<String, Value>>(raw).ok());
+                if !crate::search::entity_embeddings_enabled(metadata.as_ref()) {
+                    opted_out.insert(id);
+                }
+            }
+            Ok(opted_out)
+        })
+        .await
+    }
+
+    /// `(embeddable, embedded)` entity counts for readiness.
+    ///
+    /// `embedded` counts only entities that are still embeddable, so it can never
+    /// exceed the owed set (reference `_embedding_counts`).
+    pub async fn embedding_counts(&self, project_id: i64) -> Result<(i64, i64)> {
+        let opted_out = self.embedding_opted_out_entities(project_id).await?;
+        self.call(move |conn| {
+            let mut all = conn.prepare("SELECT id FROM entity WHERE project_id = ?1")?;
+            let ids: Vec<i64> = all
+                .query_map([project_id], |row| row.get::<_, i64>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let embeddable: HashSet<i64> = ids
+                .into_iter()
+                .filter(|id| !opted_out.contains(id))
+                .collect();
+            let mut ready = conn.prepare(
+                "SELECT DISTINCT entity_id FROM search_vector_chunks
+                  WHERE project_id = ?1 AND embedding_status = 'ready'",
+            )?;
+            let embedded: HashSet<i64> = ready
+                .query_map([project_id], |row| row.get::<_, i64>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+                .into_iter()
+                .collect();
+            let embedded = embeddable.intersection(&embedded).count() as i64;
+            Ok((embeddable.len() as i64, embedded))
+        })
+        .await
+    }
+
+    /// Fetch one entity by file path, comparing ASCII case-insensitively.
+    ///
+    /// Reference `detect_potential_file_conflicts`: `Sealed.md` and `sealed.md` name the
+    /// same note for conflict purposes even on a case-sensitive filesystem, so a write
+    /// must target the existing row rather than create a look-alike.
+    pub async fn entity_by_file_path_ignoring_case(
+        &self,
+        project_id: i64,
+        file_path: &str,
+    ) -> Result<Option<EntityRow>> {
+        let file_path = file_path.to_owned();
+        self.call(move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT id, external_id, title, note_type, permalink, file_path, checksum, entity_metadata
+                       FROM entity
+                      WHERE project_id = ?1 AND file_path = ?2 COLLATE NOCASE
+                      ORDER BY id LIMIT 1",
+                    params![project_id, file_path],
+                    map_entity_row,
+                )
+                .optional()?;
+            Ok(row)
+        })
+        .await
     }
 
     /// Fetch one entity by permalink.

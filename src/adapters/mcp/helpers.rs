@@ -236,6 +236,9 @@ pub(crate) fn vector_options(options: &TextSearchOptions) -> VectorSearchOptions
         // The vector legs re-apply the same filters through the SQL path, so the
         // typed filters travel with the options instead of being flattened here.
         after_date: options.after_date.clone(),
+        valid_at: options.valid_at.clone(),
+        valid_overlaps: options.valid_overlaps.clone(),
+        time_kind: options.time_kind,
         ..VectorSearchOptions::default()
     }
 }
@@ -259,6 +262,9 @@ pub(crate) fn has_search_criteria(
         || !options.metadata_filters.is_empty()
         || !options.tags.is_empty()
         || options.status.is_some()
+        || options.valid_at.is_some()
+        || options.valid_overlaps.is_some()
+        || options.time_kind.is_some()
 }
 
 /// Render a move as the reference does: the payload for `json`, the emoji summary otherwise.
@@ -752,4 +758,34 @@ pub(crate) fn metadata_pairs(value: &Value) -> Result<Vec<(String, serde_yaml_ng
         }
     }
     Ok(pairs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::valid_time::TimeKind;
+    use crate::search::text::TextSearchOptions;
+
+    #[test]
+    fn valid_time_filters_reach_the_semantic_legs_and_count_as_criteria() {
+        let mut options = TextSearchOptions {
+            valid_at: Some("2026-06-10".to_owned()),
+            valid_overlaps: Some(("2026-06-01".to_owned(), "2026-07-01".to_owned())),
+            time_kind: Some(TimeKind::Effective),
+            ..TextSearchOptions::default()
+        };
+        assert!(has_search_criteria(&options, &[]));
+
+        let vector = vector_options(&options);
+        assert_eq!(vector.valid_at, options.valid_at);
+        assert_eq!(vector.valid_overlaps, options.valid_overlaps);
+        assert_eq!(vector.time_kind, options.time_kind);
+        assert!(vector.filter_requested());
+
+        options.query = None;
+        options.valid_at = None;
+        options.valid_overlaps = None;
+        options.time_kind = None;
+        assert!(!has_search_criteria(&options, &[]));
+    }
 }

@@ -2,7 +2,11 @@
 
 use std::path::Path;
 
+use serde_json::Value;
+
 use crate::domain::document::ParsedDocument;
+use crate::domain::permalink::RelationType;
+use crate::domain::relation::Relation;
 use crate::error::Result;
 use crate::markdown::comrak_scan::MarkdownScan;
 use crate::markdown::frontmatter;
@@ -22,9 +26,31 @@ pub fn parse_document(file_path: impl AsRef<Path>, content: &str) -> Result<Pars
     );
 
     let parsed = frontmatter::parse(content, &file_stem)?;
-    let scan = MarkdownScan::scan(&parsed.body);
-    let observations = parse_observations_with_scan(&parsed.body, &scan);
-    let relations = parse_relations_with_scan(&parsed.body, &scan);
+    let parse_semantics = parse_semantics_enabled(&parsed.frontmatter.metadata);
+    let (observations, mut relations) = if parse_semantics {
+        let scan = MarkdownScan::scan(&parsed.body);
+        (
+            parse_observations_with_scan(&parsed.body, &scan),
+            parse_relations_with_scan(&parsed.body, &scan),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    // Upstream 0.24.0: raw extraction text is retrieval material, not authored
+    // knowledge, so `bm_parse_semantics: false` suppresses observation and relation
+    // parsing. Provenance survives through the sidecar's `derived_from` frontmatter,
+    // which the ingestion contract writes deliberately; reference does the equivalent
+    // from its extraction schema (`entity_parser.py`).
+    if !parse_semantics
+        && let Some(Value::String(target)) = parsed.frontmatter.metadata.get("derived_from")
+        && !target.trim().is_empty()
+    {
+        relations.push(Relation {
+            relation_type: RelationType::new("derived_from")?,
+            target: target.clone(),
+            context: None,
+        });
+    }
 
     Ok(ParsedDocument {
         file_path,
@@ -37,6 +63,18 @@ pub fn parse_document(file_path: impl AsRef<Path>, content: &str) -> Result<Pars
         observations,
         relations,
     })
+}
+
+/// Whether a note's body may mint observations and relations.
+///
+/// Reference `entity_parser.py`: only a `false` boolean or a case-insensitive
+/// `"false"` string opts out; any other value (including absence) parses normally.
+fn parse_semantics_enabled(metadata: &serde_json::Map<String, Value>) -> bool {
+    match metadata.get("bm_parse_semantics") {
+        Some(Value::Bool(false)) => false,
+        Some(Value::String(value)) if value.eq_ignore_ascii_case("false") => false,
+        _ => true,
+    }
 }
 
 #[cfg(test)]
@@ -77,5 +115,62 @@ See also [[notes/simple|Simple]].
         assert_eq!(document.frontmatter.title, "broken");
         assert_eq!(document.frontmatter.note_type, "note");
         assert!(document.content.starts_with("---"));
+    }
+
+    #[test]
+    fn bm_parse_semantics_false_suppresses_observations_and_relations() {
+        let content = "\
+---
+title: Extracted
+type: extraction
+bm_parse_semantics: false
+derived_from: data.csv
+---
+
+- [fact] this is extracted text
+- relates_to [[somewhere]]
+See [[notes/simple]].
+";
+        let document = parse_document("data.csv.md", content).expect("parse");
+        assert!(
+            document.observations.is_empty(),
+            "{:?}",
+            document.observations
+        );
+        assert_eq!(document.relations.len(), 1, "{:?}", document.relations);
+        assert_eq!(document.relations[0].relation_type.as_str(), "derived_from");
+        assert_eq!(document.relations[0].target, "data.csv");
+    }
+
+    #[test]
+    fn bm_parse_semantics_accepts_a_case_insensitive_string() {
+        let content = "\
+---
+title: Extracted
+bm_parse_semantics: \"FALSE\"
+---
+
+- [fact] text
+See [[notes/simple]].
+";
+        let document = parse_document("notes/extracted.md", content).expect("parse");
+        assert!(document.observations.is_empty());
+        assert!(document.relations.is_empty());
+    }
+
+    #[test]
+    fn bm_parse_semantics_true_still_parses() {
+        let content = "\
+---
+title: Authored
+bm_parse_semantics: true
+---
+
+- [fact] authored knowledge
+See [[notes/simple]].
+";
+        let document = parse_document("notes/authored.md", content).expect("parse");
+        assert_eq!(document.observations.len(), 1);
+        assert_eq!(document.relations.len(), 1);
     }
 }

@@ -236,6 +236,13 @@ pub struct VectorSearchOptions {
     pub metadata_filters: Vec<crate::search::filters::FieldFilter>,
     /// Only rows updated after this timestamp.
     pub after_date: Option<String>,
+    /// Valid-time filters travel with the semantic legs too: the reference intersects
+    /// them through the filter-only scan (upstream 0.24.0 #1426).
+    pub valid_at: Option<String>,
+    /// Observation valid-time overlap interval.
+    pub valid_overlaps: Option<(String, String)>,
+    /// Observation time kind.
+    pub time_kind: Option<crate::domain::valid_time::TimeKind>,
 }
 
 impl VectorSearchOptions {
@@ -246,7 +253,12 @@ impl VectorSearchOptions {
     /// index returns is admissible.
     #[must_use]
     pub fn has_structured_filters(&self) -> bool {
-        self.permalink.is_some()
+        // A row-type restriction is a filter too: the reference restricts the source
+        // type inside the vector index and widens the window until enough admitted
+        // rows accumulate. Without this, a default entity-only search can lose every
+        // entity row to observation/relation chunks crowding the first window.
+        !self.entity_types.is_empty()
+            || self.permalink.is_some()
             || self.permalink_match.is_some()
             || self.title.is_some()
             || !self.note_types.is_empty()
@@ -255,6 +267,9 @@ impl VectorSearchOptions {
             || self.status.is_some()
             || !self.metadata_filters.is_empty()
             || self.after_date.is_some()
+            || self.valid_at.is_some()
+            || self.valid_overlaps.is_some()
+            || self.time_kind.is_some()
     }
 }
 
@@ -274,6 +289,9 @@ impl Default for VectorSearchOptions {
             status: None,
             metadata_filters: Vec::new(),
             after_date: None,
+            valid_at: None,
+            valid_overlaps: None,
+            time_kind: None,
         }
     }
 }
@@ -295,6 +313,9 @@ impl VectorSearchOptions {
             || self.status.is_some()
             || !self.metadata_filters.is_empty()
             || self.after_date.is_some()
+            || self.valid_at.is_some()
+            || self.valid_overlaps.is_some()
+            || self.time_kind.is_some()
     }
 
     /// The filter set as `search_text` options, for the filter-only scan.
@@ -310,12 +331,9 @@ impl VectorSearchOptions {
             status: self.status.clone(),
             metadata_filters: self.metadata_filters.clone(),
             after_date: self.after_date.clone(),
-            // The valid-time filters apply to the text leg only: a vector hit is a chunk of
-            // a note body, and the reference intersects the semantic legs with a
-            // filter-only scan whose rows carry no observation time.
-            valid_at: None,
-            valid_overlaps: None,
-            time_kind: None,
+            valid_at: self.valid_at.clone(),
+            valid_overlaps: self.valid_overlaps.clone(),
+            time_kind: self.time_kind,
             page: 1,
             page_size: VECTOR_FILTER_SCAN_LIMIT,
             query: None,
@@ -453,12 +471,13 @@ async fn ranked_matches(
     model: &str,
     k: usize,
     min_similarity: f32,
-) -> Result<Vec<RowMatch>> {
+) -> Result<(Vec<RowMatch>, usize)> {
     // The reference executes KNN inside vec0, then groups the nearest chunks by
     // their search row in Python. `k` bounds the KNN window.
     let chunks = store
         .vector_knn(project_id, model, query_vector, k.min(MAX_VECTOR_K))
         .await?;
+    let scanned_chunks = chunks.len();
     let mut matches = aggregate_vector_matches(chunks);
     if min_similarity > 0.0 {
         matches.retain(|row| row.score >= min_similarity);
@@ -466,7 +485,49 @@ async fn ranked_matches(
     // The reference sorts by score descending; `sort_by` is stable, so rows with
     // equal scores keep the first-seen (KNN) order.
     matches.sort_by(|left, right| right.score.total_cmp(&left.score));
-    Ok(matches)
+    // Exhaustion is measured in chunks, not aggregated rows: one long note may fill a
+    // chunk window with a single row, and comparing rows to the chunk budget would
+    // stop widening while more rows sit just past the window (#1746).
+    Ok((matches, scanned_chunks))
+}
+
+/// Read the nearest chunks and widen until `row_target` rows survive the filters.
+///
+/// Mirrors reference `_candidate_window`: an unfiltered search reads once; a filtered
+/// one doubles the chunk window while it has too few admitted rows, the ranking has
+/// more chunks than the window returned, and the scan limit is not reached.
+async fn widened_matches(
+    store: &Store,
+    project_id: i64,
+    query_vector: &[f32],
+    model: &str,
+    options: &VectorSearchOptions,
+    initial_window: usize,
+    row_target: usize,
+) -> Result<Vec<RowMatch>> {
+    let filtered = options.has_structured_filters();
+    let mut window = initial_window.max(1);
+    loop {
+        let (raw, scanned_chunks) = ranked_matches(
+            store,
+            project_id,
+            query_vector,
+            model,
+            window,
+            options.min_similarity,
+        )
+        .await?;
+        let exhausted = scanned_chunks < window || window >= VECTOR_FILTER_SCAN_LIMIT as usize;
+        let admitted: Vec<RowMatch> = apply_row_filters(store, project_id, raw, options)
+            .await?
+            .into_iter()
+            .filter(|row| type_allowed(&row.key.item_type, options))
+            .collect();
+        if !filtered || admitted.len() >= row_target || exhausted {
+            return Ok(admitted);
+        }
+        window = (window * 2).min(VECTOR_FILTER_SCAN_LIMIT as usize);
+    }
 }
 
 /// One row queued for hydration.
@@ -590,39 +651,20 @@ pub async fn search_vector(
     // taken straight from it and filtered afterwards can hold few admitted rows while more
     // sit just past it — and the page comes back short although matches exist.
     //
-    // The growth is bounded (a geometric ladder, the ranking exhausted, or the tail below
-    // the similarity threshold), so an over-selective filter costs a few extra reads, not
-    // a scan of the vault.
-    let filtered = options.has_structured_filters();
-    let mut window = candidate_chunks;
-    let mut matches = loop {
-        let raw = ranked_matches(
-            store,
-            project_id,
-            query_vector,
-            model,
-            window,
-            options.min_similarity,
-        )
-        .await?;
-        let exhausted = raw.len() < window;
-        let admitted = apply_row_filters(store, project_id, raw, options).await?;
-        let admitted: Vec<RowMatch> = admitted
-            .into_iter()
-            .filter(|row| type_allowed(&row.key.item_type, options))
-            .collect();
-        // An unfiltered search reads its window once, as before. A filtered one stops when
-        // it has enough rows, the ranking ran out, or the next doubling is pointless.
-        if !filtered
-            || admitted.len() >= limit as usize + offset as usize
-            || exhausted
-            || window >= VECTOR_FILTER_SCAN_LIMIT as usize
-        {
-            break admitted;
-        }
-        window = (window * 2).min(VECTOR_FILTER_SCAN_LIMIT as usize);
-    };
-    let _ = &mut matches;
+    // The growth is bounded (a geometric ladder, the ranking exhausted, or the scan
+    // limit), so an over-selective filter costs a few extra reads, not a scan of the
+    // vault. Row types count as a filter: the reference restricts the source type
+    // inside the vector index and widens until enough rows are admitted.
+    let matches = widened_matches(
+        store,
+        project_id,
+        query_vector,
+        model,
+        options,
+        candidate_chunks,
+        limit as usize + offset as usize,
+    )
+    .await?;
 
     let entries: Vec<HydrationEntry> = matches
         .into_iter()
@@ -686,20 +728,21 @@ pub async fn search_hybrid(
     };
 
     // The vector leg expands its chunk pool when no reranker narrows it
-    // (`candidate_limit * 10`), then reports at most the fusion window.
-    let vector_matches = ranked_matches(
+    // (`candidate_limit * 10`), then reports at most the fusion window. It uses the
+    // same admission widening as a vector-only page: a hybrid search with the default
+    // entity filter must not lose its entity rows to observation chunks.
+    let vector_matches = widened_matches(
         store,
         project_id,
         query_vector,
         model,
+        options,
         vector_chunk_pool,
-        options.min_similarity,
+        candidate_window as usize,
     )
     .await?;
-    let vector_matches = apply_row_filters(store, project_id, vector_matches, options).await?;
     let vector_matches: Vec<RowMatch> = vector_matches
         .into_iter()
-        .filter(|row| type_allowed(&row.key.item_type, options))
         .take(candidate_window as usize)
         .collect();
     let vector_scores: Vec<(SearchKey, f32)> = vector_matches

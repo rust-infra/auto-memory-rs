@@ -265,3 +265,47 @@ fn semantic_search_types_run_when_a_runtime_is_configured() {
         );
     }
 }
+
+/// Upstream 0.24.1: an un-typed search uses `hybrid` when a semantic runtime is
+/// attached. The payload must be the same one an explicit `search_type="hybrid"`
+/// returns.
+#[test]
+fn an_untyped_search_defaults_to_hybrid_with_a_runtime() {
+    let dir = Scratch::new("default-hybrid");
+    let vault = dir.join("vault");
+    copy_dir_with_mtimes(&repo_root().join("tests/fixtures/vault"), &vault);
+    let index = dir.join("memory.db");
+    let fixture = repo_root().join("tests/golden/vector/embeddings-0.24.json");
+    let reindex = Command::new(env!("CARGO_BIN_EXE_auto-memory"))
+        .args(["reindex", "--vault"])
+        .arg(&vault)
+        .args(["--index"])
+        .arg(&index)
+        .args(["--project", "oracle", "--embeddings", "--embedding-fixture"])
+        .arg(&fixture)
+        .output()
+        .expect("reindex");
+    assert!(reindex.status.success(), "reindex failed");
+
+    let requests = vec![
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+               "params": {"protocolVersion": "2024-11-05", "capabilities": {}}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+               "params": {"name": "search_notes",
+                          "arguments": {"query": "local index", "output_format": "json"}}}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+               "params": {"name": "search_notes",
+                          "arguments": {"query": "local index", "search_type": "hybrid",
+                                        "output_format": "json"}}}),
+    ];
+    let SessionOutput { frames, .. } = Session::new(&vault, &index)
+        .with_args(["--embedding-fixture", &fixture.to_string_lossy()])
+        .run(&requests);
+
+    let default_payload: Value =
+        serde_json::from_str(&text_payload(frame_of(&frames, 2))).expect("payload");
+    let hybrid_payload: Value =
+        serde_json::from_str(&text_payload(frame_of(&frames, 3))).expect("payload");
+    assert_eq!(default_payload, hybrid_payload);
+}

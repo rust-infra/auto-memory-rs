@@ -2010,6 +2010,7 @@ fn config_show_command(args: ConfigShowArgs) -> ExitCode {
             "state": loaded.describe(),
             "index": config.index.as_ref().map(|p| p.to_string_lossy().into_owned()),
             "default_project": config.default_project,
+            "default_search_type": config.default_search_type,
         });
         print_json(&payload);
         return ExitCode::SUCCESS;
@@ -2037,6 +2038,10 @@ fn config_show_command(args: ConfigShowArgs) -> ExitCode {
         "  default_project {}",
         config.default_project.as_deref().unwrap_or("(unset)")
     );
+    println!(
+        "  default_search_type {}",
+        config.default_search_type.as_deref().unwrap_or("(unset)")
+    );
     ExitCode::SUCCESS
 }
 
@@ -2048,7 +2053,7 @@ fn config_show_command(args: ConfigShowArgs) -> ExitCode {
 fn config_key_error(key: &str) -> String {
     format!(
         "unknown config key: {key} (expected `index`, `default_project`, \
-         `formatter_command`, or `formatters.<ext>`)"
+         `default_search_type`, `formatter_command`, or `formatters.<ext>`)"
     )
 }
 
@@ -2070,6 +2075,17 @@ fn config_set_command(args: ConfigSetArgs) -> ExitCode {
     match key.as_str() {
         "index" => config.index = Some(PathBuf::from(value)),
         "default_project" => config.default_project = Some(value),
+        "default_search_type" => {
+            let search_type = value.to_ascii_lowercase();
+            if !matches!(search_type.as_str(), "text" | "vector" | "hybrid") {
+                eprintln!(
+                    "invalid default_search_type '{value}' (expected `text`, `vector`, or \
+                     `hybrid`)"
+                );
+                return ExitCode::FAILURE;
+            }
+            config.default_search_type = Some(search_type);
+        }
         "formatter_command" => config.formatter_command = Some(value),
         _ if key.starts_with("formatters.") => {
             config
@@ -2112,6 +2128,7 @@ fn config_unset_command(args: ConfigUnsetArgs) -> ExitCode {
     match key.as_str() {
         "index" => config.index = None,
         "default_project" => config.default_project = None,
+        "default_search_type" => config.default_search_type = None,
         "formatter_command" => config.formatter_command = None,
         _ if key.starts_with("formatters.") => {
             config
@@ -3793,7 +3810,16 @@ async fn status_command(args: StatusArgs) -> ExitCode {
         }
     };
     let vault = PathBuf::from(&project.path);
-    let files_on_disk = auto_memory::indexing::document::markdown_files(&vault).len();
+    let (embeddable, embedded) = match store.embedding_counts(project.id).await {
+        Ok(counts) => counts,
+        Err(error) => {
+            eprintln!("failed to read embedding counts: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let embeddings_ready = embedded >= embeddable;
+    let files_on_disk =
+        auto_memory::indexing::document::markdown_files_honouring_ignore(&vault).len();
     let phase = if counts.entities == 0 && files_on_disk == 0 {
         "empty"
     } else if counts.entities == 0 {
@@ -3812,9 +3838,9 @@ async fn status_command(args: StatusArgs) -> ExitCode {
             // Relations are resolved in the same pass as the notes, so they are ready
             // whenever the notes are.
             "relations": { "ready": counts.entities > 0 || files_on_disk == 0, "resolved": counts.relations },
-            // Embeddings need the runtime, which this report cannot see; a zero count with
-            // notes present means they have not been built.
-            "embeddings": { "ready": false, "vectors": serde_json::Value::Null },
+            // Embeddings are ready when every embeddable entity has a ready vector;
+            // an opted-out note is not part of the owed set.
+            "embeddings": { "ready": embeddings_ready, "vectors": embedded, "embeddable": embeddable, "pending": embeddable - embedded },
         },
         "entities": counts.entities,
         "observations": counts.observations,
@@ -3838,7 +3864,7 @@ async fn status_command(args: StatusArgs) -> ExitCode {
     println!("observations: {}", counts.observations);
     if verbose {
         println!(
-            "stages:    files={} relations={} embeddings=unknown",
+            "stages:    files={} relations={} embeddings={}",
             if files_on_disk as i64 <= counts.entities {
                 "ready"
             } else {
@@ -3848,7 +3874,8 @@ async fn status_command(args: StatusArgs) -> ExitCode {
                 "ready"
             } else {
                 "behind"
-            }
+            },
+            if embeddings_ready { "ready" } else { "behind" }
         );
     }
     ExitCode::SUCCESS
@@ -6366,6 +6393,9 @@ async fn search_command(args: SearchArgs) -> ExitCode {
             status: search.status.clone(),
             metadata_filters: search.metadata_filters.clone(),
             after_date: search.after_date.clone(),
+            valid_at: search.valid_at.clone(),
+            valid_overlaps: search.valid_overlaps.clone(),
+            time_kind: search.time_kind,
         };
         let page = if hybrid {
             search_hybrid(

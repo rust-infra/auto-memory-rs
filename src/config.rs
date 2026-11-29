@@ -32,6 +32,11 @@ pub struct Config {
     pub index_changes: bool,
     /// Rewrite permalinks when a file moves (reference default: `false`).
     pub update_permalinks_on_move: bool,
+    /// Default `search_type` for `search_notes` (reference `default_search_type`).
+    ///
+    /// When unset, the MCP server chooses `hybrid` if an embedding runtime is
+    /// attached and `text` otherwise; a boolean query always stays text.
+    pub default_search_type: Option<String>,
     /// Index to open when `--index` is not passed and `AUTO_MEMORY_INDEX` is unset.
     ///
     /// A leading `~` is expanded against `$HOME` when the value is used, not when
@@ -60,6 +65,7 @@ impl Default for Config {
             disable_permalinks: false,
             index_changes: true,
             update_permalinks_on_move: false,
+            default_search_type: None,
             index: None,
             default_project: None,
             formatter_command: None,
@@ -96,6 +102,12 @@ impl Config {
         }
         if let Some(project) = &self.default_project {
             object.insert("default_project".to_owned(), Value::String(project.clone()));
+        }
+        if let Some(search_type) = &self.default_search_type {
+            object.insert(
+                "default_search_type".to_owned(),
+                Value::String(search_type.clone()),
+            );
         }
         if let Some(command) = &self.formatter_command {
             object.insert(

@@ -195,7 +195,18 @@ impl<'a> NoteService<'a> {
         overwrite: bool,
         expected_checksum: Option<&str>,
     ) -> Result<NoteDocument> {
-        let relative_path = normalize_path(relative_path)?;
+        let mut relative_path = normalize_path(relative_path)?;
+        // Reference conflict detection compares paths case-insensitively: writing
+        // `Sealed.md` when `sealed.md` exists targets that note (and its lock,
+        // overwrite protection and permalink) instead of creating a look-alike.
+        if let Some(existing) = self
+            .store
+            .entity_by_file_path_ignoring_case(self.project_id, &relative_path)
+            .await?
+            && existing.file_path != relative_path
+        {
+            relative_path = existing.file_path;
+        }
         let absolute = self.root.join(&relative_path);
         if let Some(expected) = expected_checksum {
             // Read the current revision before deciding anything: the guard is about the
@@ -245,12 +256,56 @@ impl<'a> NoteService<'a> {
         let note_type = note_type
             .map(str::to_owned)
             .unwrap_or_else(|| document.frontmatter.note_type.clone());
+        // Upstream 0.24.0: an existing note keeps the permalink it already holds unless
+        // the content declares one; a moved note must not regain its old path's
+        // permalink on a later overwrite. A new desired permalink that another note
+        // already owns is suffixed `-1`, `-2`, … (reference `_resolve_schema_permalink`).
+        let desired_permalink = match &document.frontmatter.permalink {
+            Some(explicit) => explicit.as_str().to_owned(),
+            None => match self
+                .store
+                .entity_by_file_path(self.project_id, &relative_path)
+                .await?
+                .and_then(|entity| entity.permalink)
+            {
+                Some(existing) => existing,
+                None => self
+                    .options
+                    .permalink
+                    .for_document(&document, &relative_path),
+            },
+        };
         let permalink = self
-            .options
-            .permalink
-            .for_document(&document, &relative_path);
+            .resolve_permalink(&desired_permalink, &relative_path)
+            .await?;
 
+        for (key, _) in metadata.as_pairs() {
+            if matches!(key.as_str(), "title" | "type" | "permalink") {
+                return Err(Error::InvalidArgument {
+                    message: format!("metadata cannot set {key}; it is derived from the note"),
+                });
+            }
+        }
+        // Upstream 0.24.0: a partial write merges the frontmatter already on disk;
+        // only a full-document PUT replaces it. The merge order is existing file →
+        // content frontmatter → explicit metadata, with title/type/permalink derived
+        // last so the index and file agree.
         let mut frontmatter = Mapping::new();
+        if absolute.exists()
+            && let Ok(existing) = std::fs::read_to_string(&absolute)
+            && let Ok(parsed) = crate::markdown::frontmatter::parse(
+                &existing,
+                Path::new(&relative_path)
+                    .file_stem()
+                    .map_or("", |stem| stem.to_str().unwrap_or("")),
+            )
+            && parsed.had_frontmatter
+            && !parsed.frontmatter_error
+        {
+            for (key, value) in &parsed.frontmatter.metadata {
+                frontmatter.insert(Value::String(key.clone()), serde_yaml_ng::to_value(value)?);
+            }
+        }
         frontmatter.insert(
             Value::String("title".to_owned()),
             Value::String(title.clone()),
@@ -260,12 +315,11 @@ impl<'a> NoteService<'a> {
             Value::String("permalink".to_owned()),
             Value::String(permalink),
         );
-        for (key, _) in metadata.as_pairs() {
+        for (key, value) in &document.frontmatter.metadata {
             if matches!(key.as_str(), "title" | "type" | "permalink") {
-                return Err(Error::InvalidArgument {
-                    message: format!("metadata cannot set {key}; it is derived from the note"),
-                });
+                continue;
             }
+            frontmatter.insert(Value::String(key.clone()), serde_yaml_ng::to_value(value)?);
         }
         let mut text = String::new();
         for (key, value) in metadata.as_pairs() {
@@ -294,6 +348,16 @@ impl<'a> NoteService<'a> {
         write_atomic(&absolute, &text)?;
         self.reindex(&relative_path).await?;
         self.read_path(&relative_path).await
+    }
+
+    /// Return `desired`, or the first `desired-N` no other note owns.
+    ///
+    /// Reference `_resolve_schema_permalink`; a note writing its own permalink is not a
+    /// collision, which is what keeps same-path overwrites stable.
+    async fn resolve_permalink(&self, desired: &str, file_path: &str) -> Result<String> {
+        self.store
+            .resolve_permalink(self.project_id, desired, file_path)
+            .await
     }
 
     /// Apply one edit operation to an existing note.
@@ -414,7 +478,14 @@ impl<'a> NoteService<'a> {
         let index_options = self.options.clone();
         let mut service = IndexService::new(self.store, self.project_id, &self.root, index_options);
         service.move_file(&from, &to).await?;
-        self.read_path(&to).await
+        let mut document = self.read_path(&to).await?;
+        // Upstream 0.24.1: a move preserves the entity's title/type even when the
+        // destination file declares none; the stored identity is the authoritative one.
+        if let Some(entity) = self.store.entity_by_file_path(self.project_id, &to).await? {
+            document.title = entity.title;
+            document.note_type = entity.note_type;
+        }
+        Ok(document)
     }
 
     /// Delete one note and drop it from the index.
@@ -579,4 +650,143 @@ pub fn is_safe_relative_path(path: &str) -> bool {
 /// Render the frontmatter block for a note (helper for callers building files).
 pub fn frontmatter_block(mapping: &Mapping) -> String {
     format!("---\n{}---\n", dump_yaml(mapping))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::storage::Store;
+
+    async fn test_service<'a>(store: &'a mut Store, vault: &Path) -> NoteService<'a> {
+        let project_id = store
+            .upsert_project("oracle", "oracle", &vault.to_string_lossy())
+            .await
+            .expect("project");
+        NoteService::new(
+            store,
+            project_id,
+            vault,
+            crate::indexing::service::IndexOptions::new("oracle"),
+        )
+    }
+
+    #[tokio::test]
+    async fn overwrite_keeps_frontmatter_the_write_did_not_mention() {
+        let dir = tempfile::tempdir().expect("dir");
+        let vault = dir.path();
+        fs::create_dir_all(vault.join("notes")).expect("mkdir");
+        fs::write(
+            vault.join("notes/plan.md"),
+            "---\ntitle: Plan\ntype: note\nstatus: active\ncreated: 2026-01-01\n---\n\nOld body\n",
+        )
+        .expect("seed");
+        let mut store = Store::open_in_memory().await.expect("store");
+        {
+            let mut service = test_service(&mut store, vault).await;
+            service
+                .write_note("notes/plan.md", "New body", &NoteMetadata::default(), true)
+                .await
+                .expect("write");
+        }
+        let written = fs::read_to_string(vault.join("notes/plan.md")).expect("read");
+        let parsed = parse_document("notes/plan.md", &written).expect("parse");
+        assert_eq!(
+            parsed.frontmatter.metadata.get("status"),
+            Some(&serde_json::Value::String("active".to_owned())),
+            "{written}"
+        );
+        assert_eq!(
+            parsed.frontmatter.metadata.get("created"),
+            Some(&serde_json::Value::String("2026-01-01".to_owned())),
+            "{written}"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_keeps_frontmatter_carried_by_the_content() {
+        let dir = tempfile::tempdir().expect("dir");
+        let vault = dir.path();
+        let mut store = Store::open_in_memory().await.expect("store");
+        {
+            let mut service = test_service(&mut store, vault).await;
+            service
+                .write_note(
+                    "notes/kept.md",
+                    "---\nstatus: draft\ncustom: kept\n---\n\nBody\n",
+                    &NoteMetadata::default(),
+                    false,
+                )
+                .await
+                .expect("write");
+        }
+        let written = fs::read_to_string(vault.join("notes/kept.md")).expect("read");
+        let parsed = parse_document("notes/kept.md", &written).expect("parse");
+        assert_eq!(
+            parsed.frontmatter.metadata.get("status"),
+            Some(&serde_json::Value::String("draft".to_owned())),
+            "{written}"
+        );
+        assert_eq!(
+            parsed.frontmatter.metadata.get("custom"),
+            Some(&serde_json::Value::String("kept".to_owned())),
+            "{written}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_colliding_permalink_gets_a_suffix() {
+        let dir = tempfile::tempdir().expect("dir");
+        let vault = dir.path();
+        let mut store = Store::open_in_memory().await.expect("store");
+        {
+            let mut service = test_service(&mut store, vault).await;
+            service
+                .write_note(
+                    "notes/a.md",
+                    "---\npermalink: shared\n---\n\nA\n",
+                    &NoteMetadata::default(),
+                    false,
+                )
+                .await
+                .expect("first");
+            service
+                .write_note(
+                    "notes/b.md",
+                    "---\npermalink: shared\n---\n\nB\n",
+                    &NoteMetadata::default(),
+                    false,
+                )
+                .await
+                .expect("second");
+        }
+        let written = fs::read_to_string(vault.join("notes/b.md")).expect("read");
+        assert!(written.contains("permalink: shared-1"), "{written}");
+    }
+
+    #[tokio::test]
+    async fn overwrite_keeps_the_stored_permalink() {
+        let dir = tempfile::tempdir().expect("dir");
+        let vault = dir.path();
+        let mut store = Store::open_in_memory().await.expect("store");
+        {
+            let mut service = test_service(&mut store, vault).await;
+            service
+                .write_note(
+                    "notes/moved.md",
+                    "---\npermalink: keep/me\n---\n\nA\n",
+                    &NoteMetadata::default(),
+                    false,
+                )
+                .await
+                .expect("first");
+            service
+                .write_note("notes/moved.md", "New body", &NoteMetadata::default(), true)
+                .await
+                .expect("overwrite");
+        }
+        let written = fs::read_to_string(vault.join("notes/moved.md")).expect("read");
+        assert!(written.contains("permalink: keep/me"), "{written}");
+    }
 }

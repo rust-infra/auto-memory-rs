@@ -111,11 +111,24 @@ impl Default for IgnoreRules {
 }
 
 impl IgnoreRules {
-    /// Reference defaults plus any `.bmignore` entries and extra patterns.
+    /// Reference defaults plus the global `.bmignore`, the project `.gitignore`, the
+    /// vault's legacy `.bmignore`, and any extra patterns.
+    ///
+    /// Reference `load_gitignore_patterns` combines `<data dir>/.bmignore` with
+    /// `<vault>/.gitignore`; the vault `.bmignore` is kept as a compatibility fallback
+    /// for existing Auto Memory vaults.
     pub fn load(root: &Path, extra_patterns: &[String]) -> Self {
         let mut rules = Self::default();
         rules.patterns.extend(extra_patterns.iter().cloned());
-        rules.patterns.extend(read_bmignore(root));
+        if let Some(path) = global_bmignore_path() {
+            rules.patterns.extend(read_ignore_file(&path));
+        }
+        rules
+            .patterns
+            .extend(read_ignore_file(&root.join(".gitignore")));
+        rules
+            .patterns
+            .extend(read_ignore_file(&root.join(".bmignore")));
         rules
     }
 
@@ -159,9 +172,9 @@ impl IgnoreRules {
     }
 }
 
-/// Read `.bmignore` patterns from the vault root (one pattern per line).
-fn read_bmignore(root: &Path) -> Vec<String> {
-    let Ok(contents) = std::fs::read_to_string(root.join(".bmignore")) else {
+/// Read ignore patterns from one file (`.bmignore` / `.gitignore`).
+fn read_ignore_file(path: &Path) -> Vec<String> {
+    let Ok(contents) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
     contents
@@ -183,6 +196,20 @@ fn read_bmignore(root: &Path) -> Vec<String> {
             (!pattern.is_empty()).then_some(pattern)
         })
         .collect()
+}
+
+/// The optional user-global ignore file, beside the user config.
+///
+/// `AUTO_MEMORY_CONFIG_DIR` names the Auto Memory directory directly (the local
+/// equivalent of the reference's data dir); otherwise it is the directory holding
+/// `config.json`.
+fn global_bmignore_path() -> Option<PathBuf> {
+    if let Some(directory) = std::env::var_os("AUTO_MEMORY_CONFIG_DIR") {
+        return Some(PathBuf::from(directory).join(".bmignore"));
+    }
+    crate::config::user_config_path()
+        .parent()
+        .map(|directory| directory.join(".bmignore"))
 }
 
 /// Shell-style glob match (`*`, `?`, `[...]`) over one string.
@@ -673,6 +700,18 @@ mod tests {
         assert!(rules.should_ignore("drafts/idea.md"));
         assert!(rules.should_ignore("notes/old.bak"));
         assert!(!rules.should_ignore("notes/new.md"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gitignore_patterns_are_loaded_from_the_vault() {
+        let dir = std::env::temp_dir().join(format!("am-gitignore-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(dir.join(".gitignore"), "generated/\n*.generated.md\n").expect("write");
+        let rules = IgnoreRules::load(&dir, &[]);
+        assert!(rules.should_ignore("generated/out.md"));
+        assert!(rules.should_ignore("notes/report.generated.md"));
+        assert!(!rules.should_ignore("notes/kept.md"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

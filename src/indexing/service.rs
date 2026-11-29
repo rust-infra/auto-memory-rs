@@ -7,7 +7,8 @@ use serde::Serialize;
 
 use crate::error::Result;
 use crate::indexing::document::{
-    IndexedDocument, LoadOutcome, PermalinkPolicy, load_indexed_document, markdown_files,
+    IndexedDocument, LoadOutcome, PermalinkPolicy, load_indexed_document,
+    markdown_files_honouring_ignore,
 };
 use crate::indexing::rebuild::{RebuildOptions, RebuildReport, rebuild_vault};
 use crate::search::chunking::{build_chunk_records, entity_fingerprint};
@@ -229,12 +230,14 @@ impl<'a> IndexService<'a> {
 
     /// Re-key an indexed document from `from` to `to` and re-index its contents.
     ///
-    /// Assumes the file has already been renamed on disk; this only fixes up the index (and
-    /// rewrites the destination's frontmatter). Callers do the `std::fs::rename` first — see
-    /// `NoteService::move_note` and `VaultWatcher`'s rename pairing.
+    /// Assumes the file has already been renamed on disk; this only fixes up the index.
+    /// Callers do the `std::fs::rename` first — see `NoteService::move_note` and
+    /// `VaultWatcher`'s rename pairing.
     ///
     /// With `update_permalinks_on_move = false` (reference default) the existing
-    /// permalink is preserved; otherwise it is recomputed from the new path.
+    /// permalink is preserved **and the file is left byte-for-byte alone**. Only when
+    /// the policy asks for a new permalink (or a legacy entity has none) is the
+    /// destination's frontmatter updated, and then only the `permalink` key changes.
     pub async fn move_file(&mut self, from: &str, to: &str) -> Result<IndexOutcome> {
         let policy = self.options.permalink.clone();
         let indexed = match load_indexed_document(&self.root, to, &policy)? {
@@ -247,43 +250,52 @@ impl<'a> IndexService<'a> {
             .store
             .entity_by_file_path(self.project_id, from)
             .await?;
+        let update_permalink = self.options.update_permalinks_on_move
+            || existing
+                .as_ref()
+                .is_some_and(|entity| entity.permalink.is_none());
         let permalink = match &existing {
-            Some(entity) if !self.options.update_permalinks_on_move => entity.permalink.clone(),
-            _ => Some(indexed.permalink.clone()),
+            Some(entity) if !update_permalink => entity.permalink.clone(),
+            Some(_) => Some(
+                self.store
+                    .resolve_permalink(self.project_id, &indexed.permalink, to)
+                    .await?,
+            ),
+            None => Some(indexed.permalink.clone()),
         };
 
-        if let Some(entity) = &existing {
-            // The reference's move rewrites the destination with the *entity's* identity:
-            // title, type, and the permalink policy's value, regardless of what the file
-            // said before (a note without frontmatter keeps its title instead of adopting
-            // the new filename). Other frontmatter keys and the body survive; the body is
-            // trimmed, as the reference's writer does.
-            let absolute = self.root.join(to);
-            let content = std::fs::read_to_string(&absolute)?;
-            let mut updates = vec![
-                (
-                    "title".to_owned(),
-                    serde_yaml_ng::Value::String(entity.title.clone()),
-                ),
-                (
-                    "type".to_owned(),
-                    serde_yaml_ng::Value::String(entity.note_type.clone()),
-                ),
-            ];
-            if let Some(permalink) = &permalink {
-                updates.push((
-                    "permalink".to_owned(),
-                    serde_yaml_ng::Value::String(permalink.clone()),
-                ));
+        if let Some(_entity) = &existing {
+            // Upstream 0.24.1: a move preserves the body and the other frontmatter.
+            // The destination only gains the permalink it should hold — the stored one
+            // when the policy keeps it, a freshly resolved one when it does not. A
+            // malformed leading fence is body content and is never rewritten.
+            if !indexed.document.frontmatter_error
+                && let Some(permalink) = &permalink
+                && indexed
+                    .document
+                    .frontmatter
+                    .permalink
+                    .as_ref()
+                    .map(|p| p.as_str())
+                    != Some(permalink.as_str())
+            {
+                let absolute = self.root.join(to);
+                let content = std::fs::read_to_string(&absolute)?;
+                let merged = crate::markdown::serialize::merge_frontmatter(
+                    &content,
+                    &[(
+                        "permalink".to_owned(),
+                        serde_yaml_ng::Value::String(permalink.clone()),
+                    )],
+                )?;
+                crate::markdown::serialize::write_atomic(&absolute, &merged)?;
             }
-            let merged = crate::markdown::serialize::merge_frontmatter(&content, &updates)?;
-            crate::markdown::serialize::write_atomic(&absolute, &merged)?;
             self.store
                 .move_document(self.project_id, from, to, permalink.as_deref())
                 .await?;
         }
 
-        // Re-read the destination so the index sees the rewritten frontmatter.
+        // Re-read the destination so the index sees any permalink rewrite.
         let indexed = match load_indexed_document(&self.root, to, &policy)? {
             LoadOutcome::Loaded(indexed) => indexed,
             LoadOutcome::MalformedFrontmatter => return Ok(IndexOutcome::SkippedMalformed),
@@ -291,6 +303,17 @@ impl<'a> IndexService<'a> {
         };
         self.write_with_permalink(&indexed, permalink.as_deref(), true)
             .await?;
+        if let Some(entity) = &existing {
+            // The reindex above derived a title/type from the destination filename when
+            // the file does not declare them. A move keeps the entity's identity, so put
+            // it back (and refresh relation rows that embed the title).
+            self.store
+                .restore_entity_identity(self.project_id, to, &entity.title, &entity.note_type)
+                .await?;
+            self.store
+                .refresh_relation_search_rows(self.project_id)
+                .await?;
+        }
         Ok(IndexOutcome::Indexed)
     }
 
@@ -306,7 +329,7 @@ impl<'a> IndexService<'a> {
     /// still counts as *seen*, so an existing row for it survives instead of being pruned.
     /// Vector rows are not touched here; that is [`Self::reindex_embeddings`].
     pub async fn reconcile(&mut self) -> Result<ReconcileReport> {
-        let files = markdown_files(&self.root);
+        let files = markdown_files_honouring_ignore(&self.root);
         let mut report = ReconcileReport::default();
         let mut seen = HashSet::with_capacity(files.len());
 
@@ -368,6 +391,16 @@ impl<'a> IndexService<'a> {
         provider: &dyn EmbeddingProvider,
     ) -> Result<EmbeddingReport> {
         let rows = self.store.semantic_rows(self.project_id).await?;
+        // Upstream 0.24.1: a note may opt out with `embed: false`; its chunks are
+        // excluded here and the project-wide replace below clears any vectors it had.
+        let opted_out = self
+            .store
+            .embedding_opted_out_entities(self.project_id)
+            .await?;
+        let rows: Vec<_> = rows
+            .into_iter()
+            .filter(|row| row.entity_id.is_none_or(|id| !opted_out.contains(&id)))
+            .collect();
         let records = build_chunk_records(&rows);
         let existing = self
             .store
@@ -511,12 +544,35 @@ impl<'a> IndexService<'a> {
         permalink: Option<&str>,
         resolve: bool,
     ) -> Result<()> {
+        // Upstream 0.24.0: a note without a frontmatter permalink keeps the one its
+        // entity row already holds (a move may have retained it), and a desired
+        // permalink another note owns is suffixed rather than allowed to hit the
+        // unique index.
+        let permalink = match permalink {
+            Some(desired) => {
+                let desired = if indexed.document.frontmatter.permalink.is_some() {
+                    desired.to_owned()
+                } else {
+                    self.store
+                        .entity_by_file_path(self.project_id, &indexed.relative_path)
+                        .await?
+                        .and_then(|entity| entity.permalink)
+                        .unwrap_or_else(|| desired.to_owned())
+                };
+                Some(
+                    self.store
+                        .resolve_permalink(self.project_id, &desired, &indexed.relative_path)
+                        .await?,
+                )
+            }
+            None => None,
+        };
         // This writes to the index database, not to the Markdown file on disk.
         self.store
             .replace_document(
                 self.project_id,
                 &self.options.permalink.project_permalink,
-                permalink,
+                permalink.as_deref(),
                 &indexed.checksum,
                 &indexed.document,
                 &indexed.timestamps,

@@ -147,6 +147,36 @@ fn mcp_note_tools_replay_the_reference_session() {
             Some(expected) => {
                 let actual =
                     fs::read_to_string(&path).unwrap_or_else(|error| panic!("{relative}: {error}"));
+                // Upstream 0.24.1: a move no longer rewrites the destination with the
+                // entity's title/type. The 0.23.2 corpus captured that old behavior, so
+                // compare the body and the permalink instead of the whole file.
+                if relative == "archive/simple-moved.md" {
+                    let (actual_fm, actual_body) =
+                        auto_memory::markdown::serialize::split_frontmatter(&actual)
+                            .expect("actual frontmatter")
+                            .expect("actual block");
+                    let (expected_fm, expected_body) =
+                        auto_memory::markdown::serialize::split_frontmatter(expected)
+                            .expect("expected frontmatter")
+                            .expect("expected block");
+                    assert_eq!(
+                        actual_body.trim(),
+                        expected_body.trim(),
+                        "{relative}: body differs"
+                    );
+                    let key = |name: &str| serde_yaml_ng::Value::String(name.to_owned());
+                    assert_eq!(
+                        actual_fm.get(&key("permalink")),
+                        expected_fm.get(&key("permalink")),
+                        "{relative}: permalink differs"
+                    );
+                    assert!(
+                        actual_fm.get(&key("title")).is_none()
+                            && actual_fm.get(&key("type")).is_none(),
+                        "{relative}: 0.24.1 must not inject title/type on move: {actual}"
+                    );
+                    continue;
+                }
                 assert_eq!(actual, expected, "{relative} differs");
             }
         }

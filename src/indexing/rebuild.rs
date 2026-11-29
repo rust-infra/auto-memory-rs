@@ -6,7 +6,7 @@ use serde::Serialize;
 
 use crate::error::Result;
 use crate::indexing::document::{
-    LoadOutcome, PermalinkPolicy, load_indexed_document, markdown_files,
+    LoadOutcome, PermalinkPolicy, load_indexed_document, markdown_files_honouring_ignore,
 };
 use crate::markdown::path_links::climbs_out_of_project;
 use crate::storage::Store;
@@ -71,7 +71,7 @@ pub async fn rebuild_vault(
     options: &RebuildOptions,
 ) -> Result<RebuildReport> {
     let policy = options.policy();
-    let files = markdown_files(root);
+    let files = markdown_files_honouring_ignore(root);
     let mut report = RebuildReport {
         files_seen: files.len(),
         documents_indexed: 0,
@@ -96,11 +96,23 @@ pub async fn rebuild_vault(
                         !climbs_out_of_project(&relation.target, &indexed.document.file_path)
                     })
                     .count();
+                let desired = if indexed.document.frontmatter.permalink.is_some() {
+                    indexed.permalink.clone()
+                } else {
+                    store
+                        .entity_by_file_path(project_id, relative_path)
+                        .await?
+                        .and_then(|entity| entity.permalink)
+                        .unwrap_or_else(|| indexed.permalink.clone())
+                };
+                let permalink = store
+                    .resolve_permalink(project_id, &desired, relative_path)
+                    .await?;
                 store
                     .replace_document(
                         project_id,
                         &options.project_permalink,
-                        Some(&indexed.permalink),
+                        Some(&permalink),
                         &indexed.checksum,
                         &indexed.document,
                         &indexed.timestamps,

@@ -289,6 +289,10 @@ pub struct McpServer<'a> {
     /// rather than falling back to a text search. Shared across HTTP sessions for the
     /// same reason as [`Self::reranker`].
     provider: Option<Arc<dyn EmbeddingProvider + Send + Sync>>,
+    /// Configured default for an un-typed `search_notes` call (reference
+    /// `default_search_type`). `None` falls back to `hybrid` when a provider is
+    /// attached, else `text`.
+    default_search_type: Option<String>,
 }
 
 /// What one `search_notes` call turned into.
@@ -381,6 +385,9 @@ impl<'a> McpServer<'a> {
             vault: vault.into(),
             client_info: None,
             provider: None,
+            default_search_type: crate::config::load_user_config()
+                .values()
+                .and_then(|config| config.default_search_type.clone()),
             reranker: None,
             reranker_candidates: DEFAULT_RERANKER_CANDIDATES,
             reranker_max_document_chars: DEFAULT_RERANKER_MAX_DOCUMENT_CHARS,
@@ -1205,6 +1212,25 @@ impl<'a> McpServer<'a> {
             Err(other) => return Err(other),
         };
 
+        // Upstream 0.24.0 (#1636): accepted edits and edit-created notes land in the
+        // journal too; the Wiki log is meant to list every accepted change.
+        if let Some(entity) = self
+            .store
+            .entity_by_file_path(self.project_id, &document.file_path)
+            .await?
+        {
+            self.store
+                .record_change(
+                    self.project_id,
+                    entity.id,
+                    if file_created { "create" } else { "edit" },
+                    &document.file_path,
+                    None,
+                    None,
+                )
+                .await?;
+        }
+
         if output_format.is_json() {
             return json_result(json!({
                 "title": document.title,
@@ -1373,6 +1399,23 @@ impl<'a> McpServer<'a> {
             let mut notes = self.notes();
             notes.move_note(&identifier, &destination).await?
         };
+        let previous_path = entity.file_path.clone();
+        if let Some(moved_entity) = self
+            .store
+            .entity_by_file_path(self.project_id, &moved.file_path)
+            .await?
+        {
+            self.store
+                .record_change(
+                    self.project_id,
+                    moved_entity.id,
+                    "move",
+                    &moved.file_path,
+                    Some(&previous_path),
+                    None,
+                )
+                .await?;
+        }
         move_result(
             output_format,
             json!({
@@ -1397,10 +1440,16 @@ impl<'a> McpServer<'a> {
         let prefix = identifier.trim_matches('/').trim_end_matches('/');
         let prefix_with_slash = format!("{prefix}/");
         let destination_prefix = destination.trim_matches('/').trim_end_matches('/');
-        let mut files: Vec<String> = crate::indexing::document::markdown_files(&self.vault)
+        // Upstream 0.24.0: directory operations act on the indexed entities, not on a
+        // fresh disk walk — that keeps them consistent with ignore rules and with what
+        // search/list_directory can actually see.
+        let mut files: Vec<String> = self
+            .store
+            .directory_rows(self.project_id, prefix)
+            .await?
             .into_iter()
-            .map(|(relative, _)| relative)
-            .filter(|path| path.starts_with(&prefix_with_slash))
+            .map(|row| row.file_path)
+            .filter(|path| prefix.is_empty() || path.starts_with(&prefix_with_slash))
             .collect();
         files.sort();
 
@@ -1411,7 +1460,25 @@ impl<'a> McpServer<'a> {
             let target = format!("{destination_prefix}/{suffix}");
             let mut notes = self.notes();
             match notes.move_note(file, &target).await {
-                Ok(_) => moved.push(target),
+                Ok(_) => {
+                    if let Some(entry) = self
+                        .store
+                        .entity_by_file_path(self.project_id, &target)
+                        .await?
+                    {
+                        self.store
+                            .record_change(
+                                self.project_id,
+                                entry.id,
+                                "move",
+                                &target,
+                                Some(file),
+                                None,
+                            )
+                            .await?;
+                    }
+                    moved.push(target);
+                }
                 Err(_) => failed.push(file.clone()),
             }
         }
@@ -1501,6 +1568,15 @@ impl<'a> McpServer<'a> {
                 Ok(text_result("false"))
             };
         };
+        // A locked note refuses before the journal can claim a delete that never
+        // happened; the lock check reads the file, as the delete itself does.
+        if let Ok(content) = std::fs::read_to_string(self.vault.join(&entity.file_path))
+            && crate::markdown::frontmatter::text_is_locked(&content)
+        {
+            return Err(Error::Locked {
+                path: entity.file_path.clone(),
+            });
+        }
         // Upstream 0.24.0 (#1636): a delete records its actor in the accepted-change
         // journal, as creates, updates, edits and moves already did. The row is written
         // *before* the entity row goes away, because the journal's `entity_id` references
@@ -1546,12 +1622,27 @@ impl<'a> McpServer<'a> {
             .trim_end_matches('/')
             .to_owned();
         let prefix_with_slash = format!("{prefix}/");
-        let mut files: Vec<String> = crate::indexing::document::markdown_files(&self.vault)
+        // The index is the snapshot: never-indexed or ignored files are not notes this
+        // tool should delete, and every delete below goes through the same reindex path.
+        let mut files: Vec<String> = self
+            .store
+            .directory_rows(self.project_id, &prefix)
+            .await?
             .into_iter()
-            .map(|(relative, _)| relative)
-            .filter(|path| path.starts_with(&prefix_with_slash))
+            .map(|row| row.file_path)
+            .filter(|path| prefix.is_empty() || path.starts_with(&prefix_with_slash))
             .collect();
         files.sort();
+
+        // Upstream 0.24.0: a directory delete is all-or-nothing on locks — one locked
+        // note refuses the whole directory rather than letting the others disappear.
+        for file in &files {
+            if let Ok(content) = std::fs::read_to_string(self.vault.join(file))
+                && crate::markdown::frontmatter::text_is_locked(&content)
+            {
+                return Err(Error::Locked { path: file.clone() });
+            }
+        }
 
         let mut deleted: Vec<String> = Vec::new();
         let mut failed: Vec<String> = Vec::new();
@@ -1830,7 +1921,24 @@ impl<'a> McpServer<'a> {
             .map(str::trim)
             .unwrap_or_default()
             .to_owned();
-        let raw_search_type = params.search_type.as_deref().unwrap_or("text").to_owned();
+        let raw_search_type = match params.search_type.as_deref() {
+            Some(value) => value.to_owned(),
+            // Upstream 0.24.1: an un-typed search uses the configured default, else
+            // `hybrid` when a semantic runtime is available, else `text`; a Boolean
+            // expression always stays text.
+            None if !effective_query.is_empty()
+                && crate::search::query::has_boolean_operators(&effective_query) =>
+            {
+                "text".to_owned()
+            }
+            None => self.default_search_type.clone().unwrap_or_else(|| {
+                if self.provider.is_some() {
+                    "hybrid".to_owned()
+                } else {
+                    "text".to_owned()
+                }
+            }),
+        };
 
         let supplied_entity_types = params.entity_types();
         let mut options = self.search_options(params)?;
