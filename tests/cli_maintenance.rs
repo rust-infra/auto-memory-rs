@@ -312,3 +312,81 @@ fn prune_asks_before_removing_without_yes() {
     let report: serde_json::Value = serde_json::from_str(&stdout).expect("json");
     assert_eq!(report["entities"], serde_json::json!(2));
 }
+
+#[test]
+fn index_changes_false_disables_the_watch_loop() {
+    let dir = Scratch::new("index-changes-off");
+    let home = dir.join("home");
+    std::fs::create_dir_all(home.join(".config/auto-memory")).expect("config dir");
+    std::fs::write(
+        home.join(".config/auto-memory/config.json"),
+        r#"{"index_changes": false}"#,
+    )
+    .expect("config");
+    let output = Command::new(env!("CARGO_BIN_EXE_auto-memory"))
+        .args([
+            "watch",
+            "--vault",
+            "/nonexistent/vault",
+            "--project",
+            "oracle",
+        ])
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .output()
+        .expect("watch");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("index_changes=false"), "{stderr}");
+}
+
+#[test]
+fn permalinks_include_project_follows_config() {
+    let dir = Scratch::new("permalink-config");
+    let vault = dir.join("vault");
+    fs::create_dir_all(&vault).expect("vault");
+    fs::write(vault.join("note.md"), "# Note\n\n- [fact] one\n").expect("note");
+    let index = dir.join("memory.db");
+    let home = dir.join("home");
+    fs::create_dir_all(home.join(".config/auto-memory")).expect("config dir");
+    fs::write(
+        home.join(".config/auto-memory/config.json"),
+        r#"{"permalinks_include_project": false}"#,
+    )
+    .expect("config");
+    let output = Command::new(env!("CARGO_BIN_EXE_auto-memory"))
+        .args(["project", "add", "oracle"])
+        .arg(&vault)
+        .arg("--index")
+        .arg(&index)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .output()
+        .expect("project add");
+    assert!(
+        output.status.success(),
+        "project add failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let store = common::block_on(async {
+        let store = auto_memory::storage::Store::open(&index)
+            .await
+            .expect("store");
+        let project = store
+            .project_by_permalink("oracle")
+            .await
+            .expect("project")
+            .expect("registered");
+        let entity = store
+            .entity_by_file_path(project.id, "note.md")
+            .await
+            .expect("entity")
+            .expect("indexed");
+        entity.permalink
+    });
+    assert_eq!(
+        store.as_deref(),
+        Some("note"),
+        "the project prefix must be omitted"
+    );
+}

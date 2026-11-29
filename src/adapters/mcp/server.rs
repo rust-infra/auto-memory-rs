@@ -426,6 +426,15 @@ impl ToolName {
                 | Self::DeleteProject
         )
     }
+
+    /// Whether this is one of the POSIX-style read verbs
+    /// (`enable_posix_tools` controls their visibility).
+    pub fn is_posix(self) -> bool {
+        matches!(
+            self,
+            Self::Cat | Self::Grep | Self::Ls | Self::Find | Self::Tail | Self::Man
+        )
+    }
 }
 
 /// One MCP session bound to a project.
@@ -470,6 +479,8 @@ pub struct McpServer<'a> {
     /// `default_search_type`). `None` falls back to `hybrid` when a provider is
     /// attached, else `text`.
     default_search_type: Option<String>,
+    /// User-level behavior configuration (POSIX visibility, overwrite default, filenames).
+    config: crate::config::Config,
     /// When true, a per-call `project`/`project_id` is ignored (reference
     /// `BASIC_MEMORY_MCP_PROJECT` single-project mode). `auto-memory mcp --project`
     /// pins the server; without the flag one session may route between projects.
@@ -557,6 +568,10 @@ impl<'a> McpServer<'a> {
         permalink: impl Into<String>,
         vault: impl Into<PathBuf>,
     ) -> Self {
+        let config = crate::config::load_user_config()
+            .values()
+            .cloned()
+            .unwrap_or_default();
         Self {
             store,
             project_id,
@@ -566,9 +581,8 @@ impl<'a> McpServer<'a> {
             vault: vault.into(),
             client_info: None,
             provider: None,
-            default_search_type: crate::config::load_user_config()
-                .values()
-                .and_then(|config| config.default_search_type.clone()),
+            default_search_type: config.default_search_type.clone(),
+            config,
             constrained: true,
             reranker: None,
             reranker_candidates: DEFAULT_RERANKER_CANDIDATES,
@@ -598,7 +612,16 @@ impl<'a> McpServer<'a> {
 
     /// The tools this session advertises.
     fn tools(&self) -> Vec<Value> {
-        advertised_tools(self.read_only)
+        let mut tools = advertised_tools(self.read_only);
+        if !self.config.enable_posix_tools {
+            tools.retain(|tool| {
+                tool["name"]
+                    .as_str()
+                    .and_then(|name| name.parse::<ToolName>().ok())
+                    .is_none_or(|tool| !tool.is_posix())
+            });
+        }
+        tools
     }
 
     /// Attach an embedding runtime, enabling the semantic `search_type`s.
@@ -786,6 +809,11 @@ impl<'a> McpServer<'a> {
         if self.read_only && tool.is_mutating() {
             return Err(Error::InvalidArgument {
                 message: format!("tool not available in read-only mode: {name}"),
+            });
+        }
+        if !self.config.enable_posix_tools && tool.is_posix() {
+            return Err(Error::InvalidArgument {
+                message: format!("tool not available while enable_posix_tools is false: {name}"),
             });
         }
         // An unconstrained server resolves a per-call `project`/`project_id` before
@@ -1182,8 +1210,10 @@ impl<'a> McpServer<'a> {
         if directory == "/" {
             directory.clear();
         }
-        // note: reject conflicts by default.
-        let overwrite = params.overwrite.unwrap_or(false);
+        // note: `None` consults the user's write_note_overwrite_default setting.
+        let overwrite = params
+            .overwrite
+            .unwrap_or(self.config.write_note_overwrite_default);
         let output_format = params.output_format();
 
         // note: reject paths that escape the project; return a payload, not a transport error.
@@ -1225,6 +1255,9 @@ impl<'a> McpServer<'a> {
         // note: append `.md` when the caller gives a bare title.
         let file_name = if title.to_ascii_lowercase().ends_with(".md") {
             title.clone()
+        } else if self.config.kebab_filenames {
+            // Reference `kebab_filenames`: generated filenames follow the permalink slug.
+            format!("{}.md", generate_permalink(&title))
         } else {
             format!("{title}.md")
         };
@@ -3559,8 +3592,12 @@ impl<'a> McpServer<'a> {
             .store
             .upsert_project(project_name, &permalink, project_path)
             .await?;
-        let mut service =
-            IndexService::new(self.store, project_id, &path, IndexOptions::new(&permalink));
+        let mut service = IndexService::new(
+            self.store,
+            project_id,
+            &path,
+            IndexOptions::new(&permalink).with_config(&self.config),
+        );
         let report = service.reconcile().await?;
         drop(service);
         if params.output_format().is_json() {
@@ -3670,7 +3707,7 @@ impl<'a> McpServer<'a> {
             self.store,
             self.project_id,
             &self.vault,
-            IndexOptions::new(&self.permalink),
+            IndexOptions::new(&self.permalink).with_config(&self.config),
         )
     }
 
@@ -3845,7 +3882,16 @@ pub async fn ensure_project(
     let project_id = store
         .upsert_project(name, permalink, &vault.to_string_lossy())
         .await?;
-    let mut service = IndexService::new(store, project_id, vault, IndexOptions::new(permalink));
+    let config = crate::config::load_user_config()
+        .values()
+        .cloned()
+        .unwrap_or_default();
+    let mut service = IndexService::new(
+        store,
+        project_id,
+        vault,
+        IndexOptions::new(permalink).with_config(&config),
+    );
     service.reconcile().await?;
     Ok(project_id)
 }

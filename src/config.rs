@@ -32,6 +32,14 @@ pub struct Config {
     pub index_changes: bool,
     /// Rewrite permalinks when a file moves (reference default: `false`).
     pub update_permalinks_on_move: bool,
+    /// Format generated filenames as kebab-case (reference default: `false`).
+    pub kebab_filenames: bool,
+    /// Default for `write_note`'s `overwrite` argument (reference default: `false`).
+    pub write_note_overwrite_default: bool,
+    /// Advertise the POSIX read tools (reference default: `true`).
+    pub enable_posix_tools: bool,
+    /// Run the configured formatter after a note write (reference default: `false`).
+    pub format_on_save: bool,
     /// Default `search_type` for `search_notes` (reference `default_search_type`).
     ///
     /// When unset, the MCP server chooses `hybrid` if an embedding runtime is
@@ -65,6 +73,10 @@ impl Default for Config {
             disable_permalinks: false,
             index_changes: true,
             update_permalinks_on_move: false,
+            kebab_filenames: false,
+            write_note_overwrite_default: false,
+            enable_posix_tools: true,
+            format_on_save: false,
             default_search_type: None,
             index: None,
             default_project: None,
@@ -108,6 +120,40 @@ impl Config {
                 "default_search_type".to_owned(),
                 Value::String(search_type.clone()),
             );
+        }
+        // Behavior keys are written only when they differ from the reference default, so
+        // a fresh config stays a two-line file and today's defaults are not frozen into
+        // it. `disable_permalinks` is a stale reference key and is intentionally absent.
+        let behaviors = [
+            (
+                "permalinks_include_project",
+                self.permalinks_include_project,
+                true,
+            ),
+            (
+                "ensure_frontmatter_on_sync",
+                self.ensure_frontmatter_on_sync,
+                true,
+            ),
+            ("index_changes", self.index_changes, true),
+            (
+                "update_permalinks_on_move",
+                self.update_permalinks_on_move,
+                false,
+            ),
+            ("kebab_filenames", self.kebab_filenames, false),
+            (
+                "write_note_overwrite_default",
+                self.write_note_overwrite_default,
+                false,
+            ),
+            ("enable_posix_tools", self.enable_posix_tools, true),
+            ("format_on_save", self.format_on_save, false),
+        ];
+        for (key, value, default) in behaviors {
+            if value != default {
+                object.insert(key.to_owned(), Value::Bool(value));
+            }
         }
         if let Some(command) = &self.formatter_command {
             object.insert(

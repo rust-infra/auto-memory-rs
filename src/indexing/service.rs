@@ -40,6 +40,18 @@ impl IndexOptions {
         self.update_permalinks_on_move = value;
         self
     }
+
+    /// Apply the user's behavior configuration.
+    ///
+    /// Reference `permalinks_include_project` changes generated permalinks and
+    /// `update_permalinks_on_move` changes what a move rewrites; both are read at the
+    /// command boundary so library callers keep the documented defaults.
+    #[must_use]
+    pub fn with_config(mut self, config: &crate::config::Config) -> Self {
+        self.permalink.include_project = config.permalinks_include_project;
+        self.update_permalinks_on_move = config.update_permalinks_on_move;
+        self
+    }
 }
 
 /// Result of indexing one path.

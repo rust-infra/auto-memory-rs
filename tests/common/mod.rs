@@ -247,6 +247,7 @@ pub struct Session<'a> {
     vault: &'a Path,
     index: PathBuf,
     args: Vec<String>,
+    home: Option<PathBuf>,
 }
 
 impl<'a> Session<'a> {
@@ -256,6 +257,7 @@ impl<'a> Session<'a> {
             vault,
             index: index.into(),
             args: ["--project", "oracle"].map(str::to_owned).to_vec(),
+            home: None,
         }
     }
 
@@ -266,7 +268,16 @@ impl<'a> Session<'a> {
             vault,
             index: index.into(),
             args: Vec::new(),
+            home: None,
         }
+    }
+
+    /// Run the server with `HOME`/`XDG_CONFIG_HOME` pointed at `home`, so a user config
+    /// file in that directory drives the session.
+    #[must_use]
+    pub fn with_home(mut self, home: impl Into<PathBuf>) -> Self {
+        self.home = Some(home.into());
+        self
     }
 
     /// Append extra `auto-memory mcp` arguments.
@@ -282,7 +293,13 @@ impl<'a> Session<'a> {
 
     /// Run the script and return the parsed frames plus stderr.
     pub fn run(&self, requests: &[Value]) -> SessionOutput {
-        run_mcp_session(self.vault, &self.index, &self.args, requests)
+        run_mcp_session(
+            self.vault,
+            &self.index,
+            &self.args,
+            self.home.as_deref(),
+            requests,
+        )
     }
 }
 
@@ -291,9 +308,11 @@ fn run_mcp_session(
     vault: &Path,
     index: &Path,
     extra_args: &[String],
+    home: Option<&Path>,
     requests: &[Value],
 ) -> SessionOutput {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_auto-memory"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_auto-memory"));
+    command
         .args(["mcp", "--vault"])
         .arg(vault)
         .args(["--index"])
@@ -301,9 +320,13 @@ fn run_mcp_session(
         .args(extra_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn auto-memory mcp");
+        .stderr(Stdio::piped());
+    if let Some(home) = home {
+        command
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", home.join(".config"));
+    }
+    let mut child = command.spawn().expect("spawn auto-memory mcp");
     {
         let stdin = child.stdin.as_mut().expect("stdin");
         for request in requests {

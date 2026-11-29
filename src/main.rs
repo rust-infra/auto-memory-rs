@@ -2130,8 +2130,21 @@ fn config_show_command(args: ConfigShowArgs) -> ExitCode {
 fn config_key_error(key: &str) -> String {
     format!(
         "unknown config key: {key} (expected `index`, `default_project`, \
-         `default_search_type`, `formatter_command`, or `formatters.<ext>`)"
+         `default_search_type`, `formatter_command`, `formatters.<ext>`, or a boolean \
+         behavior key: `permalinks_include_project`, `ensure_frontmatter_on_sync`, \
+         `index_changes`, `update_permalinks_on_move`, `kebab_filenames`, \
+         `write_note_overwrite_default`, `enable_posix_tools`, `format_on_save`)"
     )
+}
+
+fn config_bool(key: &str, value: &str) -> std::result::Result<bool, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err(format!(
+            "invalid value '{value}' for {key} (expected true or false)"
+        )),
+    }
 }
 
 fn config_set_command(args: ConfigSetArgs) -> ExitCode {
@@ -2164,6 +2177,40 @@ fn config_set_command(args: ConfigSetArgs) -> ExitCode {
             config.default_search_type = Some(search_type);
         }
         "formatter_command" => config.formatter_command = Some(value),
+        "disable_permalinks" => {
+            eprintln!(
+                "`disable_permalinks` is a stale reference key (permalinks are always \
+                 generated); remove it from the config instead"
+            );
+            return ExitCode::FAILURE;
+        }
+        key @ ("permalinks_include_project"
+        | "ensure_frontmatter_on_sync"
+        | "index_changes"
+        | "update_permalinks_on_move"
+        | "kebab_filenames"
+        | "write_note_overwrite_default"
+        | "enable_posix_tools"
+        | "format_on_save") => {
+            let parsed = match config_bool(key, &value) {
+                Ok(parsed) => parsed,
+                Err(message) => {
+                    eprintln!("{message}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match key {
+                "permalinks_include_project" => config.permalinks_include_project = parsed,
+                "ensure_frontmatter_on_sync" => config.ensure_frontmatter_on_sync = parsed,
+                "index_changes" => config.index_changes = parsed,
+                "update_permalinks_on_move" => config.update_permalinks_on_move = parsed,
+                "kebab_filenames" => config.kebab_filenames = parsed,
+                "write_note_overwrite_default" => config.write_note_overwrite_default = parsed,
+                "enable_posix_tools" => config.enable_posix_tools = parsed,
+                "format_on_save" => config.format_on_save = parsed,
+                _ => unreachable!("the match arm lists every boolean key"),
+            }
+        }
         _ if key.starts_with("formatters.") => {
             config
                 .formatters
@@ -2207,6 +2254,21 @@ fn config_unset_command(args: ConfigUnsetArgs) -> ExitCode {
         "default_project" => config.default_project = None,
         "default_search_type" => config.default_search_type = None,
         "formatter_command" => config.formatter_command = None,
+        "permalinks_include_project" => config.permalinks_include_project = true,
+        "ensure_frontmatter_on_sync" => config.ensure_frontmatter_on_sync = true,
+        "index_changes" => config.index_changes = true,
+        "update_permalinks_on_move" => config.update_permalinks_on_move = false,
+        "kebab_filenames" => config.kebab_filenames = false,
+        "write_note_overwrite_default" => config.write_note_overwrite_default = false,
+        "enable_posix_tools" => config.enable_posix_tools = true,
+        "format_on_save" => config.format_on_save = false,
+        "disable_permalinks" => {
+            eprintln!(
+                "`disable_permalinks` is a stale reference key (permalinks are always \
+                 generated); remove it from the config instead"
+            );
+            return ExitCode::FAILURE;
+        }
         _ if key.starts_with("formatters.") => {
             config
                 .formatters
@@ -3494,6 +3556,7 @@ async fn reindex_command(args: ReindexArgs) -> ExitCode {
             .collect()
     };
     let aggregate = targets.len() > 1;
+    let behavior = user.values().cloned().unwrap_or_default();
     let mut projects = Vec::new();
     let mut single_text = None;
     let mut single_embedding = None;
@@ -3513,7 +3576,7 @@ async fn reindex_command(args: ReindexArgs) -> ExitCode {
             &mut store,
             project_id,
             &vault,
-            IndexOptions::new(&permalink),
+            IndexOptions::new(&permalink).with_config(&behavior),
         );
 
         // An embeddings-only pass still needs current text rows, so reconcile first
@@ -3859,6 +3922,14 @@ async fn watch_command(args: WatchArgs) -> ExitCode {
     let Some((index, user)) = cli_index(index) else {
         return ExitCode::FAILURE;
     };
+    let behavior = user.values().cloned().unwrap_or_default();
+    if !behavior.index_changes && !once {
+        // `index_changes=false` is the reference's switch for turning file watching off.
+        return usage(
+            "file watching is disabled by index_changes=false; set it to true, or run \
+             `auto-memory reindex` for a one-off pass",
+        );
+    }
     let mut store = match Store::open(&index).await {
         Ok(store) => store,
         Err(error) => {
@@ -3908,7 +3979,7 @@ async fn watch_command(args: WatchArgs) -> ExitCode {
         &mut store,
         project_id,
         &vault,
-        IndexOptions::new(&permalink),
+        IndexOptions::new(&permalink).with_config(&behavior),
     );
     if let Some(provider) = provider {
         service = service.with_provider(provider);
@@ -5430,7 +5501,7 @@ fn strip_observation_lines(body: &str) -> String {
 /// recovery path a watcher failure points at.
 async fn project_index_command(args: ProjectIndexArgs) -> ExitCode {
     let ProjectIndexArgs { name, index, full } = args;
-    let Some((index, _user)) = cli_index(index) else {
+    let Some((index, user)) = cli_index(index) else {
         return ExitCode::FAILURE;
     };
     let mut store = match Store::open(&index).await {
@@ -5449,7 +5520,8 @@ async fn project_index_command(args: ProjectIndexArgs) -> ExitCode {
         return usage(&format!("project not found: {name}"));
     };
     let vault = PathBuf::from(&row.path);
-    let options = IndexOptions::new(&row.permalink);
+    let behavior = user.values().cloned().unwrap_or_default();
+    let options = IndexOptions::new(&row.permalink).with_config(&behavior);
     let mut service = IndexService::new(&mut store, row.id, &vault, options);
     let result = if full {
         service

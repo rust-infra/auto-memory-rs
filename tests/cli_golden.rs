@@ -533,6 +533,61 @@ fn config_set_writes_only_the_keys_that_were_set() {
     assert_eq!(parsed["index"], "/tmp/x/memory.db");
 }
 
+/// Behavior booleans are readable and writable, and `unset` returns them to implicit
+/// defaults rather than freezing them in the file.
+#[test]
+fn config_behavior_booleans_round_trip() {
+    let home = tempfile::tempdir().expect("home");
+    let config_dir = home.path().join(".config");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_auto-memory"))
+            .args(args)
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", &config_dir)
+            .output()
+            .expect("run auto-memory")
+    };
+    for (key, value) in [
+        ("enable_posix_tools", "false"),
+        ("kebab_filenames", "true"),
+        ("index_changes", "false"),
+        ("write_note_overwrite_default", "true"),
+    ] {
+        let output = run(&["config", "set", key, value]);
+        assert!(
+            output.status.success(),
+            "{key}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let path = config_dir.join("auto-memory/config.json");
+    let text = fs::read_to_string(&path).expect("config written");
+    let parsed: serde_json::Value = serde_json::from_str(&text).expect("valid json");
+    assert_eq!(parsed["enable_posix_tools"], false, "{text}");
+    assert_eq!(parsed["kebab_filenames"], true, "{text}");
+    assert_eq!(parsed["index_changes"], false, "{text}");
+    assert_eq!(parsed["write_note_overwrite_default"], true, "{text}");
+
+    let output = run(&["config", "set", "kebab_filenames", "sometimes"]);
+    assert!(!output.status.success(), "a non-boolean value must fail");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("expected true or false"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    for key in ["enable_posix_tools", "kebab_filenames", "index_changes"] {
+        assert!(run(&["config", "unset", key]).status.success(), "{key}");
+    }
+    let text = fs::read_to_string(&path).expect("config rewritten");
+    let parsed: serde_json::Value = serde_json::from_str(&text).expect("valid json");
+    for key in ["enable_posix_tools", "kebab_filenames", "index_changes"] {
+        assert!(parsed.get(key).is_none(), "{key} must be implicit: {text}");
+    }
+    // The one still set stays explicit.
+    assert_eq!(parsed["write_note_overwrite_default"], true, "{text}");
+}
+
 /// An unknown key is a usage error, not a silent no-op: the file is a shared
 /// contract that drops keys this build does not know, so accepting a typo would
 /// look like it worked and vanish on the next write.
