@@ -7,6 +7,7 @@
 //! and keeps the entity (and, with the reference default
 //! `update_permalinks_on_move=false`, its permalink).
 
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -111,6 +112,60 @@ impl NoteMetadata {
     }
 }
 
+/// Advisory exclusive lock over one vault's note mutations.
+///
+/// `expected_checksum` is read-check-write, so two concurrent guarded writers could both
+/// pass the check without a lock. The guard is held across the read, the atomic write
+/// and the reindex, which makes the compare-and-swap atomic between processes.
+struct VaultWriteLock {
+    #[cfg(unix)]
+    file: std::fs::File,
+}
+
+#[cfg(unix)]
+impl Drop for VaultWriteLock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+
+        // SAFETY: the descriptor is still owned by `self.file`.
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for VaultWriteLock {
+    fn drop(&mut self) {}
+}
+
+#[cfg(unix)]
+fn lock_vault(root: &Path) -> Result<VaultWriteLock> {
+    use std::os::fd::AsRawFd;
+
+    let directory = root.join(".auto-memory");
+    std::fs::create_dir_all(&directory)?;
+    let path = directory.join("note-write.lock");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)?;
+    // SAFETY: `file` owns a valid descriptor for the duration of the call.
+    let acquired = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+    if acquired != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(VaultWriteLock { file })
+}
+
+/// Non-Unix hosts keep the previous behavior; the supported runtime is Linux.
+#[cfg(not(unix))]
+fn lock_vault(_root: &Path) -> Result<VaultWriteLock> {
+    Ok(VaultWriteLock {})
+}
+
 /// Note mutation service bound to one project and vault.
 pub struct NoteService<'a> {
     store: &'a mut Store,
@@ -196,6 +251,13 @@ impl<'a> NoteService<'a> {
         expected_checksum: Option<&str>,
     ) -> Result<NoteDocument> {
         let mut relative_path = normalize_path(relative_path)?;
+        // A guarded write is read-check-write; serialize guarded writers over the
+        // vault so two processes cannot both pass the check.
+        let _write_lock = if expected_checksum.is_some() {
+            Some(lock_vault(&self.root)?)
+        } else {
+            None
+        };
         // Reference conflict detection compares paths case-insensitively: writing
         // `Sealed.md` when `sealed.md` exists targets that note (and its lock,
         // overwrite protection and permalink) instead of creating a look-alike.
@@ -408,6 +470,12 @@ impl<'a> NoteService<'a> {
         metadata: &NoteMetadata,
         expected_checksum: Option<&str>,
     ) -> Result<(NoteDocument, bool)> {
+        // Hold the vault lock across resolve, read, check and write.
+        let _write_lock = if expected_checksum.is_some() {
+            Some(lock_vault(&self.root)?)
+        } else {
+            None
+        };
         let existing = self.resolve(identifier).await;
         let relative_path = match existing {
             Ok(relative_path) => relative_path,
@@ -788,5 +856,29 @@ mod tests {
         }
         let written = fs::read_to_string(vault.join("notes/moved.md")).expect("read");
         assert!(written.contains("permalink: keep/me"), "{written}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_vault_write_lock_serializes_guarded_writers() {
+        let dir = tempfile::tempdir().expect("dir");
+        let first = lock_vault(dir.path()).expect("first lock");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let root = dir.path().to_path_buf();
+        let handle = std::thread::spawn(move || {
+            let _second = lock_vault(&root).expect("second lock");
+            sender.send(()).expect("send");
+        });
+        assert!(
+            receiver
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "the second writer must wait for the first"
+        );
+        drop(first);
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the second writer acquires after release");
+        handle.join().expect("thread");
     }
 }
