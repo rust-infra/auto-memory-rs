@@ -38,9 +38,10 @@ Fixed in this pass, each with a regression test:
   attached, else `text`; Boolean queries stay text.
 - **H7** valid-time filters now travel into the semantic legs and count as search
   criteria.
-- **H8 (partial)** vector/hybrid admission widens on aggregated rows, measures
+- **H8** vector/hybrid admission widens on aggregated rows, measures
   exhaustion in chunks, treats row-type restriction as a filter, and widens the hybrid
-  leg too. The 50,000-row filter-only admission cap remains.
+  leg too. Filtered candidates are admitted by querying the text filters directly for
+  each candidate key, so the old 50,000-row filter-only page can no longer drop a match.
 - **H9** `bm_parse_semantics: false` suppresses observation/relation parsing; an
   ingestion sidecar's authored `derived_from` still yields its provenance edge.
 - **H12** prompt/resource/HTTP surface: four reference prompts (with their arguments),

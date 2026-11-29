@@ -6,7 +6,7 @@
 //! `[0, 1]` by absolute value over the page maximum; vector similarities are
 //! already calibrated (`1 - L2² / 2`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use crate::domain::search::{SearchItemType, SearchResult};
 use crate::error::Result;
@@ -855,28 +855,20 @@ async fn apply_row_filters(
     if !options.filter_requested() {
         return Ok(matches);
     }
-    // 向量数据经过相似度排序后，应用行过滤器获取完整结果集（全文检索）
-    // 即向量数据要在全文检索里（前缀检索，bm25排序）
-    let page = store
-        .search_text(project_id, &options.filter_options())
-        .await?;
-    let allowed: HashSet<(String, i64)> = page
-        .results
+    // Ask the text filter set directly which candidates it admits. Paging a
+    // filter-only scan capped at 50,000 rows could silently drop a match on a large
+    // or heavily filtered vault.
+    let candidates: Vec<(String, i64)> = matches
         .iter()
-        .map(|row| (<&str>::from(row.item_type).to_owned(), search_row_id(row)))
+        .map(|row| (row.key.item_type.clone(), row.key.id))
         .collect();
+    let allowed = store
+        .filter_admitted_keys(project_id, &options.filter_options(), &candidates)
+        .await?;
     Ok(matches
         .into_iter()
         .filter(|row| allowed.contains(&(row.key.item_type.clone(), row.key.id)))
         .collect())
-}
-
-/// The numeric id of a search row, whichever kind of row it is.
-fn search_row_id(row: &SearchResult) -> i64 {
-    row.relation_id
-        .or(row.observation_id)
-        .or(row.entity_id)
-        .unwrap_or_default()
 }
 
 fn parse_item_type(value: &str) -> Option<SearchItemType> {

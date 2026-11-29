@@ -5,7 +5,7 @@
 //! cannot be combined with a join in the same query level. `entity`/`external_id`
 //! are filled in afterwards with a lookup.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::types::Value;
 use rusqlite::{Connection, params_from_iter};
@@ -170,6 +170,46 @@ pub fn search_text(
         }
     }
     Ok(result)
+}
+
+/// Which of `candidates` a filter-only query admits.
+///
+/// The vector leg intersects its ranked rows with the text filters. Asking for the
+/// filter-matched rows directly — instead of paging a 50,000-row filter scan — means a
+/// candidate is never dropped merely because the vault has more filtered rows than one
+/// page (#1431/#1746).
+pub(crate) fn filter_scan_keys(
+    conn: &Connection,
+    project_id: i64,
+    options: &TextSearchOptions,
+    candidates: &[(String, i64)],
+) -> Result<HashSet<(String, i64)>> {
+    let mut allowed = HashSet::new();
+    // Keep the SQL statement and its bind list bounded; candidate ids are already
+    // batched by the caller's window.
+    const BATCH: usize = 400;
+    for batch in candidates.chunks(BATCH) {
+        let (clause, mut params) = build_filters_with_column(project_id, options, None, None)?;
+        let mut predicates = Vec::with_capacity(batch.len());
+        for (item_type, id) in batch {
+            predicates.push("(search_index.type = ? AND search_index.id = ?)");
+            params.push(Value::Text(item_type.clone()));
+            params.push(Value::Integer(*id));
+        }
+        let sql = format!(
+            "SELECT search_index.type, search_index.id FROM search_index \
+             WHERE ({clause}) AND ({})",
+            predicates.join(" OR ")
+        );
+        let mut statement = conn.prepare(&sql)?;
+        let rows = statement.query_map(params_from_iter(params.iter()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            allowed.insert(row?);
+        }
+    }
+    Ok(allowed)
 }
 
 fn run_query(

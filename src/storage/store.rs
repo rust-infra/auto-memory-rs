@@ -400,6 +400,27 @@ impl Store {
             .await
     }
 
+    /// Which `(type, id)` candidates a filter-only text query admits.
+    ///
+    /// Used by the vector leg so filtering a candidate never depends on a capped page
+    /// of filter-matched rows.
+    pub async fn filter_admitted_keys(
+        &self,
+        project_id: i64,
+        options: &TextSearchOptions,
+        candidates: &[(String, i64)],
+    ) -> Result<std::collections::HashSet<(String, i64)>> {
+        if candidates.is_empty() {
+            return Ok(std::collections::HashSet::new());
+        }
+        let options = options.clone();
+        let candidates = candidates.to_vec();
+        self.call(move |conn| {
+            crate::search::text::filter_scan_keys(conn, project_id, &options, &candidates)
+        })
+        .await
+    }
+
     /// Run a closure with the underlying SQLite connection.
     pub async fn with_connection<T>(
         &self,
