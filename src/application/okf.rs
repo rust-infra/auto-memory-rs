@@ -121,7 +121,10 @@ pub fn render_folder_index(folder: &str, concepts: &[&Concept]) -> BundleFile {
                 .to_owned()
         };
         let name = target.rsplit('/').next().unwrap_or_default();
-        content.push_str(&format!("- [{name}]({target})\n"));
+        content.push_str(&format!(
+            "- [{name}]({})\n",
+            markdown_link_destination(&target)
+        ));
     }
     BundleFile {
         path: if folder.is_empty() {
@@ -179,7 +182,7 @@ pub fn rewrite_wikilinks(body: &str, resolve: &BTreeMap<String, String>) -> Stri
             label
         };
         match resolve.get(target) {
-            Some(path) => out.push_str(&format!("[{label}]({path})")),
+            Some(path) => out.push_str(&format!("[{label}]({})", markdown_link_destination(path))),
             None => out.push_str(label),
         }
         rest = &after[close + 2..];
@@ -280,16 +283,46 @@ pub fn validate_bundle(files: &[BundleFile]) -> Vec<OkfIssue> {
     issues
 }
 
+/// Format one Markdown link destination.
+///
+/// Spaces and parentheses are legal in a note filename but not in a bare destination, so
+/// wrap such targets in angle brackets. The validator parses the same shape.
+fn markdown_link_destination(target: &str) -> String {
+    if target
+        .chars()
+        .any(|character| character.is_whitespace() || matches!(character, '(' | ')'))
+    {
+        format!("<{target}>")
+    } else {
+        target.to_owned()
+    }
+}
+
 /// The relative targets of the Markdown links in `content`.
 fn markdown_link_targets(content: &str) -> Vec<String> {
     let mut targets = Vec::new();
     let mut rest = content;
     while let Some(open) = rest.find("](") {
         let after = &rest[open + 2..];
-        let Some(close) = after.find(')') else {
-            break;
+        let (raw, close, angled) = if after.starts_with('<') {
+            let Some(angle) = after.find('>') else {
+                break;
+            };
+            let Some(close) = after[angle..].find(')') else {
+                break;
+            };
+            (&after[1..angle], angle + close, true)
+        } else {
+            let Some(close) = after.find(')') else {
+                break;
+            };
+            (&after[..close], close, false)
         };
-        let target = after[..close].split_whitespace().next().unwrap_or_default();
+        let target = if angled {
+            raw
+        } else {
+            raw.split_whitespace().next().unwrap_or_default()
+        };
         if !target.is_empty() && !target.starts_with('#') {
             targets.push(target.to_owned());
         }

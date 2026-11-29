@@ -775,3 +775,123 @@ fn a_vault_alone_reuses_the_project_that_registered_it() {
         .collect();
     assert_eq!(permalinks, ["1m"], "a second project was minted");
 }
+
+/// A relative vault path is stored absolute, so `remove --delete-notes` cannot resolve
+/// it against a different working directory.
+#[test]
+fn project_remove_delete_notes_uses_the_registered_absolute_path() {
+    let root = tempfile::tempdir().expect("root");
+    let home = isolated_home();
+    let index = root.path().join("memory.db");
+    let first_cwd = root.path().join("first");
+    let second_cwd = root.path().join("second");
+    std::fs::create_dir_all(first_cwd.join("relvault")).expect("real vault");
+    std::fs::create_dir_all(second_cwd.join("relvault")).expect("decoy vault");
+    std::fs::write(first_cwd.join("relvault/real.md"), "# Real\n").expect("real");
+    std::fs::write(second_cwd.join("relvault/decoy.md"), "# Decoy\n").expect("decoy");
+
+    let add = Command::new(env!("CARGO_BIN_EXE_auto-memory"))
+        .args([
+            "project",
+            "add",
+            "oracle",
+            "relvault",
+            "--no-index",
+            "--index",
+        ])
+        .arg(&index)
+        .current_dir(&first_cwd)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .output()
+        .expect("project add");
+    assert!(
+        add.status.success(),
+        "project add failed: {}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+
+    let remove = Command::new(env!("CARGO_BIN_EXE_auto-memory"))
+        .args(["project", "remove", "oracle", "--delete-notes", "--index"])
+        .arg(&index)
+        .current_dir(&second_cwd)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .output()
+        .expect("project remove");
+    assert!(
+        remove.status.success(),
+        "project remove failed: {}",
+        String::from_utf8_lossy(&remove.stderr)
+    );
+    assert!(
+        !first_cwd.join("relvault").exists(),
+        "the registered vault must be the one deleted"
+    );
+    assert!(
+        second_cwd.join("relvault/decoy.md").is_file(),
+        "an unrelated cwd directory must survive"
+    );
+}
+
+/// `--project`/`default_project` are permalinks, so POSIX verbs must match permalinks.
+#[test]
+fn posix_verbs_accept_a_project_permalink() {
+    let dir = Scratch::new("cli-project-permalink");
+    let vault = dir.join("vault");
+    copy_dir(&fixtures_vault(), &vault);
+    let index = dir.join("memory.db");
+    let home = dir.join("home");
+    let add = Command::new(env!("CARGO_BIN_EXE_auto-memory"))
+        .args(["project", "add", "My Notes"])
+        .arg(&vault)
+        .args(["--permalink", "my-notes", "--index"])
+        .arg(&index)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .output()
+        .expect("project add");
+    assert!(
+        add.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+    let config = home.join(".config/auto-memory");
+    std::fs::create_dir_all(&config).expect("config dir");
+    std::fs::write(
+        config.join("config.json"),
+        r#"{"default_project":"my-notes"}"#,
+    )
+    .expect("config");
+
+    let ls = Command::new(env!("CARGO_BIN_EXE_auto-memory"))
+        .args(["ls", "notes", "--index"])
+        .arg(&index)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .output()
+        .expect("ls");
+    assert!(
+        ls.status.success(),
+        "ls failed: {}",
+        String::from_utf8_lossy(&ls.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&ls.stdout).contains("simple.md"),
+        "{}",
+        String::from_utf8_lossy(&ls.stdout)
+    );
+
+    let ls_named = Command::new(env!("CARGO_BIN_EXE_auto-memory"))
+        .args(["ls", "notes", "--project", "my-notes", "--index"])
+        .arg(&index)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .output()
+        .expect("ls --project");
+    assert!(
+        ls_named.status.success(),
+        "ls --project failed: {}",
+        String::from_utf8_lossy(&ls_named.stderr)
+    );
+}

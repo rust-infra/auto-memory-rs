@@ -821,7 +821,14 @@ impl<'a> McpServer<'a> {
         let saved = self.enter_call_scope(&arguments).await?;
         let result = self.call_tool_scoped(tool, &arguments).await;
         self.restore_call_scope(saved);
-        result
+        match result {
+            // A locked note is a refusal the caller can act on, not an internal server
+            // failure; surface it with `isError: true` like the other refused writes.
+            Err(Error::Locked { path }) => Ok(as_tool_error(text_result(format!(
+                "# Note Locked\n\nThe note is locked and cannot be modified: {path}"
+            )))),
+            other => other,
+        }
     }
 
     /// Resolve and apply an explicit per-call project scope.
@@ -1326,7 +1333,6 @@ impl<'a> McpServer<'a> {
             }
             Err(other) => return Err(other),
         };
-        self.format_saved(&written.file_path);
         let action = if existed { "updated" } else { "created" };
         let entity = self
             .store
@@ -1522,7 +1528,6 @@ impl<'a> McpServer<'a> {
             }
             Err(other) => return Err(other),
         };
-        self.format_saved(&document.file_path);
 
         // Upstream 0.24.0 (#1636): accepted edits and edit-created notes land in the
         // journal too; the Wiki log is meant to list every accepted change.
@@ -1714,7 +1719,6 @@ impl<'a> McpServer<'a> {
             let mut notes = self.notes();
             notes.move_note(&identifier, &destination).await?
         };
-        self.format_saved(&moved.file_path);
         let previous_path = entity.file_path.clone();
         if let Some(moved_entity) = self
             .store
@@ -2076,6 +2080,9 @@ impl<'a> McpServer<'a> {
         // wins: the reference searches only that project even when `search_all_projects`
         // is also set.
         let routed = !self.constrained && (params.project.is_some() || params.project_id.is_some());
+        // `search_all_projects` on a constrained server still takes the merged-page shape
+        // (so the labels match the reference), but the merge is narrowed to the pinned
+        // project below.
         let spans_projects = !routed
             && (params.search_all_projects.unwrap_or(false)
                 || params
@@ -2161,33 +2168,44 @@ impl<'a> McpServer<'a> {
             .min(u64::from(u32::MAX)) as u32;
         let per_project_page_size = page.saturating_mul(page_size);
         let all_projects = self.store.projects().await?;
-        // Upstream 0.24.0 (#1558): `projects` narrows the search to a chosen subset, by
-        // name or external id. An unknown name is an error, not a silently narrower
-        // search — a typo would otherwise read as "that project has nothing".
-        let projects: Vec<crate::storage::records::ProjectRow> = match &params.projects {
-            Some(wanted) if !wanted.is_empty() => {
-                let mut selected = Vec::with_capacity(wanted.len());
-                for name in wanted {
-                    let found = all_projects
-                        .iter()
-                        .find(|project| project.name == *name || project.external_id == *name);
-                    let Some(found) = found else {
-                        return Err(Error::InvalidArgument {
-                            message: format!(
-                                "unknown project '{name}'. Known projects: {}",
-                                all_projects
-                                    .iter()
-                                    .map(|project| project.name.as_str())
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            ),
-                        });
-                    };
-                    selected.push(found.clone());
+        let projects: Vec<crate::storage::records::ProjectRow> = if self.constrained {
+            // Single-project mode: the fan-out shape is kept for labels/paging, but only
+            // the pinned project may contribute rows.
+            all_projects
+                .iter()
+                .filter(|project| project.id == self.project_id)
+                .cloned()
+                .collect()
+        } else {
+            // Upstream 0.24.0 (#1558): `projects` narrows the search to a chosen subset,
+            // by name or external id. An unknown name is an error, not a silently
+            // narrower search — a typo would otherwise read as "that project has
+            // nothing".
+            match &params.projects {
+                Some(wanted) if !wanted.is_empty() => {
+                    let mut selected = Vec::with_capacity(wanted.len());
+                    for name in wanted {
+                        let found = all_projects
+                            .iter()
+                            .find(|project| project.name == *name || project.external_id == *name);
+                        let Some(found) = found else {
+                            return Err(Error::InvalidArgument {
+                                message: format!(
+                                    "unknown project '{name}'. Known projects: {}",
+                                    all_projects
+                                        .iter()
+                                        .map(|project| project.name.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                ),
+                            });
+                        };
+                        selected.push(found.clone());
+                    }
+                    selected
                 }
-                selected
+                _ => all_projects,
             }
-            _ => all_projects,
         };
 
         let mut merged: Vec<Value> = Vec::new();
@@ -2929,10 +2947,17 @@ impl<'a> McpServer<'a> {
     ///
     /// The POSIX tools read the vault rather than the index: `cat` and `grep` exist to show
     /// a caller the file as it is, and a stale index would make them lie.
-    fn vault_notes(&self) -> Result<Vec<(String, String)>> {
+    /// Every markdown note under one project vault.
+    fn vault_notes_at(&self, vault: &std::path::Path) -> Result<Vec<(String, String)>> {
         let mut notes = Vec::new();
-        for (relative, path) in crate::indexing::document::markdown_files(&self.vault) {
-            let body = std::fs::read_to_string(&path)?;
+        for (relative, path) in crate::indexing::document::markdown_files(vault) {
+            let body = match std::fs::read_to_string(&path) {
+                Ok(body) => body,
+                Err(error) => {
+                    tracing::warn!(path = %path.display(), %error, "skipping unreadable note");
+                    continue;
+                }
+            };
             // The tools address the note body, so the frontmatter block is stripped the
             // same way the index does it.
             let body = crate::markdown::serialize::split_frontmatter(&body)
@@ -3059,7 +3084,7 @@ impl<'a> McpServer<'a> {
         } else {
             resolved.relative.clone()
         };
-        let absolute = self.vault.join(&file_path);
+        let absolute = std::path::PathBuf::from(&resolved.project.path).join(&file_path);
         let raw = std::fs::read_to_string(&absolute).map_err(|error| Error::InvalidArgument {
             message: if error.kind() == std::io::ErrorKind::NotFound {
                 format!("no such note: {file_path}")
@@ -3106,6 +3131,30 @@ impl<'a> McpServer<'a> {
         let pattern = required_str(params.pattern.as_deref(), "pattern")?.to_owned();
         let page_number = params.page.unwrap_or(1).max(1) as usize;
         let page_size = params.page_size.unwrap_or(100).max(1) as usize;
+        // A mount-qualified path routes to that project before the literal or semantic
+        // search runs.
+        let mut scope_path = params.path.clone();
+        let mut scope_vault = self.vault.clone();
+        let mut scope_project_id = self.project_id;
+        if let Some(path) = scope_path.clone() {
+            let resolved =
+                crate::application::posix::resolve_path(self.store, &self.project_name, &path)
+                    .await?;
+            scope_vault = std::path::PathBuf::from(&resolved.project.path);
+            let Some(row) = self
+                .store
+                .projects()
+                .await?
+                .into_iter()
+                .find(|row| row.name == resolved.project.name)
+            else {
+                return Err(Error::InvalidArgument {
+                    message: format!("project not found: {}", resolved.project.name),
+                });
+            };
+            scope_project_id = row.id;
+            scope_path = (!resolved.relative.is_empty()).then_some(resolved.relative);
+        }
         if params.semantic.unwrap_or(false) {
             let Some(provider) = self.provider.clone() else {
                 return Err(Error::InvalidArgument {
@@ -3122,7 +3171,7 @@ impl<'a> McpServer<'a> {
             };
             let page = search_hybrid(
                 self.store,
-                self.project_id,
+                scope_project_id,
                 &pattern,
                 &query_vector,
                 provider.model_name(),
@@ -3147,10 +3196,10 @@ impl<'a> McpServer<'a> {
                 .collect();
             return Ok(text_result(lines.join("\n")));
         }
-        let notes = self.vault_notes()?;
+        let notes = self.vault_notes_at(&scope_vault)?;
         // A `path` narrows the search the same way a shell path argument does: a file
         // matches exactly, a directory prefix matches everything under it.
-        let scoped: Vec<(String, String)> = match params.path.as_deref() {
+        let scoped: Vec<(String, String)> = match scope_path.as_deref() {
             None | Some("/") | Some("") => notes,
             Some(path) => {
                 let wanted = path
@@ -3198,7 +3247,12 @@ impl<'a> McpServer<'a> {
                 .collect();
             return Ok(text_result(lines.join("\n")));
         }
-        let notes = self.vault_notes()?;
+        // A leading mount name lists that project's vault.
+        let resolved =
+            crate::application::posix::resolve_path(self.store, &self.project_name, path).await?;
+        let vault = std::path::PathBuf::from(&resolved.project.path);
+        let trimmed = resolved.relative.as_str();
+        let notes = self.vault_notes_at(&vault)?;
         let entries = crate::application::posix::ls(&notes, trimmed);
         if entries.is_empty() {
             return Ok(text_result(format!("No files in '{trimmed}'.")));
@@ -3238,9 +3292,30 @@ impl<'a> McpServer<'a> {
             )?);
         }
         let fields = params.fields.clone().unwrap_or_default();
+        // A mount-qualified path routes the metadata scan to that project.
+        let mut scope = params.path.clone();
+        let mut project_id = self.project_id;
+        if let Some(path) = scope.clone() {
+            let resolved =
+                crate::application::posix::resolve_path(self.store, &self.project_name, &path)
+                    .await?;
+            let Some(row) = self
+                .store
+                .projects()
+                .await?
+                .into_iter()
+                .find(|row| row.name == resolved.project.name)
+            else {
+                return Err(Error::InvalidArgument {
+                    message: format!("project not found: {}", resolved.project.name),
+                });
+            };
+            project_id = row.id;
+            scope = (!resolved.relative.is_empty()).then_some(resolved.relative);
+        }
         // Metadata comes from the index: `find` filters on frontmatter, which is exactly
         // what the index stores.
-        let rows = self.store.entities_with_metadata(self.project_id).await?;
+        let rows = self.store.entities_with_metadata(project_id).await?;
         let notes: Vec<crate::application::posix::FindNote<'_>> = rows
             .iter()
             .map(|row| crate::application::posix::FindNote {
@@ -3249,7 +3324,7 @@ impl<'a> McpServer<'a> {
                 metadata: row.metadata.clone(),
             })
             .collect();
-        let scope = params.path.as_deref().unwrap_or("");
+        let scope = scope.as_deref().unwrap_or("");
         let scoped: Vec<crate::application::posix::FindNote<'_>> = notes
             .into_iter()
             .filter(|note| {
@@ -3384,7 +3459,7 @@ impl<'a> McpServer<'a> {
                 message: "path is required".to_owned(),
             })?
             .to_owned();
-        let relative = self.notes().resolve(&raw_path).await?;
+        let relative = self.notes().resolve_any(&raw_path).await?;
         let bytes = std::fs::read(self.vault.join(&relative))?;
         let content_type = guess_content_type(&relative);
 
@@ -3591,9 +3666,11 @@ impl<'a> McpServer<'a> {
         let already_exists = self.store.project_by_permalink(&permalink).await?.is_some();
         let path = std::path::PathBuf::from(project_path);
         std::fs::create_dir_all(&path)?;
+        let path = path.canonicalize()?;
+        let project_path = path.to_string_lossy().into_owned();
         let project_id = self
             .store
-            .upsert_project(project_name, &permalink, project_path)
+            .upsert_project(project_name, &permalink, &project_path)
             .await?;
         let mut service = IndexService::new(
             self.store,
@@ -3712,15 +3789,6 @@ impl<'a> McpServer<'a> {
             &self.vault,
             IndexOptions::new(&self.permalink).with_config(&self.config),
         )
-    }
-
-    /// Reference `format_on_save`: format a just-written note without failing the write
-    /// when the external formatter errors.
-    fn format_saved(&self, file_path: &str) {
-        let path = self.vault.join(file_path);
-        if let Err(error) = crate::application::format::format_on_save(&self.config, &path) {
-            tracing::warn!(%error, path = %file_path, "format_on_save failed");
-        }
     }
 
     /// Whether the connected client identified itself as OpenAI's MCP client.

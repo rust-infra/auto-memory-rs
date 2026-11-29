@@ -353,3 +353,21 @@ fn wiki_all_rebuilds_every_registered_project() {
     assert!(oracle_vault.join("index.md").is_file());
     assert!(beta_vault.join("index.md").is_file());
 }
+
+#[test]
+fn okf_export_handles_a_note_filename_with_spaces() {
+    let (dir, vault, index) = seeded_project("okf-spaces");
+    fs::write(
+        vault.join("my note.md"),
+        "---\ntitle: My Note\ntype: note\n---\n\n# My Note\n",
+    )
+    .expect("note");
+    let (ok, _stdout, stderr) = run(&index, &["reindex"]);
+    assert!(ok, "reindex failed: {stderr}");
+    let destination = dir.join("bundle-spaces");
+    let (ok, _stdout, stderr) = run(&index, &["okf", "export", &destination.to_string_lossy()]);
+    assert!(ok, "okf export failed: {stderr}");
+    assert!(destination.join("my note.md").is_file());
+    let index_page = fs::read_to_string(destination.join("index.md")).expect("index");
+    assert!(index_page.contains("<my note.md>"), "{index_page}");
+}

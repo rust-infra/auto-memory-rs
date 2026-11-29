@@ -193,3 +193,29 @@ fn a_search_by_chinese_text_returns_the_permalink_to_read_it_with() {
     let note = payload(frame_of(&output.frames, 2));
     assert_eq!(note["title"], json!("中文测试文档"), "{note}");
 }
+
+#[test]
+fn a_query_with_a_repeated_bigram_matches_its_run() {
+    let dir = Scratch::new("cjk-repeated");
+    let vault = dir.join("vault");
+    copy_dir(&fixtures_vault(), &vault);
+    std::fs::write(
+        vault.join("notes/repeated.md"),
+        "---\ntitle: Repeated\ntype: note\n---\n\n哈哈哈哈很开心\n",
+    )
+    .expect("note");
+    let requests = vec![
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+               "params": {"protocolVersion": "2024-11-05", "capabilities": {}}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+               "params": {"name": "search_notes",
+                          "arguments": {"query": "哈哈哈", "output_format": "json",
+                                        "page_size": 20}}}),
+    ];
+    let output = Session::new(&vault, dir.join("memory.db")).run(&requests);
+    let page = payload(frame_of(&output.frames, 2));
+    assert!(
+        titles(page).contains(&"Repeated".to_owned()),
+        "the repeated bigram phrase must match: {page}"
+    );
+}

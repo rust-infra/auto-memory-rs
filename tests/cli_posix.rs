@@ -7,6 +7,7 @@
 
 mod common;
 
+use std::fs;
 use std::process::Command;
 
 use common::{Scratch, copy_dir, fixtures_vault};
@@ -310,4 +311,104 @@ fn grep_semantic_uses_the_embedding_runtime() {
     );
     assert!(ok, "semantic grep failed: {stderr}");
     assert!(stdout.contains(".md: "), "{stdout}");
+}
+
+#[test]
+fn cat_ls_and_grep_resolve_project_mounts() {
+    let dir = Scratch::new("cli-mounts");
+    let index = dir.join("memory.db");
+    for (name, body) in [
+        ("alpha", "# Alpha\n\nalpha-only text\n"),
+        ("beta", "# Beta\n\nbeta-only text\n"),
+    ] {
+        let vault = dir.join(format!("{name}-vault"));
+        fs::create_dir_all(vault.join("notes")).expect("vault");
+        fs::write(vault.join("notes/note.md"), body).expect("note");
+        let output = Command::new(env!("CARGO_BIN_EXE_auto-memory"))
+            .args(["project", "add", name])
+            .arg(&vault)
+            .arg("--index")
+            .arg(&index)
+            .output()
+            .expect("project add");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let cat = Command::new(env!("CARGO_BIN_EXE_auto-memory"))
+        .args([
+            "cat",
+            "/beta/notes/note.md",
+            "--project",
+            "alpha",
+            "--index",
+        ])
+        .arg(&index)
+        .output()
+        .expect("cat");
+    assert!(
+        cat.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cat.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&cat.stdout).contains("beta-only text"),
+        "{}",
+        String::from_utf8_lossy(&cat.stdout)
+    );
+
+    let ls = Command::new(env!("CARGO_BIN_EXE_auto-memory"))
+        .args(["ls", "/beta", "--project", "alpha", "--index"])
+        .arg(&index)
+        .output()
+        .expect("ls");
+    assert!(
+        ls.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ls.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&ls.stdout).contains("notes"),
+        "{}",
+        String::from_utf8_lossy(&ls.stdout)
+    );
+}
+
+#[test]
+fn grep_skips_unreadable_notes_instead_of_aborting() {
+    let (ok, stdout, stderr) = {
+        let dir = Scratch::new("cli-unreadable");
+        let vault = dir.join("vault");
+        copy_dir(&fixtures_vault(), &vault);
+        let index = dir.join("memory.db");
+        fs::write(vault.join("notes/binary.md"), [0xff, 0xfe, 0x00]).expect("binary note");
+        let add = Command::new(env!("CARGO_BIN_EXE_auto-memory"))
+            .args(["project", "add", "oracle"])
+            .arg(&vault)
+            .arg("--index")
+            .arg(&index)
+            .output()
+            .expect("project add");
+        assert!(
+            add.status.success(),
+            "{}",
+            String::from_utf8_lossy(&add.stderr)
+        );
+        let output = Command::new(env!("CARGO_BIN_EXE_auto-memory"))
+            .args(["grep", "rust", "--index"])
+            .arg(&index)
+            .args(["--project", "oracle"])
+            .output()
+            .expect("grep");
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    assert!(ok, "grep must not abort on one unreadable note: {stderr}");
+    assert!(stdout.contains("rust"), "{stdout}");
 }

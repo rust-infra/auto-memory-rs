@@ -68,9 +68,9 @@ fn run(
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    // The session is pinned to the first project so it can start; the cross-project paths
-    // reach the other one through the shared index.
-    Session::new(alpha, &index).run(&requests).frames
+    // Cross-project search needs an unconstrained session; the default scope still comes
+    // from the registered alpha vault.
+    Session::unconstrained(alpha, &index).run(&requests).frames
 }
 
 #[test]
@@ -390,4 +390,64 @@ fn an_unknown_per_call_project_is_an_error() {
         .unwrap_or_default();
     assert!(error.contains("unknown project 'gamma'"), "{error}");
     assert!(error.contains("beta"), "{error}");
+}
+
+#[test]
+fn a_constrained_session_does_not_fan_out_for_search_all_projects() {
+    let (dir, alpha, beta) = two_projects("projects-constrained-search");
+    let index = register(&dir, &alpha, &beta);
+    let requests = vec![
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+               "params": {"protocolVersion": "2024-11-05", "capabilities": {}}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+               "params": {"name": "search_notes",
+                          "arguments": {"query": "shared", "search_all_projects": true,
+                                        "output_format": "json", "page_size": 50}}}),
+    ];
+    let output = Session::new(&alpha, &index).run(&requests);
+    let page = payload(frame_of(&output.frames, 2));
+    assert_eq!(page["total"], 1, "{page}");
+    assert_eq!(page["results"][0]["title"], "Alpha Note", "{page}");
+}
+
+#[test]
+fn mcp_cat_resolves_a_mount_qualified_path() {
+    let (dir, alpha, beta) = two_projects("projects-mount-cat");
+    let index = register(&dir, &alpha, &beta);
+    let requests = vec![
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+               "params": {"protocolVersion": "2024-11-05", "capabilities": {}}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+               "params": {"name": "cat",
+                          "arguments": {"path": "/beta/note.md"}}}),
+    ];
+    let output = Session::unconstrained(&alpha, &index).run(&requests);
+    let text = common::text_payload(frame_of(&output.frames, 2));
+    assert!(
+        text.contains("Beta Note"),
+        "cat must read the beta mount: {text}"
+    );
+}
+
+#[test]
+fn mcp_grep_and_find_honor_a_project_mount() {
+    let (dir, alpha, beta) = two_projects("projects-mount-read");
+    let index = register(&dir, &alpha, &beta);
+    let requests = vec![
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+               "params": {"protocolVersion": "2024-11-05", "capabilities": {}}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+               "params": {"name": "grep",
+                          "arguments": {"pattern": "shared", "path": "/beta"}}}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+               "params": {"name": "find",
+                          "arguments": {"path": "/beta", "name": "*.md"}}}),
+    ];
+    let output = Session::unconstrained(&alpha, &index).run(&requests);
+    let grep = common::text_payload(frame_of(&output.frames, 2));
+    assert!(grep.contains("Beta mentions shared"), "{grep}");
+    assert!(!grep.contains("Alpha mentions"), "{grep}");
+    let find = common::text_payload(frame_of(&output.frames, 3));
+    assert!(find.contains("Beta Note"), "{find}");
+    assert!(!find.contains("Alpha Note"), "{find}");
 }

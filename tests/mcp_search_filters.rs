@@ -37,6 +37,37 @@ fn search(mut arguments: Value) -> Value {
     serde_json::from_str(&text).expect("payload")
 }
 
+/// Like [`search`], but with no `--project`: `search_all_projects` may fan out.
+fn search_unconstrained(mut arguments: Value) -> Value {
+    arguments["output_format"] = json!("json");
+    let dir = Scratch::new("session-unconstrained");
+    let vault = dir.join("vault");
+    copy_dir_with_mtimes(&fixtures_vault(), &vault);
+    let index = dir.join("memory.db");
+    let added = std::process::Command::new(env!("CARGO_BIN_EXE_auto-memory"))
+        .args(["project", "add", "oracle"])
+        .arg(&vault)
+        .arg("--index")
+        .arg(&index)
+        .output()
+        .expect("project add");
+    assert!(
+        added.status.success(),
+        "project add failed: {}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    let requests = vec![
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+               "params": {"protocolVersion": "2024-11-05", "capabilities": {}}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+               "params": {"name": "search_notes", "arguments": arguments}}),
+    ];
+    let SessionOutput { frames, .. } = Session::unconstrained(&vault, &index).run(&requests);
+    let text = text_payload(frame_of(&frames, 2));
+    serde_json::from_str(&text).expect("payload")
+}
+
 /// Compare our rows with a captured reference query on the fields that are stable.
 ///
 /// Rows are compared as a set of `(permalink, score)` pairs: two rows can share a score
@@ -276,7 +307,7 @@ fn relation_rows_name_both_endpoints_and_the_owning_project() {
 
 #[test]
 fn an_all_projects_page_attributes_every_row() {
-    let payload = search(json!({"query": "rust", "search_all_projects": true}));
+    let payload = search_unconstrained(json!({"query": "rust", "search_all_projects": true}));
     let rows = payload["results"].as_array().expect("results");
     assert!(!rows.is_empty(), "{payload}");
     for row in rows {

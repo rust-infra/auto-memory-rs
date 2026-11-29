@@ -1566,6 +1566,7 @@ async fn resolve_project_target(
     if !vault.is_dir() {
         return Err(format!("vault directory not found: {}", vault.display()));
     }
+    let vault = vault.canonicalize().unwrap_or(vault);
     Ok((name, permalink, vault))
 }
 
@@ -2497,6 +2498,18 @@ async fn project_add_command(args: ProjectAddArgs) -> ExitCode {
         default,
         json,
     } = args;
+    // Store an absolute, symlink-resolved path. A relative path registered from one
+    // working directory would make later commands (and `remove --delete-notes`) resolve
+    // against a different directory.
+    let path = match path.canonicalize() {
+        Ok(path) => path,
+        Err(error) => {
+            return usage(&format!(
+                "project path is not a directory: {} ({error})",
+                path.display()
+            ));
+        }
+    };
     if !path.is_dir() {
         return usage(&format!(
             "project path is not a directory: {}",
@@ -2834,7 +2847,25 @@ async fn project_remove_command(args: ProjectRemoveArgs) -> ExitCode {
         _ => generate_permalink(&identifier),
     };
     let project_path = match store.project_by_permalink(&permalink).await {
-        Ok(Some(row)) => Some(PathBuf::from(row.path)),
+        Ok(Some(row)) => {
+            let path = PathBuf::from(row.path);
+            if delete_notes {
+                // The caller asked to delete a directory recursively. A legacy relative
+                // path would resolve against this process's cwd and could name an
+                // unrelated same-named directory.
+                if !path.is_absolute() {
+                    eprintln!(
+                        "refusing to delete the relative vault path {}; re-register the \
+                         project with an absolute path first",
+                        path.display()
+                    );
+                    return ExitCode::FAILURE;
+                }
+                Some(path.canonicalize().unwrap_or(path))
+            } else {
+                Some(path)
+            }
+        }
         Ok(None) => None,
         Err(error) => {
             eprintln!("failed to read project: {error}");
@@ -3562,6 +3593,16 @@ async fn reindex_command(args: ReindexArgs) -> ExitCode {
     let mut single_embedding = None;
 
     for (name, permalink, vault) in targets {
+        // An absent vault (unmounted, moved, typo) must never read as "every note was
+        // deleted": reconcile would prune the whole project.
+        if !vault.is_dir() {
+            eprintln!(
+                "vault for project {name} is not a directory: {}; refusing to scan and \
+                 leaving the index unchanged",
+                vault.display()
+            );
+            return ExitCode::FAILURE;
+        }
         let project_id = match store
             .upsert_project(&name, &permalink, &vault.to_string_lossy())
             .await
@@ -4293,7 +4334,10 @@ async fn posix_target(
         },
     };
     let name = wanted.unwrap_or_default();
-    let Some(row) = projects.iter().find(|row| row.name == name) else {
+    let Some(row) = projects
+        .iter()
+        .find(|row| row.name == name || row.permalink == name)
+    else {
         return Err(format!("project not found: {name}"));
     };
     let vault = PathBuf::from(&row.path);
@@ -4304,8 +4348,15 @@ async fn posix_target(
 fn vault_notes(vault: &Path) -> std::result::Result<Vec<(String, String)>, String> {
     let mut notes = Vec::new();
     for (relative, path) in auto_memory::indexing::document::markdown_files(vault) {
-        let raw = std::fs::read_to_string(&path)
-            .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(error) => {
+                // One unreadable or non-UTF-8 note must not hide every other note from
+                // the read-only verbs.
+                eprintln!("skipping {}: {error}", path.display());
+                continue;
+            }
+        };
         let body = auto_memory::markdown::serialize::split_frontmatter(&raw)
             .ok()
             .flatten()
@@ -4333,7 +4384,7 @@ async fn cat_command(args: CatArgs) -> ExitCode {
     let Some(path) = identifier.or(path) else {
         return usage("cat requires a note identifier");
     };
-    let (store, project, vault) = match posix_target(posix.index, posix.project).await {
+    let (store, project, _vault) = match posix_target(posix.index, posix.project).await {
         Ok(target) => target,
         Err(message) => return usage(&message),
     };
@@ -4347,7 +4398,7 @@ async fn cat_command(args: CatArgs) -> ExitCode {
     } else {
         resolved.relative.clone()
     };
-    let absolute = vault.join(&file_path);
+    let absolute = PathBuf::from(&resolved.project.path).join(&file_path);
     let Ok(raw) = std::fs::read_to_string(&absolute) else {
         return usage(&format!("no such note: {file_path}"));
     };
@@ -4412,10 +4463,24 @@ async fn grep_command(args: GrepArgs) -> ExitCode {
     if page == 0 || page_size == 0 {
         return usage("page and page-size must be >= 1");
     }
-    let (store, project_name, vault) = match posix_target(posix.index, posix.project).await {
+    let (store, project_name, mut vault) = match posix_target(posix.index, posix.project).await {
         Ok(target) => target,
         Err(message) => return usage(&message),
     };
+    // A mount-qualified path routes to that project's vault and relative scope.
+    let mut path = path;
+    let mut scope_project = project_name.clone();
+    if let Some(scope) = path.as_deref() {
+        let resolved =
+            match auto_memory::application::posix::resolve_path(&store, &project_name, scope).await
+            {
+                Ok(resolved) => resolved,
+                Err(error) => return usage(&error.to_string()),
+            };
+        vault = PathBuf::from(&resolved.project.path);
+        scope_project = resolved.project.name.clone();
+        path = (!resolved.relative.is_empty()).then_some(resolved.relative);
+    }
     if semantic {
         let provider = match embedding_provider(&embed) {
             Ok(provider) => provider,
@@ -4426,8 +4491,8 @@ async fn grep_command(args: GrepArgs) -> ExitCode {
             Err(error) => return usage(&error.to_string()),
         })
         .into_iter()
-        .find(|row| row.name == project_name) else {
-            return usage(&format!("project not found: {project_name}"));
+        .find(|row| row.name == scope_project) else {
+            return usage(&format!("project not found: {scope_project}"));
         };
         let query_vector = match provider.embed_query(&pattern) {
             Ok(vector) => vector,
@@ -4510,7 +4575,7 @@ async fn ls_command(args: LsArgs) -> ExitCode {
         return usage("page and page-size must be >= 1");
     }
     let start = (page - 1).saturating_mul(page_size);
-    let (store, _project, vault) = match posix_target(posix.index, posix.project).await {
+    let (store, project, _vault) = match posix_target(posix.index, posix.project).await {
         Ok(target) => target,
         Err(message) => return usage(&message),
     };
@@ -4528,13 +4593,25 @@ async fn ls_command(args: LsArgs) -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
+    // A leading mount name (`ls /beta/notes`) lists that project, not the default one.
+    let resolved =
+        match auto_memory::application::posix::resolve_path(&store, &project, &path).await {
+            Ok(resolved) => resolved,
+            Err(error) => return usage(&error.to_string()),
+        };
+    let vault = PathBuf::from(&resolved.project.path);
+    let trimmed = resolved.relative.as_str();
     let notes = match vault_notes(&vault) {
         Ok(notes) => notes,
         Err(message) => return usage(&message),
     };
     if tree {
         // `--tree` is the recursive spelling: every path under the prefix, indented.
-        let prefix = format!("{trimmed}/");
+        let prefix = if trimmed.is_empty() {
+            String::new()
+        } else {
+            format!("{trimmed}/")
+        };
         let mut paths: Vec<&String> = notes
             .iter()
             .map(|(file_path, _)| file_path)
@@ -4581,13 +4658,24 @@ async fn find_command(args: FindArgs) -> ExitCode {
         Ok(target) => target,
         Err(message) => return usage(&message),
     };
+    let mut path = path;
+    let mut scope_project = project.clone();
+    if let Some(scope) = path.as_deref() {
+        let resolved =
+            match auto_memory::application::posix::resolve_path(&store, &project, scope).await {
+                Ok(resolved) => resolved,
+                Err(error) => return usage(&error.to_string()),
+            };
+        scope_project = resolved.project.name.clone();
+        path = (!resolved.relative.is_empty()).then_some(resolved.relative);
+    }
     let Some(row) = (match store.projects().await {
         Ok(rows) => rows,
         Err(error) => return usage(&error.to_string()),
     })
     .into_iter()
-    .find(|row| row.name == project) else {
-        return usage(&format!("project not found: {project}"));
+    .find(|row| row.name == scope_project) else {
+        return usage(&format!("project not found: {scope_project}"));
     };
     let mut predicates = Vec::new();
     for expression in predicate.iter().chain(meta.iter()) {
@@ -5520,6 +5608,13 @@ async fn project_index_command(args: ProjectIndexArgs) -> ExitCode {
         return usage(&format!("project not found: {name}"));
     };
     let vault = PathBuf::from(&row.path);
+    if !vault.is_dir() {
+        return usage(&format!(
+            "vault for project {name} is not a directory: {}; refusing to scan and leaving \
+             the index unchanged",
+            vault.display()
+        ));
+    }
     let behavior = user.values().cloned().unwrap_or_default();
     let options = IndexOptions::new(&row.permalink).with_config(&behavior);
     let mut service = IndexService::new(&mut store, row.id, &vault, options);
@@ -5568,6 +5663,12 @@ async fn prune_command(args: PruneArgs) -> ExitCode {
     .find(|row| row.name == project_name) else {
         return usage(&format!("project not found: {project_name}"));
     };
+    if !vault.is_dir() {
+        return usage(&format!(
+            "vault for project {project_name} is not a directory: {}; refusing to prune",
+            vault.display()
+        ));
+    }
     // The set of files the vault still holds, honouring the current ignore rules.
     let present: std::collections::HashSet<String> =
         auto_memory::indexing::document::markdown_files_honouring_ignore(&vault)
@@ -6485,10 +6586,21 @@ async fn import_document_command(args: ImportDocumentArgs) -> ExitCode {
             absolute.display()
         ));
     }
-    let source_relative = absolute
-        .strip_prefix(&vault)
-        .map(|relative| relative.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_else(|_| path.to_string_lossy().into_owned());
+    // The sidecar is indexed under a project-relative path, so the source must live in
+    // the vault too. An external absolute path would write and index a note outside the
+    // project that the next reconcile then deletes.
+    let source_relative = match absolute.strip_prefix(&vault) {
+        Ok(relative) if !relative.as_os_str().is_empty() => {
+            relative.to_string_lossy().replace('\\', "/")
+        }
+        _ => {
+            return usage(&format!(
+                "document must be inside the project vault ({}): {}",
+                vault.display(),
+                absolute.display()
+            ));
+        }
+    };
     let Some(format) = auto_memory::application::ingest::DocumentFormat::of(&absolute) else {
         return usage(&format!(
             "unsupported document type: {source_relative}. Supported: csv, tsv, txt, log, \

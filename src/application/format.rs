@@ -1,5 +1,6 @@
 //! Reference `format_on_save`: run the configured formatter over one saved file.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::config::Config;
@@ -11,7 +12,23 @@ use crate::error::{Error, Result};
 /// is the reference contract: `{file}` is replaced with a shell-quoted path, and a
 /// command without it gets the path appended.
 pub fn format_on_save(config: &Config, path: &Path) -> Result<()> {
-    if !config.format_on_save {
+    format_file(
+        path,
+        config.format_on_save,
+        config.formatter_command.as_deref(),
+        &config.formatters,
+    )
+}
+
+/// [`format_on_save`] over the pieces an indexer carries, so note writes can format
+/// before they reindex.
+pub fn format_file(
+    path: &Path,
+    enabled: bool,
+    default: Option<&str>,
+    formatters: &BTreeMap<String, String>,
+) -> Result<()> {
+    if !enabled {
         return Ok(());
     }
     let extension = path
@@ -20,8 +37,9 @@ pub fn format_on_save(config: &Config, path: &Path) -> Result<()> {
         .map(str::to_ascii_lowercase);
     let formatter = extension
         .as_deref()
-        .and_then(|extension| config.formatters.get(extension))
-        .or(config.formatter_command.as_ref());
+        .and_then(|extension| formatters.get(extension))
+        .map(String::as_str)
+        .or(default);
     let Some(formatter) = formatter else {
         return Ok(());
     };

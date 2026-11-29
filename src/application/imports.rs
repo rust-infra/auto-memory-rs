@@ -85,6 +85,7 @@ pub async fn import_chatgpt(
     let mut notes = note_service(store, project);
     let mut conversations_imported = 0;
     let mut messages_imported = 0;
+    let mut used_paths = HashSet::new();
     for conversation in conversations {
         let chat = conversation
             .as_object()
@@ -99,9 +100,14 @@ pub async fn import_chatgpt(
                 })?;
         let (created_at, modified_at) = chatgpt_timestamps(chat);
         let date_prefix = unix_local(created_at).format("%Y%m%d").to_string();
-        let relative_path = join_import_path(
-            folder,
-            &format!("{date_prefix}-{}.md", clean_filename(title)),
+        let conversation_id = chat.get("id").and_then(Value::as_str).unwrap_or_default();
+        let relative_path = unique_import_path(
+            join_import_path(
+                folder,
+                &format!("{date_prefix}-{}.md", clean_filename(title)),
+            ),
+            conversation_id,
+            &mut used_paths,
         );
         let body = with_title_frontmatter(title, &chatgpt_markdown(chat, title));
         let metadata = chat_metadata(created_at, modified_at);
@@ -134,6 +140,7 @@ pub async fn import_claude(
     let mut notes = note_service(store, project);
     let mut conversations_imported = 0;
     let mut messages_imported = 0;
+    let mut used_paths = HashSet::new();
     for conversation in conversations {
         let chat = conversation
             .as_object()
@@ -162,9 +169,18 @@ pub async fn import_claude(
             .and_then(Value::as_str)
             .unwrap_or(created_at);
         let date_prefix = iso_date_prefix(created_at)?;
-        let relative_path = join_import_path(
-            folder,
-            &format!("{date_prefix}-{}.md", clean_filename(&name)),
+        let conversation_id = chat
+            .get("uuid")
+            .and_then(Value::as_str)
+            .or_else(|| chat.get("id").and_then(Value::as_str))
+            .unwrap_or_default();
+        let relative_path = unique_import_path(
+            join_import_path(
+                folder,
+                &format!("{date_prefix}-{}.md", clean_filename(&name)),
+            ),
+            conversation_id,
+            &mut used_paths,
         );
         let messages = chat
             .get("chat_messages")
@@ -334,17 +350,23 @@ pub async fn import_claude_projects(
         {
             let title = format!("Prompt Template: {name}");
             let body = with_title_frontmatter(&title, &format!("# {title}\n\n{prompt}"));
+            let mut pairs = vec![
+                ("project_name".to_owned(), name.to_owned()),
+                ("project_uuid".to_owned(), project_uuid.to_owned()),
+            ];
+            // An export without a timestamp must not write `created: ''`: the index
+            // parser rejects that and poisons every later reindex of the project.
+            if !created_at.is_empty() {
+                pairs.push(("created".to_owned(), created_at.to_owned()));
+            }
+            if !updated_at.is_empty() {
+                pairs.push(("modified".to_owned(), updated_at.to_owned()));
+            }
             let metadata = NoteMetadata::from_pairs(
-                vec![
-                    "created".to_owned(),
-                    "modified".to_owned(),
-                    "project_name".to_owned(),
-                    "project_uuid".to_owned(),
-                ]
-                .into_iter()
-                .zip([created_at, updated_at, name, project_uuid])
-                .map(|(key, value)| (key, YamlValue::String(value.to_owned())))
-                .collect(),
+                pairs
+                    .into_iter()
+                    .map(|(key, value)| (key, YamlValue::String(value)))
+                    .collect(),
             );
             notes
                 .write_note_with_type(
@@ -378,18 +400,22 @@ pub async fn import_claude_projects(
                 .and_then(Value::as_str)
                 .unwrap_or(created_at);
             let body = with_title_frontmatter(filename, content);
+            let mut pairs = vec![
+                ("project_name".to_owned(), name.to_owned()),
+                ("project_uuid".to_owned(), project_uuid.to_owned()),
+                ("doc_uuid".to_owned(), doc_uuid.to_owned()),
+            ];
+            if !doc_created.is_empty() {
+                pairs.push(("created".to_owned(), doc_created.to_owned()));
+            }
+            if !updated_at.is_empty() {
+                pairs.push(("modified".to_owned(), updated_at.to_owned()));
+            }
             let metadata = NoteMetadata::from_pairs(
-                vec![
-                    "created".to_owned(),
-                    "modified".to_owned(),
-                    "project_name".to_owned(),
-                    "project_uuid".to_owned(),
-                    "doc_uuid".to_owned(),
-                ]
-                .into_iter()
-                .zip([doc_created, updated_at, name, project_uuid, doc_uuid])
-                .map(|(key, value)| (key, YamlValue::String(value.to_owned())))
-                .collect(),
+                pairs
+                    .into_iter()
+                    .map(|(key, value)| (key, YamlValue::String(value)))
+                    .collect(),
             );
             notes
                 .write_note_with_type(
@@ -434,6 +460,40 @@ fn join_import_path(folder: &str, file: &str) -> String {
         file.to_owned()
     } else {
         format!("{folder}/{file}")
+    }
+}
+
+/// Keep same-day, same-title conversations from overwriting each other.
+///
+/// The first conversation keeps the reference filename; a later collision gets the
+/// conversation's stable id (first eight characters), plus a counter if two ids share
+/// that prefix.
+fn unique_import_path(
+    mut path: String,
+    conversation_id: &str,
+    used: &mut HashSet<String>,
+) -> String {
+    if used.insert(path.clone()) {
+        return path;
+    }
+    let suffix: String = clean_filename(conversation_id).chars().take(8).collect();
+    let (stem, extension) = path
+        .rsplit_once('.')
+        .map_or((path.as_str(), "md"), |(stem, extension)| (stem, extension));
+    let stem = stem.to_owned();
+    let extension = extension.to_owned();
+    let mut attempt = 0usize;
+    loop {
+        let candidate = if attempt == 0 {
+            format!("{stem}-{suffix}.{extension}")
+        } else {
+            format!("{stem}-{suffix}-{attempt}.{extension}")
+        };
+        if used.insert(candidate.clone()) {
+            path = candidate;
+            return path;
+        }
+        attempt += 1;
     }
 }
 

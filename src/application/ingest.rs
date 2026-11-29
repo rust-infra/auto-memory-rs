@@ -340,24 +340,45 @@ pub fn build_sidecar(
         .unwrap_or(source_relative)
         .to_owned();
     let sidecar = format!("{source_relative}.md");
-    let mut frontmatter = String::from("---\n");
-    frontmatter.push_str(&format!("title: \"{title} (extracted text)\"\n"));
-    frontmatter.push_str(&format!("type: {}\n", extraction.format.sidecar_type()));
-    frontmatter.push_str("bm_parse_semantics: false\n");
-    frontmatter.push_str(&format!("source: {source_relative}\n"));
-    frontmatter.push_str(&format!("source_checksum: {source_checksum}\n"));
+    let mut frontmatter = serde_yaml_ng::Mapping::new();
+    let mut insert = |key: &str, value: serde_yaml_ng::Value| {
+        frontmatter.insert(serde_yaml_ng::Value::String(key.to_owned()), value);
+    };
+    insert(
+        "title",
+        serde_yaml_ng::Value::String(format!("{title} (extracted text)")),
+    );
+    insert(
+        "type",
+        serde_yaml_ng::Value::String(extraction.format.sidecar_type().to_owned()),
+    );
+    insert("bm_parse_semantics", serde_yaml_ng::Value::Bool(false));
+    insert(
+        "source",
+        serde_yaml_ng::Value::String(source_relative.to_owned()),
+    );
+    insert(
+        "source_checksum",
+        serde_yaml_ng::Value::String(source_checksum.to_owned()),
+    );
     // Upstream 0.24.0 (#1744): the sidecar is linked to the file it came from by a
     // `derived_from` relation, so the graph answers "what was extracted from this?".
     // The relation is authored in the body, which is where the parser reads relations
     // from; it survives even though the extracted text itself is graph-silent.
-    frontmatter.push_str(&format!("derived_from: {source_relative}\n"));
+    insert(
+        "derived_from",
+        serde_yaml_ng::Value::String(source_relative.to_owned()),
+    );
     if let Some(count) = extraction.line_count {
-        frontmatter.push_str(&format!("source_lines: {count}\n"));
+        insert("source_lines", serde_yaml_ng::Value::from(count));
     }
     if extraction.truncated {
-        frontmatter.push_str("extraction_truncated: true\n");
+        insert("extraction_truncated", serde_yaml_ng::Value::Bool(true));
     }
-    frontmatter.push_str("---\n\n");
+    let frontmatter = format!(
+        "---\n{}---\n\n",
+        crate::markdown::serialize::dump_yaml(&frontmatter)
+    );
 
     let mut body = String::new();
     // The relation line is authored text, not extracted text, so it belongs above the
@@ -397,29 +418,56 @@ pub fn build_run_note(
     run_id: &str,
 ) -> Sidecar {
     let file_path = format!("document-ingestion-runs/{run_id}.md");
-    let mut content = String::from("---\n");
-    content.push_str(&format!("title: \"Ingestion run {run_id}\"\n"));
-    content.push_str("type: document_ingestion_run\n");
-    content.push_str("bm_parse_semantics: false\n");
-    content.push_str(&format!("source: {source_relative}\n"));
-    content.push_str(&format!("source_checksum: {source_checksum}\n"));
-    content.push_str(&format!(
-        "format: {}\n",
-        match extraction.format {
-            DocumentFormat::Csv => "csv",
-            DocumentFormat::Text => "text",
-            DocumentFormat::Pdf => "pdf",
-            DocumentFormat::Word => "docx",
-            DocumentFormat::PowerPoint => "pptx",
-            DocumentFormat::Excel => "xlsx",
-        }
-    ));
-    content.push_str(&format!("extracted: {}\n", extraction.extracted));
-    content.push_str(&format!("truncated: {}\n", extraction.truncated));
+    let mut mapping = serde_yaml_ng::Mapping::new();
+    let mut insert = |key: &str, value: serde_yaml_ng::Value| {
+        mapping.insert(serde_yaml_ng::Value::String(key.to_owned()), value);
+    };
+    insert(
+        "title",
+        serde_yaml_ng::Value::String(format!("Ingestion run {run_id}")),
+    );
+    insert(
+        "type",
+        serde_yaml_ng::Value::String("document_ingestion_run".to_owned()),
+    );
+    insert("bm_parse_semantics", serde_yaml_ng::Value::Bool(false));
+    insert(
+        "source",
+        serde_yaml_ng::Value::String(source_relative.to_owned()),
+    );
+    insert(
+        "source_checksum",
+        serde_yaml_ng::Value::String(source_checksum.to_owned()),
+    );
+    insert(
+        "format",
+        serde_yaml_ng::Value::String(
+            match extraction.format {
+                DocumentFormat::Csv => "csv",
+                DocumentFormat::Text => "text",
+                DocumentFormat::Pdf => "pdf",
+                DocumentFormat::Word => "docx",
+                DocumentFormat::PowerPoint => "pptx",
+                DocumentFormat::Excel => "xlsx",
+            }
+            .to_owned(),
+        ),
+    );
+    insert(
+        "extracted",
+        serde_yaml_ng::Value::Bool(extraction.extracted),
+    );
+    insert(
+        "truncated",
+        serde_yaml_ng::Value::Bool(extraction.truncated),
+    );
     if let Some(count) = extraction.line_count {
-        content.push_str(&format!("source_lines: {count}\n"));
+        insert("source_lines", serde_yaml_ng::Value::from(count));
     }
-    content.push_str("---\n\n");
+    let mut content = format!(
+        "---\n{}---\n\n",
+        crate::markdown::serialize::dump_yaml(&mapping)
+    );
 
     content.push_str("# Ingestion run\n\n");
     content.push_str(&format!("- source: `{source_relative}`\n"));

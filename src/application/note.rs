@@ -408,6 +408,7 @@ impl<'a> NoteService<'a> {
         text.push_str(&crate::markdown::serialize::render(&frontmatter, &body));
 
         write_atomic(&absolute, &text)?;
+        self.format_saved(&absolute);
         self.reindex(&relative_path).await?;
         self.read_path(&relative_path).await
     }
@@ -483,20 +484,31 @@ impl<'a> NoteService<'a> {
                 if !matches!(error, Error::InvalidArgument { .. }) {
                     return Err(error);
                 }
-                // A guarded edit of a note that does not exist is a conflict, not an
-                // auto-create: the caller read a revision that is now gone.
-                if let Some(expected) = expected_checksum {
-                    return Err(Error::RevisionConflict {
-                        expected: expected.to_owned(),
-                        current: String::new(),
-                    });
+                let candidate = create_path_for(identifier)?;
+                // Reference path conflict detection is case-insensitive. A case-only
+                // spelling must edit the existing note, not auto-create a second path and
+                // then overwrite the original body through the write path's remap.
+                if let Some(row) = self
+                    .store
+                    .entity_by_file_path_ignoring_case(self.project_id, &candidate)
+                    .await?
+                {
+                    row.file_path
+                } else {
+                    // A guarded edit of a note that does not exist is a conflict, not an
+                    // auto-create: the caller read a revision that is now gone.
+                    if let Some(expected) = expected_checksum {
+                        return Err(Error::RevisionConflict {
+                            expected: expected.to_owned(),
+                            current: String::new(),
+                        });
+                    }
+                    let edited = apply_edit_operation("", operation, content, options)?;
+                    let document = self
+                        .write_note_with_type(&candidate, &edited, metadata, None, true)
+                        .await?;
+                    return Ok((document, true));
                 }
-                let relative_path = create_path_for(identifier)?;
-                let edited = apply_edit_operation("", operation, content, options)?;
-                let document = self
-                    .write_note_with_type(&relative_path, &edited, metadata, None, true)
-                    .await?;
-                return Ok((document, true));
             }
         };
         let absolute = self.root.join(&relative_path);
@@ -518,6 +530,7 @@ impl<'a> NoteService<'a> {
         let edited = apply_edit_operation(&current, operation, content, options)?;
         let merged = merge_metadata_into_markdown(&edited, metadata.as_pairs())?;
         write_atomic(&absolute, &merged)?;
+        self.format_saved(&absolute);
         self.reindex(&relative_path).await?;
         Ok((self.read_path(&relative_path).await?, false))
     }
@@ -542,6 +555,7 @@ impl<'a> NoteService<'a> {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::rename(&source, &target)?;
+        self.format_saved(&target);
 
         let index_options = self.options.clone();
         let mut service = IndexService::new(self.store, self.project_id, &self.root, index_options);
@@ -576,8 +590,27 @@ impl<'a> NoteService<'a> {
         Ok(relative_path)
     }
 
-    /// Resolve a permalink or relative path into a project-relative path.
+    /// Resolve a permalink or relative note path into a project-relative path.
+    ///
+    /// Note operations only accept markdown files: a caller must not be able to read or
+    /// rewrite `.git/config`, `.env`, or another non-note file through `read_note`,
+    /// `edit_note`, `move_note` or `delete_note`. `read_content` uses [`Self::resolve_any`]
+    /// when it genuinely wants an attachment.
     pub async fn resolve(&self, identifier: &str) -> Result<String> {
+        let path = self.resolve_any(identifier).await?;
+        if !path.to_ascii_lowercase().ends_with(".md") {
+            return Err(Error::InvalidArgument {
+                message: format!("note not found: {identifier}"),
+            });
+        }
+        Ok(path)
+    }
+
+    /// Resolve any project file (notes and attachments) by exact path or permalink.
+    ///
+    /// The exact-file fast path is what lets `read_content` open a non-Markdown
+    /// attachment; the note-level API narrows it with [`Self::resolve`].
+    pub async fn resolve_any(&self, identifier: &str) -> Result<String> {
         let trimmed = identifier
             .trim()
             .trim_start_matches("memory://")
@@ -652,6 +685,19 @@ impl<'a> NoteService<'a> {
         })
     }
 
+    /// Reference `format_on_save`, run before the write is reindexed so the index and the
+    /// returned checksum describe the file the caller will actually see.
+    fn format_saved(&self, absolute: &Path) {
+        if let Err(error) = crate::application::format::format_file(
+            absolute,
+            self.options.format_on_save,
+            self.options.formatter_command.as_deref(),
+            &self.options.formatters,
+        ) {
+            tracing::warn!(%error, path = %absolute.display(), "format_on_save failed");
+        }
+    }
+
     async fn reindex(&mut self, relative_path: &str) -> Result<()> {
         let options = self.options.clone();
         let mut service = IndexService::new(self.store, self.project_id, &self.root, options);
@@ -700,6 +746,13 @@ fn create_path_for(identifier: &str) -> Result<String> {
     } else {
         format!("{trimmed}.md")
     };
+    // Auto-create must not invent notes inside dot-directories (`.git/config` →
+    // `.git/config.md`) or from dotfile identifiers.
+    if path.split('/').any(|segment| segment.starts_with('.')) {
+        return Err(Error::InvalidArgument {
+            message: format!("invalid note path: {identifier}"),
+        });
+    }
     normalize_path(&path)
 }
 

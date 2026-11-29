@@ -227,10 +227,28 @@ pub fn is_locked(frontmatter: &serde_yaml_ng::Mapping) -> bool {
 /// index could be stale, and honoring a stale `locked: false` would defeat the lock.
 #[must_use]
 pub fn text_is_locked(content: &str) -> bool {
-    crate::markdown::serialize::split_frontmatter(content)
-        .ok()
-        .flatten()
-        .is_some_and(|(mapping, _)| is_locked(&mapping))
+    // The writer's splitter is deliberately exact (`---\n` at the start) so it never
+    // rewrites a file it did not understand. The lock check is the opposite: a CRLF
+    // file, a leading blank line, or a fence with trailing spaces still declares the
+    // lock, and missing it would defeat the read-only promise.
+    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+    let text = normalized.trim_start_matches('\u{feff}').trim_start();
+    let mut lines = text.lines();
+    if lines.next().map(str::trim) != Some("---") {
+        return false;
+    }
+    let mut yaml = String::new();
+    for line in lines {
+        if matches!(line.trim(), "---" | "...") {
+            return serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&yaml)
+                .ok()
+                .and_then(|value| value.as_mapping().cloned())
+                .is_some_and(|mapping| is_locked(&mapping));
+        }
+        yaml.push_str(line);
+        yaml.push('\n');
+    }
+    false
 }
 
 /// Coerce a normalized value to a string (lists join with `, `, like the reference).

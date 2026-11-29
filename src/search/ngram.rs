@@ -60,9 +60,9 @@ pub const SCRIPT_BOUNDARY: &str = "bm_script_boundary";
 
 /// Every unigram and bigram of `text`'s unsegmented runs, grouped per run.
 ///
-/// Duplicates are dropped within a run, but runs stay separate: the bigrams of one run
-/// must remain adjacent for the ordered phrase query, even when the same character
-/// appeared in an earlier run.
+/// Repeated grams are kept in occurrence order: the query side matches a run's bigrams
+/// as one ordered FTS5 phrase, so deduplicating `哈哈哈哈` to `哈 哈哈` would remove the
+/// adjacency that phrase needs.
 #[must_use]
 pub fn ngram_runs(text: &str) -> Vec<Vec<String>> {
     let mut runs = Vec::new();
@@ -71,17 +71,13 @@ pub fn ngram_runs(text: &str) -> Vec<Vec<String>> {
         if run.is_empty() {
             return;
         }
-        let mut seen = std::collections::BTreeSet::new();
         let mut grams = Vec::new();
         for window in 1..=2 {
             if run.len() < window {
                 continue;
             }
             for start in 0..=(run.len() - window) {
-                let gram: String = run[start..start + window].iter().collect();
-                if seen.insert(gram.clone()) {
-                    grams.push(gram);
-                }
+                grams.push(run[start..start + window].iter().collect());
             }
         }
         runs.push(grams);
@@ -232,11 +228,14 @@ mod tests {
     }
 
     #[test]
-    fn duplicates_are_dropped() {
-        // `哈哈` twice: 哈, 哈哈, 哈 — the repeated characters collapse.
+    fn repeated_grams_keep_their_positions() {
+        // `哈哈哈哈` twice: the repeated bigram must stay adjacent for ordered phrase
+        // matching (`哈哈哈` -> the phrase `"哈哈 哈哈"`).
         let grams = ngrams("哈哈哈哈");
-        assert_eq!(grams.iter().filter(|gram| *gram == "哈").count(), 1);
-        assert_eq!(grams.iter().filter(|gram| *gram == "哈哈").count(), 1);
+        assert!(
+            grams.iter().filter(|gram| *gram == "哈哈").count() >= 2,
+            "{grams:?}"
+        );
     }
 
     #[test]

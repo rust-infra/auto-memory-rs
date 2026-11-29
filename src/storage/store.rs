@@ -1573,6 +1573,7 @@ impl Store {
         let model = model.to_owned();
         let rows = rows.to_vec();
         let row_count = rows.len();
+        let scope = crate::storage::schema::vector_scope(project_id, &model);
         self.call(move |conn| {
             let now = timeframe::now_storage_timestamp();
             let tx = conn.transaction()?;
@@ -1649,27 +1650,29 @@ impl Store {
                 )?;
                 if let Some(entity_id) = entity_id {
                     tx.execute(
-                        "INSERT INTO search_vector_embeddings (rowid, embedding, source_hash)
-                         SELECT c.id, s.embedding, s.source_hash
+                        "INSERT INTO search_vector_embeddings
+                            (rowid, scope, embedding, source_hash)
+                         SELECT c.id, ?3, s.embedding, s.source_hash
                            FROM search_vector_chunks c
                            JOIN _incoming_vector_chunks s
                              ON s.entity_id = c.entity_id
                             AND s.row_key = c.row_key
                             AND s.chunk_key = c.chunk_key
                           WHERE c.project_id = ?1 AND c.entity_id = ?2",
-                        params![project_id, entity_id],
+                        params![project_id, entity_id, scope],
                     )?;
                 } else {
                     tx.execute(
-                        "INSERT INTO search_vector_embeddings (rowid, embedding, source_hash)
-                         SELECT c.id, s.embedding, s.source_hash
+                        "INSERT INTO search_vector_embeddings
+                            (rowid, scope, embedding, source_hash)
+                         SELECT c.id, ?2, s.embedding, s.source_hash
                            FROM search_vector_chunks c
                            JOIN _incoming_vector_chunks s
                              ON s.entity_id = c.entity_id
                             AND s.row_key = c.row_key
                             AND s.chunk_key = c.chunk_key
                           WHERE c.project_id = ?1",
-                        [project_id],
+                        params![project_id, scope],
                     )?;
                 }
                 tx.execute("DROP TABLE _incoming_vector_chunks", [])?;
@@ -1735,7 +1738,7 @@ impl Store {
                 "WITH vector_matches AS MATERIALIZED (
                      SELECT rowid, distance, source_hash
                        FROM search_vector_embeddings
-                      WHERE embedding MATCH ?1 AND k = ?2
+                      WHERE scope = ?1 AND embedding MATCH ?2 AND k = ?3
                  )
                  SELECT c.entity_id, c.chunk_key, c.row_key, c.chunk_text,
                         vector_matches.distance
@@ -1743,15 +1746,23 @@ impl Store {
                    JOIN search_vector_chunks c
                      ON c.id = vector_matches.rowid
                     AND c.source_hash = vector_matches.source_hash
-                  WHERE c.project_id = ?3
-                    AND c.vector_index = ?4
+                  WHERE c.project_id = ?4
+                    AND c.vector_index = ?5
                     AND c.embedding_status = 'ready'
-                    AND c.embedding_model = ?5
+                    AND c.embedding_model = ?6
                   ORDER BY vector_matches.distance ASC, c.entity_id ASC, c.chunk_key ASC
-                  LIMIT ?6",
+                  LIMIT ?7",
             )?;
             let rows = statement.query_map(
-                params![query, k, project_id, VECTOR_INDEX_NAME, model, k],
+                params![
+                    crate::storage::schema::vector_scope(project_id, &model),
+                    query,
+                    k,
+                    project_id,
+                    VECTOR_INDEX_NAME,
+                    model,
+                    k
+                ],
                 |row| {
                     let distance: f64 = row.get(4)?;
                     let similarity = (1.0 - (distance * distance) / 2.0).clamp(0.0, 1.0);

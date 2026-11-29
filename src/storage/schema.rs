@@ -12,7 +12,7 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::error::{Error, Result};
 
 /// Current schema version written to `index_metadata`.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// The pinned embedding dimension of the bundled model.
 pub const VECTOR_DIMENSIONS: usize = 384;
@@ -301,6 +301,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS uix_search_vector_chunks_entity_key
 
 -- Vectors keyed by the `search_vector_chunks` row id.
 CREATE VIRTUAL TABLE IF NOT EXISTS search_vector_embeddings USING vec0(
+    -- `project_id:embedding_model`, so KNN is partitioned per project and model. A
+    -- global KNN window would let another project's (or an older model's) vectors fill
+    -- the k nearest chunks and starve this project's results.
+    scope text partition key,
     -- L2-normalized 384-dimension vector of the chunk text.
     embedding float[384],
     -- Hash of the embedded text (matches `search_vector_chunks.source_hash`).
@@ -342,10 +346,11 @@ pub fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Convert the pre-v3 BLOB vector table into the sqlite-vec `vec0` virtual table.
+/// Upgrade the vector table to the scoped `vec0` shape.
 ///
-/// Existing vectors are copied byte-for-byte: sqlite-vec accepts the same
-/// little-endian `f32` encoding, so upgrading does not force a re-embedding.
+/// Pre-v3 indexes stored vectors as BLOBs; v3/v4 share the `vec0` table but v4 adds the
+/// `scope` partition key. Existing vectors are copied byte-for-byte: sqlite-vec accepts
+/// the same little-endian `f32` encoding, so upgrading does not force a re-embedding.
 fn upgrade_vector_storage(conn: &Connection) -> Result<()> {
     let sql: Option<String> = conn
         .query_row(
@@ -355,18 +360,27 @@ fn upgrade_vector_storage(conn: &Connection) -> Result<()> {
             |row| row.get(0),
         )
         .optional()?;
-    if sql.as_deref().is_none_or(|sql| sql.contains("USING vec0")) {
+    let Some(sql) = sql else {
+        return Ok(());
+    };
+    if sql.contains("USING vec0") && sql.contains("partition key") {
         return Ok(());
     }
-    let mut rows: Vec<(i64, Vec<u8>, String)> = Vec::new();
+    let was_blob = !sql.contains("USING vec0");
+    let mut rows: Vec<(i64, Vec<u8>, String, i64, String)> = Vec::new();
     {
-        let mut statement =
-            conn.prepare("SELECT rowid, embedding, source_hash FROM search_vector_embeddings")?;
+        let mut statement = conn.prepare(
+            "SELECT e.rowid, e.embedding, e.source_hash, c.project_id, c.embedding_model
+               FROM search_vector_embeddings e
+               JOIN search_vector_chunks c ON c.id = e.rowid",
+        )?;
         let mapped = statement.query_map([], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, Vec<u8>>(1)?,
                 row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
             ))
         })?;
         for row in mapped {
@@ -376,26 +390,40 @@ fn upgrade_vector_storage(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "DROP TABLE search_vector_embeddings;
          CREATE VIRTUAL TABLE search_vector_embeddings USING vec0(
+             scope text partition key,
              embedding float[384],
              +source_hash text
          );",
     )?;
     let mut insert = conn.prepare(
-        "INSERT INTO search_vector_embeddings (rowid, embedding, source_hash)
-         VALUES (?1, ?2, ?3)",
+        "INSERT INTO search_vector_embeddings (rowid, scope, embedding, source_hash)
+         VALUES (?1, ?2, ?3, ?4)",
     )?;
-    for (rowid, embedding, source_hash) in rows {
-        insert.execute(rusqlite::params![rowid, embedding, source_hash])?;
+    for (rowid, embedding, source_hash, project_id, model) in rows {
+        insert.execute(rusqlite::params![
+            rowid,
+            vector_scope(project_id, &model),
+            embedding,
+            source_hash
+        ])?;
     }
-    if let Err(error) = conn.execute(
-        "UPDATE search_vector_chunks
-            SET vector_index = 'sqlite-vec'
-          WHERE vector_index = 'blob'",
-        [],
-    ) {
+    if was_blob
+        && let Err(error) = conn.execute(
+            "UPDATE search_vector_chunks
+                SET vector_index = 'sqlite-vec'
+              WHERE vector_index = 'blob'",
+            [],
+        )
+    {
         return Err(Error::Sqlite(error));
     }
     Ok(())
+}
+
+/// Partition key for one project's vectors under one embedding model.
+#[must_use]
+pub fn vector_scope(project_id: i64, model: &str) -> String {
+    format!("{project_id}\u{1f}{model}")
 }
 
 fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {

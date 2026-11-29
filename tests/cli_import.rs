@@ -286,3 +286,181 @@ fn import_reports_a_missing_file() {
     assert!(!output.status.success());
     assert!(stderr.contains("File not found"), "{stderr}");
 }
+
+#[test]
+fn same_day_same_title_conversations_do_not_overwrite_each_other() {
+    let (scratch, index) = setup("cli-import-collision");
+    let source = scratch.join("chatgpt.json");
+    let conversation = |message: &str, id: &str| {
+        format!(
+            r#"{{
+                "title": "Same title",
+                "create_time": 1700000000,
+                "update_time": 1700000100,
+                "mapping": {{
+                    "root": {{
+                        "id": "{id}",
+                        "parent": null,
+                        "children": [],
+                        "message": {{
+                            "id": "{id}",
+                            "author": {{"role": "user"}},
+                            "create_time": 1700000000,
+                            "content": {{"content_type": "text", "parts": ["{message}"]}},
+                            "metadata": {{}}
+                        }}
+                    }}
+                }}
+            }}"#
+        )
+    };
+    std::fs::write(
+        &source,
+        format!(
+            "[{}, {}]",
+            conversation("First body", "m1"),
+            conversation("Second body", "m2")
+        ),
+    )
+    .expect("chatgpt export");
+    let output = run(
+        &scratch,
+        &index,
+        &["import", "chatgpt", source.to_str().expect("utf8")],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let files = only_markdown(&scratch.join("vault/conversations"));
+    assert_eq!(files.len(), 2, "{files:?}");
+    let bodies: Vec<String> = files
+        .iter()
+        .map(|path| std::fs::read_to_string(path).expect("note"))
+        .collect();
+    assert!(
+        bodies.iter().any(|body| body.contains("First body")),
+        "{bodies:?}"
+    );
+    assert!(
+        bodies.iter().any(|body| body.contains("Second body")),
+        "{bodies:?}"
+    );
+}
+
+#[test]
+fn claude_projects_without_timestamps_do_not_poison_reindex() {
+    let (scratch, index) = setup("cli-import-no-timestamps");
+    let source = scratch.join("projects.json");
+    std::fs::write(
+        &source,
+        r##"[{
+            "name": "No Dates",
+            "uuid": "p2",
+            "prompt_template": "Still importable"
+        }]"##,
+    )
+    .expect("projects.json");
+    let output = run(
+        &scratch,
+        &index,
+        &[
+            "import",
+            "claude",
+            "projects",
+            source.to_str().expect("utf8"),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "import failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reindex = run(&scratch, &index, &["reindex"]);
+    assert!(
+        reindex.status.success(),
+        "reindex failed: {}",
+        String::from_utf8_lossy(&reindex.stderr)
+    );
+    let prompt =
+        std::fs::read_to_string(scratch.join("vault/projects/No_Dates/prompt-template.md"))
+            .expect("prompt");
+    assert!(!prompt.contains("created: ''"), "{prompt}");
+    assert!(!prompt.contains("modified: ''"), "{prompt}");
+}
+
+#[test]
+fn import_document_escapes_frontmatter_scalars() {
+    let (scratch, index) = setup("cli-import-escaped-frontmatter");
+    let notes = scratch.join("vault/notes");
+    std::fs::create_dir_all(&notes).expect("notes");
+    std::fs::write(
+        notes.join("Chapter 1: Intro.txt"),
+        "- [fact] minted from extracted text\n",
+    )
+    .expect("source");
+
+    let output = run(
+        &scratch,
+        &index,
+        &["import", "document", "notes/Chapter 1: Intro.txt"],
+    );
+    assert!(
+        output.status.success(),
+        "import failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let sidecar = std::fs::read_to_string(notes.join("Chapter 1: Intro.txt.md")).expect("sidecar");
+    let (mapping, _) = auto_memory::markdown::serialize::split_frontmatter(&sidecar)
+        .expect("frontmatter parses")
+        .expect("frontmatter present");
+    assert_eq!(
+        mapping
+            .get(serde_yaml_ng::Value::String("source".to_owned()))
+            .and_then(serde_yaml_ng::Value::as_str),
+        Some("notes/Chapter 1: Intro.txt")
+    );
+    assert_eq!(
+        mapping
+            .get(serde_yaml_ng::Value::String(
+                "bm_parse_semantics".to_owned()
+            ))
+            .and_then(serde_yaml_ng::Value::as_bool),
+        Some(false)
+    );
+
+    let reindex = run(&scratch, &index, &["reindex"]);
+    assert!(
+        reindex.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reindex.stderr)
+    );
+}
+
+#[test]
+fn import_document_rejects_a_source_outside_the_vault() {
+    let (scratch, index) = setup("cli-import-outside");
+    let outside = scratch.join("outside");
+    std::fs::create_dir_all(&outside).expect("outside");
+    let source = outside.join("report.txt");
+    std::fs::write(&source, "outside text\n").expect("source");
+    let output = run(
+        &scratch,
+        &index,
+        &["import", "document", source.to_str().expect("utf8")],
+    );
+    assert!(
+        !output.status.success(),
+        "an outside source must be refused"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("inside the project vault"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !outside.join("report.txt.md").exists(),
+        "no sidecar may be written outside the vault"
+    );
+}

@@ -96,23 +96,32 @@ pub async fn rebuild_vault(
                         !climbs_out_of_project(&relation.target, &indexed.document.file_path)
                     })
                     .count();
-                let desired = if indexed.document.frontmatter.permalink.is_some() {
-                    indexed.permalink.clone()
+                // A malformed leading fence is body content: the file was indexed as
+                // plain markdown and has no permalink. Resolving the empty string here
+                // used to mint `-1` or another suffix.
+                let permalink = if indexed.document.frontmatter_error {
+                    None
                 } else {
-                    store
-                        .entity_by_file_path(project_id, relative_path)
-                        .await?
-                        .and_then(|entity| entity.permalink)
-                        .unwrap_or_else(|| indexed.permalink.clone())
+                    let desired = if indexed.document.frontmatter.permalink.is_some() {
+                        indexed.permalink.clone()
+                    } else {
+                        store
+                            .entity_by_file_path(project_id, relative_path)
+                            .await?
+                            .and_then(|entity| entity.permalink)
+                            .unwrap_or_else(|| indexed.permalink.clone())
+                    };
+                    Some(
+                        store
+                            .resolve_permalink(project_id, &desired, relative_path)
+                            .await?,
+                    )
                 };
-                let permalink = store
-                    .resolve_permalink(project_id, &desired, relative_path)
-                    .await?;
                 store
                     .replace_document(
                         project_id,
                         &options.project_permalink,
-                        Some(&permalink),
+                        permalink.as_deref(),
                         &indexed.checksum,
                         &indexed.document,
                         &indexed.timestamps,

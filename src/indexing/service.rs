@@ -24,6 +24,12 @@ pub struct IndexOptions {
     pub permalink: PermalinkPolicy,
     /// Whether a move recomputes the permalink (reference default: `false`).
     pub update_permalinks_on_move: bool,
+    /// Run the configured formatter after a note write, before it is reindexed.
+    pub format_on_save: bool,
+    /// Default formatter command.
+    pub formatter_command: Option<String>,
+    /// Per-extension formatter commands.
+    pub formatters: std::collections::BTreeMap<String, String>,
 }
 
 impl IndexOptions {
@@ -32,6 +38,9 @@ impl IndexOptions {
         Self {
             permalink: PermalinkPolicy::new(project_permalink),
             update_permalinks_on_move: false,
+            format_on_save: false,
+            formatter_command: None,
+            formatters: std::collections::BTreeMap::new(),
         }
     }
 
@@ -50,6 +59,9 @@ impl IndexOptions {
     pub fn with_config(mut self, config: &crate::config::Config) -> Self {
         self.permalink.include_project = config.permalinks_include_project;
         self.update_permalinks_on_move = config.update_permalinks_on_move;
+        self.format_on_save = config.format_on_save;
+        self.formatter_command = config.formatter_command.clone();
+        self.formatters = config.formatters.clone();
         self
     }
 }

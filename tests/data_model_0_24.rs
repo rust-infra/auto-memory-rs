@@ -21,6 +21,15 @@ fn payload(frame: &Value) -> &Value {
     &frame["result"]["structuredContent"]["result"]
 }
 
+/// The text of a refused tool call: the frame carries a normal result with `isError`.
+fn tool_error(frame: &Value) -> String {
+    assert_eq!(frame["result"]["isError"], json!(true), "{frame}");
+    frame["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
 /// A vault with a locked note and a note that links to it.
 fn locked_vault(dir: &Scratch) -> std::path::PathBuf {
     let vault = dir.join("vault");
@@ -52,9 +61,7 @@ fn a_locked_note_refuses_an_edit() {
                                         "content": "\n- [fact] must not land"}}}),
     ];
     let output = Session::new(&vault, dir.join("memory.db")).run(&requests);
-    let error = frame_of(&output.frames, 2)["error"]["message"]
-        .as_str()
-        .expect("a locked note must refuse an edit");
+    let error = tool_error(frame_of(&output.frames, 2));
     assert!(error.contains("locked"), "{error}");
     assert_eq!(
         fs::read_to_string(vault.join("sealed.md")).expect("note"),
@@ -76,9 +83,7 @@ fn a_locked_note_refuses_an_overwrite() {
                                         "overwrite": true, "output_format": "json"}}}),
     ];
     let output = Session::new(&vault, dir.join("memory.db")).run(&requests);
-    let error = frame_of(&output.frames, 2)["error"]["message"]
-        .as_str()
-        .expect("a locked note must refuse an overwrite");
+    let error = tool_error(frame_of(&output.frames, 2));
     assert!(error.contains("locked"), "{error}");
     let note = fs::read_to_string(vault.join("sealed.md")).expect("note");
     assert!(note.contains("Do not edit"), "{note}");
@@ -96,9 +101,7 @@ fn a_locked_note_refuses_a_delete() {
                           "arguments": {"identifier": "sealed", "output_format": "json"}}}),
     ];
     let output = Session::new(&vault, dir.join("memory.db")).run(&requests);
-    let error = frame_of(&output.frames, 2)["error"]["message"]
-        .as_str()
-        .expect("a locked note must refuse a delete");
+    let error = tool_error(frame_of(&output.frames, 2));
     assert!(error.contains("locked"), "{error}");
     assert!(vault.join("sealed.md").is_file(), "the note must survive");
 }
@@ -117,9 +120,7 @@ fn a_locked_note_refuses_a_move() {
                                         "output_format": "json"}}}),
     ];
     let output = Session::new(&vault, dir.join("memory.db")).run(&requests);
-    let error = frame_of(&output.frames, 2)["error"]["message"]
-        .as_str()
-        .expect("a locked note must refuse a move");
+    let error = tool_error(frame_of(&output.frames, 2));
     assert!(error.contains("locked"), "{error}");
     assert!(vault.join("sealed.md").is_file());
 }

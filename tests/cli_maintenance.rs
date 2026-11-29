@@ -11,7 +11,7 @@ mod common;
 use std::fs;
 use std::process::Command;
 
-use common::Scratch;
+use common::{Scratch, copy_dir, fixtures_vault};
 
 /// A project over a fresh vault, with the given notes written before indexing.
 fn project(tag: &str, notes: &[(&str, &str)]) -> (Scratch, std::path::PathBuf, std::path::PathBuf) {
@@ -389,4 +389,67 @@ fn permalinks_include_project_follows_config() {
         Some("note"),
         "the project prefix must be omitted"
     );
+}
+
+#[test]
+fn reindex_refuses_a_missing_vault_and_keeps_the_index() {
+    let (dir, vault, index) = project("missing-vault", &[("a.md", "# A\n\n- [fact] alpha\n")]);
+    let moved = dir.join("vault-away");
+    fs::rename(&vault, &moved).expect("move vault away");
+    let (ok, _stdout, stderr) = run(&index, &["reindex"]);
+    assert!(!ok, "a missing vault must not be scanned");
+    assert!(stderr.contains("not a directory"), "{stderr}");
+
+    let count: i64 = common::block_on(async {
+        let store = auto_memory::storage::Store::open(&index)
+            .await
+            .expect("store");
+        let project = store
+            .project_by_permalink("oracle")
+            .await
+            .expect("project")
+            .expect("registered");
+        store.counts(project.id).await.expect("counts").entities as i64
+    });
+    assert!(count > 0, "the index must survive a missing vault");
+}
+
+#[test]
+fn full_rebuild_leaves_a_malformed_note_without_a_permalink() {
+    let dir = Scratch::new("rebuild-malformed");
+    let vault = dir.join("vault");
+    copy_dir(&fixtures_vault(), &vault);
+    let index = dir.join("memory.db");
+    let output = Command::new(env!("CARGO_BIN_EXE_auto-memory"))
+        .args(["project", "add", "oracle"])
+        .arg(&vault)
+        .arg("--index")
+        .arg(&index)
+        .output()
+        .expect("project add");
+    assert!(output.status.success());
+    let (ok, _stdout, stderr) = run(&index, &["reindex", "--full"]);
+    assert!(ok, "{stderr}");
+
+    let permalink = common::block_on(async {
+        let store = auto_memory::storage::Store::open(&index)
+            .await
+            .expect("store");
+        let project = store
+            .project_by_permalink("oracle")
+            .await
+            .expect("project")
+            .expect("registered");
+        store
+            .entity_by_file_path(project.id, "notes/malformed-frontmatter.md")
+            .await
+            .expect("entity")
+            .expect("indexed")
+            .permalink
+    });
+    assert!(
+        permalink.as_deref() != Some("") && permalink.as_deref() != Some("-1"),
+        "a malformed note must not get an empty or suffixed permalink: {permalink:?}"
+    );
+    assert!(permalink.is_none(), "{permalink:?}");
 }
