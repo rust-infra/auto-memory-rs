@@ -173,9 +173,23 @@ structural happened.
 
 ## 6. Known parked work
 
-Nothing from the execution plan's phases is outstanding. What remains is out of scope or an
-accepted internal difference, and each is recorded in the execution plan's `## 0. Progress`:
+Nothing from the execution plan's phases is outstanding. What remains is out of scope, an
+accepted internal difference, or a known gap — each is recorded in the execution plan's
+`## 0. Progress` and, for behavior, in `docs/alignment-0.24.md`:
 
+- **Write-time vector refresh (known gap)** — the reference embeds a note automatically after
+  an accepted write, a watched file edit, or a plain `bm reindex`; this port writes vectors only
+  from `reindex --embeddings`. Until that changes, a newly written note is absent from vector
+  and hybrid search until the command runs. See `alignment-0.24.md` §3.
+- **Other confirmed 0.24.1 gaps** — `docs/parity-audit-2026-11-29.md` records the source-level
+  audit: non-Markdown files are not indexed (deferred by scope decision), scans historically
+  ignored `.bmignore`/`.gitignore`, `write_note` overwrite dropped existing frontmatter, permalink
+  collisions surfaced as raw SQL errors, semantic/hybrid filtering under-fetched, and several
+  MCP/POSIX/config surfaces are incomplete. Its remediation-status section lists what the current
+  tree has already fixed (ignore rules, frontmatter merge, permalink suffixing, default search
+  type, valid-time semantic filters, parse semantics, directory lock preflight, journal
+  edit/move, status readiness, `embed: false`) and what remains. This list supersedes any
+  "every reference tool is ported" wording.
 - **Web/Cloud surfaces** — `list_workspaces` and everything else that needs a workspace or cloud
   route, which the project scoped out from the start (no Web UI, no cloud sync).
 - **`update`** — self-update of the Python distribution has no meaning for this Rust binary.

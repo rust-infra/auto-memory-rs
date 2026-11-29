@@ -4,9 +4,12 @@ This document records what changed when `auto-memory-rs` moved its behavior base
 the reference implementation **0.23.2** to **0.24.1**, why each change was made, and which
 parts of the 0.23.2 golden corpus were deliberately left untouched.
 
-The short version: every local-first feature 0.24.0 introduced is implemented, each with
-tests. The cloud/workspace/Web surface stays out of scope, as it has been since the
-project's first spec.
+The short version: every local-first feature 0.24.x introduced is implemented, each with
+tests, but a source-level 0.24.1 audit (2026-11-29) found further behavioral gaps. The
+ranked list, evidence and **remediation status** are in
+[parity-audit-2026-11-29.md](parity-audit-2026-11-29.md); the write-time vector refresh
+gap below is still open. The cloud/workspace/Web surface stays out of scope, as it has
+been since the project's first spec.
 
 ## 1. How the baseline works now
 
@@ -153,6 +156,39 @@ Each of these is a deliberate difference, not a gap:
 - **Cloud, workspace and Web surfaces stay out of scope.** `list_workspaces`,
   `bm cloud *`, `bm workspace`, and `ci` are not implemented, by the project's original
   scope decision.
+
+### Known gap: vector refresh is not write-triggered
+
+In 0.24.1 a new or edited note is embedded without an operator command:
+
+- accepted note writes embed from the materialization job after the file is indexed
+  (`basic_memory/index/note_content_materialization.py:848,852`, wired to the search service
+  in `basic_memory/deps/services.py:566`);
+- watched file edits embed inline (`basic_memory/index/local_runtime.py:224-244`);
+- the `index_file` endpoint embeds synchronously
+  (`basic_memory/api/v2/routers/knowledge_router.py:778`);
+- `bm reindex` with neither `--search` nor `--embeddings` refreshes both
+  (`basic_memory/cli/commands/db.py:293-294`).
+
+This port writes `search_vector_chunks` / `search_vector_embeddings` only from
+`Indexer::reindex_embeddings` (`src/indexing/service.rs:366`), reached through
+`reindex --embeddings` (`src/main.rs:3338-3357`). The write, watch and plain `reindex` paths
+update text rows only (`src/storage/store.rs:479`). Consequences:
+
+- a note written through the CLI or MCP is absent from `--vector` / `--hybrid` results until
+  `reindex --embeddings` runs;
+- a plain `reindex` does not refresh vectors, unlike the reference's default;
+- relations/moves that change chunk text leave stale chunks inert until that pass, because
+  hydration drops `row_key`s that no longer exist in `search_index`.
+
+The write path stayed text-only because the embedder is an optional ONNX dependency. Matching
+0.24.1 means attaching a provider to the write/watch paths and embedding the accepted entity
+after its text rows commit; until then this is a known behavioral gap, not a parity claim.
+
+Further confirmed gaps — non-Markdown indexing, ignore-rule application, frontmatter merge on
+overwrite, permalink collisions, filtered vector recall, valid-time in semantic search, prompt /
+resource coverage, POSIX verbs, directory operations and others — are catalogued with evidence
+and a suggested repair order in [parity-audit-2026-11-29.md](parity-audit-2026-11-29.md).
 
 ## 4. Test coverage
 

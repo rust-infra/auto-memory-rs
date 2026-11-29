@@ -44,34 +44,61 @@ pub fn register_sqlite_vec() {
 const DDL: &str = r#"
 PRAGMA foreign_keys = ON;
 
+-- Key/value bookkeeping for the derived index. Known keys: `schema_version`
+-- (DDL version), `parser_version` (scanner that built the index), and
+-- `last_indexed_at`.
 CREATE TABLE IF NOT EXISTS index_metadata (
+    -- Metadata key.
     key   TEXT PRIMARY KEY,
+    -- Value stored as text; numeric values are parsed back by the caller.
     value TEXT NOT NULL
 );
 
+-- One registered vault.
 CREATE TABLE IF NOT EXISTS project (
+    -- Internal row id.
     id          INTEGER PRIMARY KEY,
+    -- Stable external identifier (a deterministic UUID derived from the permalink).
     external_id TEXT NOT NULL UNIQUE,
+    -- Human-readable project name.
     name        TEXT NOT NULL UNIQUE,
+    -- Project permalink; also the prefix of generated note permalinks.
     permalink   TEXT NOT NULL UNIQUE,
+    -- Filesystem path of the vault directory.
     path        TEXT NOT NULL
 );
 
+-- One indexed file plus the metadata search and directory listings read back.
 CREATE TABLE IF NOT EXISTS entity (
+    -- Internal row id.
     id              INTEGER PRIMARY KEY,
+    -- Stable external identifier: a deterministic UUID derived from the project
+    -- permalink and the file path, so a reindex keeps the id a client already knows.
     external_id     TEXT NOT NULL UNIQUE,
+    -- Owning project.
     project_id      INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+    -- Note title (frontmatter `title`, or a derived default when absent).
     title           TEXT NOT NULL,
+    -- Normalized frontmatter `type` (`note` when absent).
     note_type       TEXT NOT NULL,
+    -- Normalized frontmatter as a JSON object.
     entity_metadata TEXT,
+    -- Media type of the file (`text/markdown` for notes; see `media_type_for`).
     content_type    TEXT NOT NULL,
+    -- Permalink, project-prefixed unless set explicitly in frontmatter; NULL when
+    -- permalink generation is disabled.
     permalink       TEXT,
+    -- Project-relative path of the file.
     file_path       TEXT NOT NULL,
+    -- SHA-256 of the raw file bytes; the revision an `expected_checksum` compares.
     checksum        TEXT,
     -- Upstream 0.24.0 (#1455): a non-Markdown file records the media type it was indexed
     -- with, so a listing can say what a file is instead of calling everything text.
+    -- Stores the lowercased file extension (`md`, `json`, `png`, ...).
     format          TEXT,
+    -- Frontmatter `created`, falling back to the row insert time (storage format).
     created_at      TEXT NOT NULL,
+    -- Frontmatter `modified`, falling back to the file mtime.
     updated_at      TEXT NOT NULL
 );
 
@@ -82,17 +109,26 @@ CREATE UNIQUE INDEX IF NOT EXISTS uix_entity_file_path_project
 CREATE INDEX IF NOT EXISTS ix_entity_project_id ON entity (project_id);
 CREATE INDEX IF NOT EXISTS ix_entity_note_type ON entity (note_type);
 
+-- One observation line (`- [category] content #tag (context)`) of a note.
 CREATE TABLE IF NOT EXISTS observation (
+    -- Internal row id.
     id          INTEGER PRIMARY KEY,
+    -- Owning project.
     project_id  INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+    -- Note the observation was parsed from.
     entity_id   INTEGER NOT NULL REFERENCES entity(id) ON DELETE CASCADE,
+    -- Category from `[category]` (free text); `note` when the line had none.
     category    TEXT NOT NULL DEFAULT 'note',
+    -- Observation text.
     content     TEXT NOT NULL,
+    -- Optional `(context)` suffix.
     context     TEXT,
+    -- Inline tags as a JSON array of strings.
     tags        TEXT NOT NULL DEFAULT '[]',
     -- Upstream 0.24.0 (#1426, SPEC-82): an authored `@effective`/`@valid`/... qualifier
     -- states when the claim holds. NULL for an observation without one.
     time_kind   TEXT,
+    -- Start of the valid-time interval (inclusive); NULL when the qualifier gives none.
     valid_start TEXT,
     -- Half-open: `valid_end` is exclusive. An instant stores the same value in both, so a
     -- range test needs no special case.
@@ -104,17 +140,25 @@ CREATE INDEX IF NOT EXISTS ix_observation_category ON observation (category);
 -- The valid-time filters scan by range, so the start is indexed for the ordered case.
 CREATE INDEX IF NOT EXISTS ix_observation_valid_start ON observation (valid_start);
 
+-- One directed relation declared by a note (`[[target]]` or `[[relation: target]]`).
 CREATE TABLE IF NOT EXISTS relation (
+    -- Internal row id.
     id            INTEGER PRIMARY KEY,
+    -- Owning project.
     project_id    INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+    -- Source (declaring) note.
     from_id       INTEGER NOT NULL REFERENCES entity(id) ON DELETE CASCADE,
     -- Upstream 0.24.0 (#1344): deleting a target leaves its inbound relations in the
     -- unresolved state the indexer already produces for a forward reference, instead of
     -- erasing them. `from_id` keeps CASCADE because an entity does own the relations it
     -- declares.
+    -- Resolved target note; NULL while the target does not exist.
     to_id         INTEGER REFERENCES entity(id) ON DELETE SET NULL,
+    -- Raw target text as written (`notes/simple`, `projects/beta|Beta`).
     to_name       TEXT NOT NULL,
+    -- Relation label; `links_to` for a prose wikilink.
     relation_type TEXT NOT NULL,
+    -- Optional `(context)` suffix.
     context       TEXT,
     UNIQUE (from_id, to_name, relation_type)
 );
@@ -123,13 +167,17 @@ CREATE TABLE IF NOT EXISTS relation (
 -- Wiki projector reads. A row is written when a note write is accepted, so the projected
 -- `log.md` lists changes in the order they happened rather than in file order.
 CREATE TABLE IF NOT EXISTS accepted_change (
+    -- Internal row id; also the journal order (`ORDER BY id DESC` is newest first).
     id          INTEGER PRIMARY KEY,
+    -- Owning project.
     project_id  INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
     -- The journal outlives the note it records: a delete's own row must survive the
     -- delete, so the reference is SET NULL rather than CASCADE (upstream 0.24.0 #1636).
+    -- Note the change touched.
     entity_id   INTEGER REFERENCES entity(id) ON DELETE SET NULL,
     -- `create`, `update`, `edit`, `move`, or `delete`.
     kind        TEXT NOT NULL,
+    -- Path of the file after the change (for a move, the new path).
     file_path   TEXT NOT NULL,
     -- The path before a move, for the log's "moved from" line.
     previous_path TEXT,
@@ -137,6 +185,7 @@ CREATE TABLE IF NOT EXISTS accepted_change (
     -- supplies no actor, so the column stays NULL and the vault gains no provenance it
     -- did not ask for (upstream 0.24.0 #1636).
     actor       TEXT,
+    -- When the write was accepted (storage timestamp).
     created_at  TEXT NOT NULL
 );
 
@@ -146,13 +195,21 @@ CREATE INDEX IF NOT EXISTS ix_accepted_change_project
 -- Upstream 0.24.0 (#1398): a note's body indexed by heading, so the POSIX-style read
 -- tools can address one section instead of the whole file.
 CREATE TABLE IF NOT EXISTS note_section (
+    -- Internal row id.
     id         INTEGER PRIMARY KEY,
+    -- Owning project.
     project_id INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+    -- Note the section belongs to.
     entity_id  INTEGER NOT NULL REFERENCES entity(id) ON DELETE CASCADE,
+    -- Heading level 1-6; 0 marks the preamble before the first heading.
     level      INTEGER NOT NULL DEFAULT 0,
+    -- Heading text without the `#` markers; empty for the preamble.
     heading    TEXT NOT NULL DEFAULT '',
+    -- First line of the section (1-based).
     start_line INTEGER NOT NULL,
+    -- Last line of the section (1-based, inclusive).
     end_line   INTEGER NOT NULL,
+    -- Section text: the heading line plus everything through its subsections.
     content    TEXT NOT NULL
 );
 
@@ -164,25 +221,42 @@ CREATE INDEX IF NOT EXISTS ix_relation_to_id ON relation (to_id);
 CREATE INDEX IF NOT EXISTS ix_relation_type ON relation (relation_type);
 
 -- Reference DDL (models/search.py); populated in the search phase.
+-- One row per searchable item; `type` plus `id` identifies the source row.
 CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(
+    -- Row id within its `type` (entity, observation, or relation id).
     id UNINDEXED,
+    -- Display title.
     title,
+    -- Legacy name: concatenated text variants (title, body, tags, path). The reference
+    -- does not stem; the tokenizer below does the rest.
     content_stems,
     -- Upstream 0.24.0 (#1294): character unigrams and bigrams for scripts written
     -- without spaces, kept in their own column so they add recall without changing the
     -- bm25 length normalization of the word index that every other query ranks with.
     cjk_grams,
+    -- Body excerpt used for display and hydration.
     content_snippet,
+    -- Permalink of the row.
     permalink,
+    -- Project-relative path of the owning file.
     file_path UNINDEXED,
+    -- `entity`, `observation`, or `relation`.
     type UNINDEXED,
+    -- Owning project.
     project_id UNINDEXED,
+    -- Relation source entity id (relation rows).
     from_id UNINDEXED,
+    -- Relation target entity id; NULL when the target did not resolve.
     to_id UNINDEXED,
+    -- Relation label (relation rows).
     relation_type UNINDEXED,
+    -- Owning entity id.
     entity_id UNINDEXED,
+    -- Observation category (observation rows).
     category UNINDEXED,
+    -- JSON metadata copied from the owning entity.
     metadata UNINDEXED,
+    -- Timestamps of the owning entity.
     created_at UNINDEXED,
     updated_at UNINDEXED,
     tokenize='unicode61 tokenchars 0x2F',
@@ -192,19 +266,31 @@ CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(
 -- Chunk manifest, mirroring the reference's regular SQLite table. The vectors
 -- themselves live in the `vec0` virtual table below, keyed by this rowid.
 CREATE TABLE IF NOT EXISTS search_vector_chunks (
+    -- Manifest row id; also the `rowid` of the matching vector in `vec0`.
     id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    -- Owning entity id.
     entity_id          INTEGER NOT NULL,
+    -- Owning project.
     project_id         INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+    -- Content-addressed key (`type:source_hash:index`), so an edit keeps the vectors of
+    -- chunks it did not touch (0.24.0 #1691).
     chunk_key          TEXT NOT NULL,
     -- The search row the chunk was cut from, as `type:id`. Kept beside the vector because
     -- the chunk key is content-addressed and cannot name a row id (0.24.0 #1691).
     row_key            TEXT NOT NULL DEFAULT '',
+    -- Text that was embedded.
     chunk_text         TEXT NOT NULL,
+    -- SHA-256 of `chunk_text`; an unchanged hash reuses the stored vector.
     source_hash        TEXT NOT NULL,
+    -- Fingerprint of the owning entity's complete chunk set, used to detect stale vectors.
     entity_fingerprint TEXT NOT NULL,
+    -- Embedding model that produced the vector.
     embedding_model    TEXT NOT NULL,
+    -- Vector backend marker (`sqlite-vec`; legacy rows may say `blob`).
     vector_index       TEXT NOT NULL,
+    -- `pending` until the vector is written, `ready` once it is.
     embedding_status   TEXT NOT NULL CHECK (embedding_status IN ('pending', 'ready')),
+    -- When this manifest row (and its vector) was last written.
     updated_at         TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -213,8 +299,11 @@ CREATE INDEX IF NOT EXISTS idx_search_vector_chunks_project_entity
 CREATE UNIQUE INDEX IF NOT EXISTS uix_search_vector_chunks_entity_key
     ON search_vector_chunks (project_id, row_key, chunk_key);
 
+-- Vectors keyed by the `search_vector_chunks` row id.
 CREATE VIRTUAL TABLE IF NOT EXISTS search_vector_embeddings USING vec0(
+    -- L2-normalized 384-dimension vector of the chunk text.
     embedding float[384],
+    -- Hash of the embedded text (matches `search_vector_chunks.source_hash`).
     +source_hash text
 );
 "#;

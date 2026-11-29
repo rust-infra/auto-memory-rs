@@ -23,6 +23,7 @@ Project specs and plans are stored outside the user-documentation tree in `../sp
 | [hooks.md](hooks.md) | 中文 hook 接入：四层触发点（watch / git hook / Codex·Tact 插件 hook / Tact 进程内）、命令 hook 契约、`tools/auto-memory-hook.py` 用法与实测 |
 | [tact-ui-integration.md](tact-ui-integration.md) | 中文集成分析：auto-memory 作为**独立产品**接进 tact-ui——两条进程边界（MCP 子进程 / 插件 command hook）、Tact 侧现状对照、产品侧要补的适配（`tact` harness、插件包、配置发现、分发），以及为什么不链接库 |
 | [architecture-guide.md](architecture-guide.md) | 中文架构与数据流：分层图、磁盘布局、SQLite 表关系（ER）、索引/写入流程、检索各路径流程（文本/向量/混合/重排/图遍历）、常量出处 |
+| [database-schema.md](database-schema.md) | SQLite 索引库 schema 归档：10 张表的逐字段说明、索引/外键与级联清单、schema 版本迁移，以及 Mermaid ER 关联图 |
 | [knowledge-graph.md](knowledge-graph.md) | 中文入门：实体/观察/关系三个概念、关系从 Markdown 怎么产生、数据库字段、目标解析、图遍历，以及新手常见误解 |
 | [glossary.md](glossary.md) | 术语表：entity / observation / relation / permalink / note_type / `memory://` 等正式名与中文对照，含易混对照表和"不是本项目术语"清单 |
 | [vector-pipeline-tutorial.md](vector-pipeline-tutorial.md) | 教学：向量化全流程逐步拆解（拆行 → 拼文本 → 切块 → 384 维 → `vec0` KNN），全部用 golden 里的真实数据，附 fixture vault 的场景全集 |
@@ -50,6 +51,7 @@ Project specs and plans are stored outside the user-documentation tree in `../sp
 | [../tools/README.md](../tools/README.md) | Oracle harness usage (`tools/export_reference.py`) |
 | [../tests/golden/README.md](../tests/golden/README.md) | Golden corpus layout, canonicalization, verified behaviors |
 | [alignment-0.24.md](alignment-0.24.md) | **0.24.1 alignment record** — what moved from the 0.23.2 baseline, which golden assertions were deliberately relaxed and where the new behavior is pinned |
+| [parity-audit-2026-11-29.md](parity-audit-2026-11-29.md) | 0.24.1 对照审计：确认仍存在的严重/中等功能缺失（索引忽略规则、非 Markdown 文件、frontmatter 合并、permalink 冲突、语义检索过滤等），含参考实现证据与修复优先级 |
 | [review-and-gaps-2026-09-09.md](review-and-gaps-2026-09-09.md) | Doc review + gap log (2026-09-09) |
 
 ## Status (through 2026-09-19)
