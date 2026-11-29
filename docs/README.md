@@ -28,6 +28,7 @@ Project specs and plans are stored outside the user-documentation tree in `../sp
 | [glossary.md](glossary.md) | 术语表：entity / observation / relation / permalink / note_type / `memory://` 等正式名与中文对照，含易混对照表和"不是本项目术语"清单 |
 | [vector-pipeline-tutorial.md](vector-pipeline-tutorial.md) | 教学：向量化全流程逐步拆解（拆行 → 拼文本 → 切块 → 384 维 → `vec0` KNN），全部用 golden 里的真实数据，附 fixture vault 的场景全集 |
 | [chunking-walkthrough.md](chunking-walkthrough.md) | 教学：用一份示例文档走完 `split_text_into_chunks`，附条件说明和 C01-C11 测试索引 |
+| [chunking-analysis-2026-11-29.md](chunking-analysis-2026-11-29.md) | 分析归档：两阶段切块（标题 / 行 / 字符窗口）、entity·observation·relation 详细例子、900/120 重叠的完整流程，以及与 0.24.0 参考实现和行业做法的差异、修复优先级 |
 | [search-pipeline-tutorial.md](search-pipeline-tutorial.md) | 教学：检索三条通道（关键词 / 语义 / 混合 / 重排）逐步拆解，含同一查询的三路真实分数与融合算术、32 个 golden 用例场景 |
 | [search-retrieval-analysis.md](search-retrieval-analysis.md) | 深入分析：请求分派、FTS5 文本召回、BM25、向量筛选、Hybrid 归一化与融合、Rerank、分页和边界风险 |
 | [incremental-indexing-tutorial.md](incremental-indexing-tutorial.md) | 教学：增量索引——watch 与 reindex 两条路径、checksum 门控、重命名配对、时间戳语义、向量复用范围（全部附真跑报告） |
