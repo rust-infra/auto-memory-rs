@@ -30,7 +30,7 @@ use crate::error::{Error, Result};
 /// The operators `metadata_filters` understands, with the SQL each compiles to.
 ///
 /// Ordered for the error message, which lists them in a stable order.
-pub const OPERATORS: [&str; 8] = [
+pub const OPERATORS: [&str; 9] = [
     "$eq",
     "$ne",
     "$gt",
@@ -38,6 +38,7 @@ pub const OPERATORS: [&str; 8] = [
     "$lt",
     "$lte",
     "$in",
+    "$between",
     "$contains",
 ];
 
@@ -58,8 +59,12 @@ pub enum FilterOp {
     Lte(Value),
     /// `IN (...)`
     In(Vec<Value>),
+    /// `BETWEEN min AND max`
+    Between(Value, Value),
     /// The array stored at the key contains the value.
     Contains(Value),
+    /// The key is absent or explicitly null (`NULL` equality has no other meaning).
+    IsNull,
     /// The key is present (`true`) or absent (`false`).
     Exists(bool),
 }
@@ -76,7 +81,9 @@ impl FilterOp {
             Self::Lt(_) => "$lt",
             Self::Lte(_) => "$lte",
             Self::In(_) => "$in",
+            Self::Between(_, _) => "$between",
             Self::Contains(_) => "$contains",
+            Self::IsNull => "$eq(null)",
             Self::Exists(_) => "$exists",
         }
     }
@@ -124,8 +131,18 @@ pub fn parse_metadata_filters(raw: &Value) -> Result<Vec<FieldFilter>> {
 /// Parse one field's value: a bare scalar is an exact match, an object is operators.
 fn parse_field_ops(key: &str, value: &Value) -> Result<Vec<FilterOp>> {
     let Some(object) = value.as_object() else {
-        // A bare scalar, array or null: exact match, as before.
-        return Ok(vec![FilterOp::Eq(value.clone())]);
+        // Reference semantics: a bare null asks for the absent key; a bare array
+        // asks for "contains all of these"; any other scalar is an exact match.
+        return Ok(match value {
+            Value::Null => vec![FilterOp::IsNull],
+            Value::Array(values) if values.is_empty() => {
+                return Err(Error::InvalidArgument {
+                    message: format!("empty list not allowed for metadata filter '{key}'"),
+                });
+            }
+            Value::Array(values) => values.iter().cloned().map(FilterOp::Contains).collect(),
+            _ => vec![FilterOp::Eq(value.clone())],
+        });
     };
     // An empty object cannot mean "match everything" without silently widening the
     // caller's filter, so it is refused like an unknown operator.
@@ -158,6 +175,7 @@ fn normalize_operator(raw: &str) -> Option<&'static str> {
         "lt" => Some("$lt"),
         "lte" => Some("$lte"),
         "in" => Some("$in"),
+        "between" => Some("$between"),
         "contains" => Some("$contains"),
         "exists" => Some("$exists"),
         _ => None,
@@ -178,6 +196,14 @@ fn build_op(op: &'static str, operand: &Value) -> Result<FilterOp> {
                 message: "$in requires a list of values".to_owned(),
             }),
         },
+        "$between" => match operand.as_array() {
+            Some(values) if values.len() == 2 => {
+                Ok(FilterOp::Between(values[0].clone(), values[1].clone()))
+            }
+            _ => Err(Error::InvalidArgument {
+                message: "$between requires [min, max]".to_owned(),
+            }),
+        },
         "$contains" => Ok(FilterOp::Contains(operand.clone())),
         "$exists" => match operand.as_bool() {
             Some(present) => Ok(FilterOp::Exists(present)),
@@ -191,9 +217,24 @@ fn build_op(op: &'static str, operand: &Value) -> Result<FilterOp> {
     }
 }
 
-/// Whether `key` can be interpolated into a `json_extract` path.
+/// Whether `key` is a frontmatter dot path: segments of alphanumerics, `_` or `-`.
 fn is_identifier_key(key: &str) -> bool {
-    !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    !key.is_empty()
+        && key.split('.').all(|segment| {
+            !segment.is_empty()
+                && segment.chars().all(|character| {
+                    character.is_ascii_alphanumeric() || matches!(character, '_' | '-')
+                })
+        })
+}
+
+/// A SQLite JSON path with every segment quoted, so a hyphen or dot is literal.
+fn json_path(key: &str) -> String {
+    let mut path = String::from("$");
+    for segment in key.split('.') {
+        path.push_str(&format!(".\"{segment}\""));
+    }
+    path
 }
 
 /// One SQL predicate plus its bind parameters.
@@ -211,7 +252,7 @@ pub struct CompiledFilter {
 /// fragments together with its other predicates. The path is bound as a parameter, so
 /// the field name never reaches the SQL text.
 pub fn compile_field_filter(filter: &FieldFilter) -> Result<CompiledFilter> {
-    let path = format!("$.{}", filter.key);
+    let path = json_path(&filter.key);
     let mut clauses = Vec::with_capacity(filter.ops.len());
     let mut params: Vec<SqlValue> = Vec::new();
     for op in &filter.ops {
@@ -271,6 +312,19 @@ pub fn compile_field_filter(filter: &FieldFilter) -> Result<CompiledFilter> {
                 "EXISTS (SELECT 1 FROM json_each(entity_metadata, ?) \
                  WHERE json_each.value = ?)"
                     .to_owned()
+            }
+            FilterOp::Between(min, max) => {
+                params.push(SqlValue::Text(path.clone()));
+                params.push(json_operand(min));
+                params.push(SqlValue::Text(path.clone()));
+                params.push(json_operand(max));
+                "(json_extract(entity_metadata, ?) >= ? \
+                 AND json_extract(entity_metadata, ?) <= ?)"
+                    .to_owned()
+            }
+            FilterOp::IsNull => {
+                params.push(SqlValue::Text(path.clone()));
+                "json_extract(entity_metadata, ?) IS NULL".to_owned()
             }
             FilterOp::Exists(present) => {
                 params.push(SqlValue::Text(path.clone()));
@@ -389,7 +443,7 @@ mod tests {
 
     #[test]
     fn an_unknown_operator_lists_the_valid_ones() {
-        let error = parse_metadata_filters(&json!({ "priority": { "$between": 2 } }))
+        let error = parse_metadata_filters(&json!({ "priority": { "$regex": "2" } }))
             .expect_err("unknown operator");
         let message = error.to_string();
         assert!(
@@ -449,6 +503,43 @@ mod tests {
     }
 
     #[test]
+    fn a_bare_null_is_is_null_and_a_bare_array_contains_all() {
+        let parsed = filters(json!({
+            "owner": null,
+            "tags": ["security", "oauth"],
+        }));
+        let by_key = |key: &str| parsed.iter().find(|f| f.key == key).expect(key);
+        assert_eq!(by_key("owner").ops, vec![FilterOp::IsNull]);
+        assert_eq!(
+            by_key("tags").ops,
+            vec![
+                FilterOp::Contains(json!("security")),
+                FilterOp::Contains(json!("oauth"))
+            ]
+        );
+    }
+
+    #[test]
+    fn between_and_dot_hyphen_paths_parse() {
+        let parsed = filters(json!({
+            "schema.confidence": { "$between": [0.3, 0.6] },
+            "review-state": "done",
+        }));
+        assert_eq!(
+            parsed[0].ops,
+            vec![FilterOp::Between(json!(0.3), json!(0.6))]
+        );
+        assert_eq!(parsed[1].key, "review-state");
+        let compiled = compile_field_filter(&parsed[0]).expect("compiled");
+        assert!(
+            compiled.params.first()
+                == Some(&SqlValue::Text("$.\"schema\".\"confidence\"".to_owned())),
+            "{:?}",
+            compiled.params
+        );
+    }
+
+    #[test]
     fn compiling_an_exact_match_binds_the_path_then_the_value() {
         let parsed = filters(json!({ "status": "active" }));
         let compiled = compile_field_filter(&parsed[0]).expect("compiled");
@@ -456,7 +547,7 @@ mod tests {
         assert_eq!(
             compiled.params,
             vec![
-                SqlValue::Text("$.status".to_owned()),
+                SqlValue::Text("$.\"status\"".to_owned()),
                 SqlValue::Text("active".to_owned())
             ]
         );
@@ -473,9 +564,9 @@ mod tests {
         assert_eq!(
             compiled.params,
             vec![
-                SqlValue::Text("$.priority".to_owned()),
+                SqlValue::Text("$.\"priority\"".to_owned()),
                 SqlValue::Integer(2),
-                SqlValue::Text("$.priority".to_owned()),
+                SqlValue::Text("$.\"priority\"".to_owned()),
                 SqlValue::Integer(8)
             ]
         );

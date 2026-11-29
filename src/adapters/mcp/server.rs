@@ -1684,6 +1684,11 @@ impl<'a> McpServer<'a> {
         self.store
             .delete_entity_vectors(self.project_id, entity.id)
             .await?;
+        // Surviving notes' relation rows may still name this target; rebuild them so
+        // search stops surfacing the deleted note.
+        self.store
+            .refresh_relation_search_rows(self.project_id)
+            .await?;
         if output_format.is_json() {
             return json_result(json!({
                 "deleted": true,
@@ -1748,6 +1753,11 @@ impl<'a> McpServer<'a> {
                 Ok(_) => deleted.push(file.clone()),
                 Err(_) => failed.push(file.clone()),
             }
+        }
+        if !deleted.is_empty() {
+            self.store
+                .refresh_relation_search_rows(self.project_id)
+                .await?;
         }
 
         if output_format.is_json() {
@@ -1963,10 +1973,13 @@ impl<'a> McpServer<'a> {
             }
         }
 
-        // Stable descending sort: ties keep project order, then result order.
+        // Stable descending sort by strength: bm25 is negative in SQLite, so the
+        // magnitude is what compares across text and semantic modes (reference
+        // `_result_score`).
         merged.sort_by(|left, right| {
             score_of(right)
-                .partial_cmp(&score_of(left))
+                .abs()
+                .partial_cmp(&score_of(left).abs())
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 

@@ -361,6 +361,11 @@ impl<'a> IndexService<'a> {
         // note indexed early in the loop may target one indexed later, so this cannot run
         // per file without redoing the same scan.
         report.relations_resolved = self.store.resolve_relations(self.project_id).await?;
+        if report.removed > 0 {
+            self.store
+                .refresh_relation_search_rows(self.project_id)
+                .await?;
+        }
         Ok(report)
     }
 

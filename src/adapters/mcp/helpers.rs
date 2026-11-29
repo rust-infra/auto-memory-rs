@@ -184,6 +184,22 @@ pub(crate) fn compact_search_payload(mut payload: Value) -> Value {
             if let Some(object) = row.as_object_mut() {
                 object.remove("content");
                 object.remove("matched_chunk");
+                object.remove("content_length");
+                object.remove("content_truncated");
+                // An observation's title embeds the first 100 characters of its
+                // content, so replace it with the category (or the row type) and
+                // point permalink at the owning file.
+                if object.get("type") == Some(&Value::String("observation".to_owned())) {
+                    let title = object
+                        .get("category")
+                        .and_then(Value::as_str)
+                        .unwrap_or("observation")
+                        .to_owned();
+                    object.insert("title".to_owned(), Value::String(title));
+                    if let Some(file_path) = object.get("file_path").cloned() {
+                        object.insert("permalink".to_owned(), file_path);
+                    }
+                }
             }
         }
     }

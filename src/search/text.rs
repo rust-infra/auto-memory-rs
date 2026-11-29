@@ -562,10 +562,16 @@ fn build_filters_with_column(
     );
 
     if !options.note_types.is_empty() {
+        // Reference `build_note_type_predicate`: resolve the owning note for every row
+        // type, so a note-type filter still matches observations and relations.
         clauses.push(format!(
-            "LOWER(json_extract(search_index.metadata, '$.note_type')) IN ({})",
+            "(search_index.project_id, search_index.entity_id) IN (\
+                SELECT project_id, id FROM search_index \
+                 WHERE type = 'entity' AND project_id = ? \
+                   AND LOWER(json_extract(metadata, '$.note_type')) IN ({}))",
             placeholders(options.note_types.len())
         ));
+        params.push(Value::Integer(project_id));
         params.extend(
             options
                 .note_types
@@ -583,17 +589,25 @@ fn build_filters_with_column(
     }
 
     if !options.tags.is_empty() {
-        clauses.push(
-            "(search_index.entity_id IN (SELECT id FROM entity WHERE project_id = ? \
-              AND EXISTS (SELECT 1 FROM json_each(COALESCE(json_extract(entity_metadata, '$.tags'), '[]')) \
-                          WHERE json_each.value = ?)) \
-              OR EXISTS (SELECT 1 FROM json_each(COALESCE(json_extract(search_index.metadata, '$.tags'), '[]')) \
-                         WHERE json_each.value = ?))"
-                .to_owned(),
-        );
+        // Reference merges `tags` into the metadata filters: every requested tag must
+        // be present on the owning note's frontmatter (an observation's inline tags
+        // are not a substitute).
+        let mut conditions = Vec::with_capacity(options.tags.len());
+        for _ in &options.tags {
+            conditions.push(
+                "EXISTS (SELECT 1 FROM json_each(\
+                 COALESCE(json_extract(entity_metadata, '$.tags'), '[]')) \
+                 WHERE json_each.value = ?)"
+                    .to_owned(),
+            );
+        }
+        clauses.push(format!(
+            "search_index.entity_id IN (SELECT id FROM entity \
+             WHERE project_id = ? AND {})",
+            conditions.join(" AND ")
+        ));
         params.push(Value::Integer(project_id));
-        params.push(Value::Text(options.tags[0].clone()));
-        params.push(Value::Text(options.tags[0].clone()));
+        params.extend(options.tags.iter().cloned().map(Value::Text));
     }
 
     if let Some(status) = &options.status {
@@ -768,20 +782,28 @@ mod tests {
         );
         // The path is a bound parameter, so the key never reaches the SQL text.
         assert!(!clause.contains("status"), "{clause}");
-        assert!(params.contains(&Value::Text("$.status".to_owned())));
+        assert!(params.contains(&Value::Text("$.\"status\"".to_owned())));
         assert!(params.contains(&Value::Text("active".to_owned())));
     }
 
     #[test]
     fn an_unsafe_metadata_key_is_refused_before_sql_is_built() {
         // The parser rejects a key that cannot be a frontmatter identifier, which is what
-        // keeps it out of the `json_extract` path.
+        // keeps it out of the `json_extract` path. Hyphens and dot paths are allowed;
+        // whitespace and quotes are not.
         let error =
-            crate::search::filters::parse_metadata_filters(&serde_json::json!({ "bad-key": "x" }))
+            crate::search::filters::parse_metadata_filters(&serde_json::json!({ "bad key": "x" }))
                 .expect_err("unsafe key");
         assert!(
             error.to_string().contains("invalid metadata filter key"),
             "{error}"
+        );
+        assert!(
+            crate::search::filters::parse_metadata_filters(
+                &serde_json::json!({ "review-state": "done", "schema.confidence": 0.5 })
+            )
+            .is_ok(),
+            "hyphens and dot paths are valid frontmatter keys"
         );
     }
 

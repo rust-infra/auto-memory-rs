@@ -212,3 +212,34 @@ fn mcp_search_answers_an_out_of_range_page() {
     let payload: Value = serde_json::from_str(&text).expect("payload");
     assert_eq!(payload["results"], json!([]), "{payload}");
 }
+
+#[test]
+fn every_tag_is_and_ed_against_the_owning_note() {
+    let both = search(json!({ "tags": ["rust", "architecture"], "query": "rust" }));
+    assert!(
+        both["results"]
+            .as_array()
+            .expect("results")
+            .iter()
+            .any(|row| row["file_path"] == json!("notes/frontmatter.md")),
+        "{both}"
+    );
+    let impossible = search(json!({ "tags": ["rust", "demo"], "query": "rust" }));
+    assert_eq!(
+        impossible["results"].as_array().expect("results").len(),
+        0,
+        "{impossible}"
+    );
+}
+
+#[test]
+fn note_types_resolve_the_owning_note_for_observation_rows() {
+    let page = search(json!({
+        "entity_types": ["observation"],
+        "note_types": ["note"],
+    }));
+    assert!(
+        !page["results"].as_array().expect("results").is_empty(),
+        "an observation row must inherit its owner's note type: {page}"
+    );
+}

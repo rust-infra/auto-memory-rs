@@ -62,9 +62,22 @@ fn a_compact_search_page_keeps_identifiers_and_drops_bodies() {
     );
 
     for (full, compact) in full_rows.iter().zip(compact_rows) {
-        // Identifiers and ranking survive…
-        for field in ["title", "permalink", "file_path", "score", "type"] {
+        // Identifiers and ranking survive; an observation's title/permalink are
+        // rewritten because its title embeds source prose (reference compact).
+        for field in ["file_path", "score", "type"] {
             assert_eq!(full[field], compact[field], "compact dropped {field}");
+        }
+        if full["type"] == json!("observation") {
+            assert_eq!(
+                compact["permalink"], compact["file_path"],
+                "an observation points at its owner file"
+            );
+        } else {
+            assert_eq!(full["title"], compact["title"], "compact dropped title");
+            assert_eq!(
+                full["permalink"], compact["permalink"],
+                "compact dropped permalink"
+            );
         }
         // …the bodies do not.
         assert!(compact.get("content").is_none(), "compact kept content");
@@ -72,10 +85,10 @@ fn a_compact_search_page_keeps_identifiers_and_drops_bodies() {
             compact.get("matched_chunk").is_none(),
             "compact kept matched_chunk"
         );
-        // A caller still learns how much it is deferring.
-        if full.get("content_length").is_some() {
-            assert_eq!(full["content_length"], compact["content_length"]);
-        }
+        assert!(
+            compact.get("content_length").is_none() && compact.get("content_truncated").is_none(),
+            "compact must not leak length metadata: {compact}"
+        );
     }
     // Pagination is untouched, so `page`/`page_size` still walk the same result set.
     assert_eq!(full["total"], compact["total"]);

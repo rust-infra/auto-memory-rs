@@ -127,12 +127,18 @@ pub fn prune_processed(older_than_days: u64) -> usize {
 }
 
 fn prune_dir(directory: &Path, older_than_days: u64) -> usize {
-    let Ok(entries) = fs::read_dir(directory) else {
-        return 0;
-    };
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_millis() as u64);
+    prune_dir_at(directory, older_than_days, now_ms)
+}
+
+/// `prune_dir` with an explicit clock, so retention tests are not tied to the
+/// millisecond boundary between writing and pruning.
+fn prune_dir_at(directory: &Path, older_than_days: u64, now_ms: u64) -> usize {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return 0;
+    };
     let cutoff_ms = now_ms.saturating_sub(older_than_days.saturating_mul(86_400_000));
     let mut removed = 0;
     for entry in entries.filter_map(Result::ok) {
@@ -350,8 +356,14 @@ mod tests {
         );
         // A fresh UUID names today, so a 30-day window keeps it.
         assert_eq!(prune_dir(&processed, 30), 0);
-        // Zero days prunes everything older than now, including this envelope.
-        assert_eq!(prune_dir(&processed, 0), 1);
+        // Zero days prunes everything older than now. Use the archived UUID's own
+        // timestamp plus one millisecond so the assertion does not race the clock.
+        let captured_ms = archived
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .and_then(uuid7_unix_ms)
+            .expect("uuid7 timestamp");
+        assert_eq!(prune_dir_at(&processed, 0, captured_ms + 1), 1);
         assert!(!archived.exists());
     }
 

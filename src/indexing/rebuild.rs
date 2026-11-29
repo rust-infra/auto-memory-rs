@@ -135,6 +135,11 @@ pub async fn rebuild_vault(
     }
 
     report.relations_resolved = store.resolve_relations(project_id).await?;
+    if report.documents_removed > 0 {
+        // A deleted target leaves surviving relation search rows naming it; rebuild
+        // them even when no new target resolved.
+        store.refresh_relation_search_rows(project_id).await?;
+    }
     store
         .set_metadata("parser_version", env!("CARGO_PKG_VERSION"))
         .await?;

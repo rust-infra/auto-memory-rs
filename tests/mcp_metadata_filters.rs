@@ -203,7 +203,7 @@ fn an_unknown_operator_fails_and_lists_the_valid_ones() {
                "params": {"protocolVersion": "2024-11-05", "capabilities": {}}}),
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
                "params": {"name": "search_notes",
-                          "arguments": {"metadata_filters": {"priority": {"$between": 2}},
+                          "arguments": {"metadata_filters": {"priority": {"$regex": "2"}},
                                         "output_format": "json"}}}),
     ];
     let output = Session::new(&vault, dir.join("memory.db")).run(&requests);

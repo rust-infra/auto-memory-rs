@@ -50,6 +50,18 @@ Fixed in this pass, each with a regression test:
   paginate, and `grep(semantic=true)` uses the attached runtime.
 - **H10 (Markdown scope)** directory move/delete use the index snapshot rather than a
   disk walk, and a directory delete refuses the whole directory when any note is locked.
+- **Metadata/tag filters** follow the reference semantics: a bare `null` means
+  `is_null`, a bare array means `contains` all entries, `$between` and implicit
+  `$is_null` parse, and dot/hyphen metadata paths quote each segment. `tags` ANDs every
+  requested tag against the owning note, and `note_types` resolves an observation row
+  through its owning entity.
+- **Compact/ordering** `compact=true` also drops `content_length`/`content_truncated`,
+  and observation rows report `category`/`file_path` instead of prose-derived
+  title/permalink. Cross-project results order by `abs(score)` like the reference.
+- **Relation-search repair** single/directory deletes, reconcile/rebuild prune passes,
+  and moved notes refresh the surviving relation search rows.
+- **Watcher stale-object guard** a remove event whose path still exists on disk is
+  ignored instead of deleting the entity.
 - **Moves** preserve the destination body and other frontmatter; only the permalink key
   is materialized, and the entity's title/type survive the reindex.
 - **Journal** records edit, move and edit-created notes; a locked delete no longer
@@ -60,12 +72,10 @@ Fixed in this pass, each with a regression test:
   readiness counts.
 
 Still open (next batches): H1 is out of scope by decision; H5's watch/CLI path;
-H11 per-call project routing; metadata/tags/note_types filter semantics;
-compact/ordering/attribution/CJK retrieval; the 50k vector admission cap; checksum
-atomicity; relation-search repair after deletes; watcher stale-object guard; similar-note
-probe shaping; the remaining config keys; `reindex` all-projects/`--search`; the
-`wiki`/`project remove` flag gaps; and the CLI spellings of the new POSIX arguments
-(MCP parity landed first).
+H11 per-call project routing; attribution/CJK retrieval; the 50k vector admission cap;
+checksum atomicity; similar-note probe shaping; the remaining config keys; `reindex`
+all-projects/`--search`; the `wiki`/`project remove` flag gaps; and the CLI spellings
+of the new POSIX arguments (MCP parity landed first).
 
 The sections below are the original audit findings, kept as the evidence record.
 

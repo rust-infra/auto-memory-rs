@@ -418,6 +418,12 @@ impl<'a> VaultWatcher<'a> {
         }
 
         for path in missing {
+            // A spurious remove event for a file that still exists must not drop the
+            // entity from the index; reference cleanup rechecks the object before
+            // deleting it.
+            if self.root.join(&path).exists() {
+                continue;
+            }
             if self.service.entity_checksum(&path).await?.is_some() {
                 self.service.remove_file(&path).await?;
                 report.removed += 1;

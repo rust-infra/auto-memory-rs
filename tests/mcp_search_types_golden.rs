@@ -50,6 +50,10 @@ fn mcp_search_types_replay_the_reference() {
         let id = case["request"]["id"].as_u64().expect("id");
         let arguments = &case["request"]["params"]["arguments"];
         let search_type = arguments["search_type"].as_str().unwrap_or("text");
+        // The capture predates the 0.24.1 all-projects merge, which ranks by score
+        // magnitude (`_result_score` in the reference `search_notes`). Membership is
+        // still exact; only the cross-project order moved.
+        let all_projects = arguments["search_all_projects"].as_bool().unwrap_or(false);
         let ours = frame_of(&frames, id);
         let expected = text_payload(&case["frame"]);
         let ours_text = canonicalize_renames(&canonicalize_uuids(&text_payload(ours)));
@@ -79,12 +83,29 @@ fn mcp_search_types_replay_the_reference() {
                     .collect::<Vec<_>>()
                     .join("\n")
             };
-            assert_eq!(
-                strip_scores(&ours_text),
-                strip_scores(&expected_text),
-                "{}: text surface differs",
-                case["id"]
-            );
+            let (ours_text, expected_text) =
+                (strip_scores(&ours_text), strip_scores(&expected_text));
+            if all_projects {
+                // The pre-0.24.1 capture orders the merged rows by raw bm25; 0.24.1
+                // orders by magnitude. Every line must still be present.
+                let sort_lines = |text: &str| -> Vec<String> {
+                    let mut lines = text.lines().map(str::to_owned).collect::<Vec<_>>();
+                    lines.sort();
+                    lines
+                };
+                assert_eq!(
+                    sort_lines(&ours_text),
+                    sort_lines(&expected_text),
+                    "{}: all-projects text surface differs",
+                    case["id"]
+                );
+            } else {
+                assert_eq!(
+                    ours_text, expected_text,
+                    "{}: text surface differs",
+                    case["id"]
+                );
+            }
             continue;
         }
 
@@ -101,12 +122,16 @@ fn mcp_search_types_replay_the_reference() {
             case["id"]
         );
         let permalinks = |value: &Value| -> Vec<String> {
-            value["results"]
+            let mut rows = value["results"]
                 .as_array()
                 .expect("results")
                 .iter()
                 .map(|row| row["permalink"].as_str().unwrap_or_default().to_owned())
-                .collect()
+                .collect::<Vec<_>>();
+            if all_projects {
+                rows.sort();
+            }
+            rows
         };
         assert_eq!(
             permalinks(&payload),
