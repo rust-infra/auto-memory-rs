@@ -121,30 +121,62 @@ fn watch_once_syncs_a_changed_vault() {
 }
 
 #[test]
-fn watch_rejects_embeddings_instead_of_ignoring_it() {
-    // `--embeddings` lives in the shared switch list, so `watch` parses it and then
-    // has nothing to do with it. Exiting 2 with the alternative beats a run that looks
-    // like it refreshed vectors and did not. The paths deliberately do not exist: the
-    // guard has to fire before anything is opened.
-    let scratch = Scratch::new("watch-flag");
-    let vault = scratch.path().join("vault");
-    let index = scratch.path().join("memory.db");
+fn watch_embeddings_refresh_vectors_when_a_runtime_is_attached() {
+    // `--embeddings` used to be refused. The watched path now embeds its reconcile and
+    // every accepted batch, like the reference watcher with a semantic runtime.
+    let (vault, _index_dir, index) = fixture_index();
+    let fixture = repo_root().join("tests/golden/vector/embeddings-reference.json");
+    // The startup reconcile only embeds notes whose checksum changed; edit one so the
+    // watched pass has something to accept.
+    fs::write(
+        vault.join("notes/simple.md"),
+        "# Simple Note\n\n- [note] edited while embedding\n",
+    )
+    .expect("write");
     let output = run_cli(&[
         "watch",
         "--vault",
-        &vault.to_string_lossy(),
+        &vault.path().to_string_lossy(),
         "--index",
         &index.to_string_lossy(),
         "--project",
         "oracle",
         "--embeddings",
+        "--embedding-fixture",
+        &fixture.to_string_lossy(),
+        "--window-ms",
+        "50",
         "--once",
     ]);
-    assert_eq!(output.status.code(), Some(2), "stderr: {:?}", output.stderr);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("--embeddings"), "stderr: {stderr}");
-    assert!(stderr.contains("reindex"), "stderr: {stderr}");
-    assert!(output.stdout.is_empty(), "stdout: {:?}", output.stdout);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).expect("one-shot watch JSON report");
+    assert!(report["reconciled"].is_object(), "{report}");
+
+    block_on(async {
+        let store = Store::open(&index).await.expect("store");
+        let project = store
+            .project_by_permalink("oracle")
+            .await
+            .expect("project")
+            .expect("registered");
+        let entity = store
+            .entity_by_file_path(project.id, "notes/simple.md")
+            .await
+            .expect("entity")
+            .expect("indexed");
+        let vectors = store
+            .entity_vector_embeddings(project.id, entity.id, auto_memory::search::REFERENCE_MODEL)
+            .await
+            .expect("vectors");
+        assert!(
+            !vectors.is_empty(),
+            "watch --embeddings must fill the vector index"
+        );
+    });
 }
 
 #[test]

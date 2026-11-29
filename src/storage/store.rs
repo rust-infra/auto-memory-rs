@@ -1764,7 +1764,7 @@ impl Store {
             let placeholders = vec!["?"; ids.len()].join(", ");
             let sql = format!(
                 "SELECT id, title, type, permalink, file_path, content_snippet, metadata,
-                        entity_id, category, relation_type, updated_at
+                        entity_id, category, relation_type, updated_at, from_id, to_id
                    FROM search_index
                   WHERE project_id = ? AND id IN ({placeholders})"
             );
@@ -1789,6 +1789,8 @@ impl Store {
                         category: row.get(8)?,
                         relation_type: row.get(9)?,
                         updated_at: row.get(10)?,
+                        from_id: row.get(11)?,
+                        to_id: row.get(12)?,
                     })
                 },
             )?;

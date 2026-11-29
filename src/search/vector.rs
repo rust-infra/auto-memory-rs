@@ -553,6 +553,14 @@ async fn hydrate_entries(
     ids.sort_unstable();
     ids.dedup();
     let rows = store.search_rows_by_ids(project_id, &ids).await?;
+    let endpoint_ids: Vec<i64> = rows
+        .iter()
+        .flat_map(|row| [row.from_id, row.to_id])
+        .flatten()
+        .collect();
+    let endpoints = store
+        .entity_permalinks_and_external_ids(&endpoint_ids)
+        .await?;
     let lookup: HashMap<(String, i64), &SearchRowView> = rows
         .iter()
         .map(|row| ((row.item_type.clone(), row.id), row))
@@ -608,8 +616,14 @@ async fn hydrate_entries(
             observation_id: (item_type == SearchItemType::Observation).then_some(row.id),
             relation_id: (item_type == SearchItemType::Relation).then_some(row.id),
             category: row.category.clone(),
-            from_entity: None,
-            to_entity: None,
+            from_entity: row
+                .from_id
+                .and_then(|id| endpoints.get(&id))
+                .and_then(|(permalink, _)| permalink.clone()),
+            to_entity: row
+                .to_id
+                .and_then(|id| endpoints.get(&id))
+                .and_then(|(permalink, _)| permalink.clone()),
             relation_type: row.relation_type.clone(),
             updated_at: row.updated_at.clone(),
         });

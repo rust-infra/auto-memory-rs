@@ -251,7 +251,8 @@ fn run_query_with_match(
         "SELECT search_index.id, search_index.title, search_index.type, search_index.permalink,
                 search_index.file_path, search_index.content_snippet, search_index.metadata,
                 search_index.entity_id, search_index.category, search_index.relation_type,
-                search_index.updated_at, {score_expr} AS score
+                search_index.updated_at, {score_expr} AS score,
+                search_index.from_id, search_index.to_id
          {from_clause}
          WHERE {where_clause}
          ORDER BY {order_clause}
@@ -275,12 +276,18 @@ fn run_query_with_match(
             relation_type: row.get(9)?,
             updated_at: row.get(10)?,
             score: row.get(11)?,
+            from_id: row.get(12)?,
+            to_id: row.get(13)?,
         })
     })?;
     let raw_rows = rows.collect::<std::result::Result<Vec<_>, _>>()?;
     drop(statement);
 
-    let entity_ids: Vec<i64> = raw_rows.iter().filter_map(|row| row.entity_id).collect();
+    let entity_ids: Vec<i64> = raw_rows
+        .iter()
+        .flat_map(|row| [row.entity_id, row.from_id, row.to_id])
+        .flatten()
+        .collect();
     let entity_info = lookup_entities(conn, &entity_ids)?;
 
     let mut results = Vec::with_capacity(raw_rows.len());
@@ -333,8 +340,14 @@ fn run_query_with_match(
             observation_id: (parsed_type == SearchItemType::Observation).then_some(row.id),
             relation_id: (parsed_type == SearchItemType::Relation).then_some(row.id),
             category: row.category.clone(),
-            from_entity: None,
-            to_entity: None,
+            from_entity: row
+                .from_id
+                .and_then(|id| entity_info.get(&id))
+                .and_then(|(permalink, _)| permalink.clone()),
+            to_entity: row
+                .to_id
+                .and_then(|id| entity_info.get(&id))
+                .and_then(|(permalink, _)| permalink.clone()),
             relation_type: row.relation_type.clone(),
         });
     }
@@ -363,6 +376,8 @@ struct RawRow {
     category: Option<String>,
     relation_type: Option<String>,
     updated_at: Option<String>,
+    from_id: Option<i64>,
+    to_id: Option<i64>,
     score: f64,
 }
 

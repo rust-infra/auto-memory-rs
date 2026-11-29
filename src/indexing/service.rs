@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::Serialize;
 
@@ -92,6 +93,9 @@ pub struct IndexService<'a> {
     project_id: i64,
     root: PathBuf,
     options: IndexOptions,
+    /// When attached, every accepted index pass refreshes that entity's vectors, so a
+    /// watched or CLI-indexed edit reaches semantic search without a separate reindex.
+    provider: Option<Arc<dyn EmbeddingProvider>>,
 }
 
 impl<'a> IndexService<'a> {
@@ -107,7 +111,26 @@ impl<'a> IndexService<'a> {
             project_id,
             root: root.into(),
             options,
+            provider: None,
         }
+    }
+
+    /// Attach an embedding runtime so indexed, moved and deleted notes keep their
+    /// vectors current without a separate `reindex --embeddings`.
+    #[must_use]
+    pub fn with_provider(mut self, provider: Arc<dyn EmbeddingProvider>) -> Self {
+        self.provider = Some(provider);
+        self
+    }
+
+    /// Refresh one entity's vectors when a runtime is attached; a no-op otherwise.
+    async fn embed_entity_if_attached(&mut self, entity_id: i64) -> Result<()> {
+        let Some(provider) = self.provider.clone() else {
+            return Ok(());
+        };
+        self.reindex_entity_embeddings(provider.as_ref(), entity_id)
+            .await?;
+        Ok(())
     }
 
     /// Index one file, skipping the write when its checksum is unchanged.
@@ -190,6 +213,7 @@ impl<'a> IndexService<'a> {
                     None,
                 )
                 .await?;
+            self.embed_entity_if_attached(entity.id).await?;
         }
         Ok(IndexOutcome::Indexed)
     }
@@ -200,6 +224,13 @@ impl<'a> IndexService<'a> {
         match load_indexed_document(&self.root, relative_path, &policy)? {
             LoadOutcome::Loaded(indexed) => {
                 self.write(&indexed, true).await?;
+                if let Some(entity) = self
+                    .store
+                    .entity_by_file_path(self.project_id, relative_path)
+                    .await?
+                {
+                    self.embed_entity_if_attached(entity.id).await?;
+                }
                 Ok(IndexOutcome::Indexed)
             }
             LoadOutcome::MalformedFrontmatter => Ok(IndexOutcome::SkippedMalformed),
@@ -215,17 +246,22 @@ impl<'a> IndexService<'a> {
     /// re-parses the surviving source notes and brings those links back as unresolved
     /// (`to_id IS NULL`).
     pub async fn remove_file(&mut self, relative_path: &str) -> Result<bool> {
-        let existed = self
+        let entity = self
             .store
             .entity_by_file_path(self.project_id, relative_path)
-            .await?
-            .is_some();
-        if existed {
-            self.store
-                .remove_document(self.project_id, relative_path)
-                .await?;
-        }
-        Ok(existed)
+            .await?;
+        let Some(entity) = entity else {
+            return Ok(false);
+        };
+        self.store
+            .remove_document(self.project_id, relative_path)
+            .await?;
+        // The chunk rows point at an entity that no longer exists; clear them now
+        // rather than waiting for the next project-wide vector rebuild.
+        self.store
+            .delete_entity_vectors(self.project_id, entity.id)
+            .await?;
+        Ok(true)
     }
 
     /// Re-key an indexed document from `from` to `to` and re-index its contents.
@@ -314,6 +350,14 @@ impl<'a> IndexService<'a> {
                 .refresh_relation_search_rows(self.project_id)
                 .await?;
         }
+        if let Some(entity_id) = self
+            .store
+            .entity_by_file_path(self.project_id, to)
+            .await?
+            .map(|entity| entity.id)
+        {
+            self.embed_entity_if_attached(entity_id).await?;
+        }
         Ok(IndexOutcome::Indexed)
     }
 
@@ -351,8 +395,7 @@ impl<'a> IndexService<'a> {
         // Second pass: anything the index still knows about that the scan did not see was
         // deleted (or renamed away) on disk.
         for path in self.store.file_paths(self.project_id).await? {
-            if !seen.contains(&path) {
-                self.store.remove_document(self.project_id, &path).await?;
+            if !seen.contains(&path) && self.remove_file(&path).await? {
                 report.removed += 1;
             }
         }
@@ -382,7 +425,13 @@ impl<'a> IndexService<'a> {
             project_permalink: self.options.permalink.project_permalink.clone(),
             include_project_in_permalink: self.options.permalink.include_project,
         };
-        rebuild_vault(self.store, self.project_id, &self.root, &options).await
+        let report = rebuild_vault(self.store, self.project_id, &self.root, &options).await?;
+        // Reference `reindex` refreshes text and vectors; when a runtime is attached a
+        // full rebuild also refreshes the vector index so the two never drift apart.
+        if let Some(provider) = self.provider.clone() {
+            self.reindex_embeddings(provider.as_ref()).await?;
+        }
+        Ok(report)
     }
 
     /// Recompute the vector index with `provider` (reference `reindex --embeddings`).

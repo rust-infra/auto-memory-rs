@@ -65,3 +65,51 @@ async fn a_written_note_is_embedded_when_a_runtime_is_attached() {
         "the written note must have vectors without a manual reindex"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn watch_once_embeds_the_reconciled_vault() {
+    let dir = Scratch::new("watch-embed-cli");
+    let vault = dir.join("vault");
+    copy_dir_with_mtimes(&repo_root().join("tests/fixtures/vault"), &vault);
+    let index = dir.join("memory.db");
+    let fixture = repo_root().join("tests/golden/vector/embeddings-reference.json");
+    std::fs::write(vault.join("notes/live.md"), "# Live\n\nA watched note.\n").expect("write");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_auto-memory"))
+        .args(["watch", "--vault"])
+        .arg(&vault)
+        .args(["--index"])
+        .arg(&index)
+        .args(["--project", "oracle", "--once", "--window-ms", "50"])
+        .args(["--embedding-fixture"])
+        .arg(&fixture)
+        .output()
+        .expect("watch");
+    assert!(
+        output.status.success(),
+        "watch failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let store = auto_memory::storage::Store::open(&index)
+        .await
+        .expect("store");
+    let project = store
+        .project_by_permalink("oracle")
+        .await
+        .expect("project")
+        .expect("registered");
+    let entity = store
+        .entity_by_file_path(project.id, "notes/live.md")
+        .await
+        .expect("entity")
+        .expect("indexed");
+    let vectors = store
+        .entity_vector_embeddings(project.id, entity.id, auto_memory::search::REFERENCE_MODEL)
+        .await
+        .expect("vectors");
+    assert!(
+        !vectors.is_empty(),
+        "watch must embed its startup reconcile when a runtime is attached"
+    );
+}

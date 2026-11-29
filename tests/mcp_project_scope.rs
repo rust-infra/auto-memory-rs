@@ -195,7 +195,11 @@ fn a_multi_project_page_stamps_every_row_with_its_project() {
             "a merged row must name its project: {row}"
         );
         assert!(
-            row["project_id"].is_string(),
+            row["project_id"].is_i64(),
+            "a merged row must carry the integer project id: {row}"
+        );
+        assert!(
+            row["project_external_id"].is_string(),
             "a merged row must carry the project external id: {row}"
         );
     }
@@ -209,9 +213,9 @@ fn a_multi_project_page_stamps_every_row_with_its_project() {
 }
 
 #[test]
-fn a_single_project_search_does_not_stamp_rows() {
-    // The attribution fields belong to the merged page; a single-project answer keeps the
-    // shape the rest of the corpus pins.
+fn a_single_project_page_stamps_the_project_ids_without_a_name() {
+    // Reference 0.24.1 stamps `project_id`/`project_external_id` on every row; only a
+    // merged page adds the project name, because only there is the route ambiguous.
     let (dir, alpha, beta) = two_projects("projects-single");
     let frames = run(
         &dir,
@@ -230,6 +234,14 @@ fn a_single_project_search_does_not_stamp_rows() {
         assert!(
             row.get("project").is_none(),
             "a single-project row must not carry `project`: {row}"
+        );
+        assert!(
+            row["project_id"].is_i64(),
+            "a single-project row carries its integer id: {row}"
+        );
+        assert!(
+            row["project_external_id"].is_string(),
+            "a single-project row carries its external id: {row}"
         );
     }
 }

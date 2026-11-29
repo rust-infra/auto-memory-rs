@@ -174,6 +174,10 @@ pub struct SearchRowView {
     pub category: Option<String>,
     /// Relation label.
     pub relation_type: Option<String>,
+    /// Relation source entity id (relation rows).
+    pub from_id: Option<i64>,
+    /// Relation target entity id (relation rows; `None` when unresolved).
+    pub to_id: Option<i64>,
     /// Indexed modification timestamp.
     pub updated_at: Option<String>,
 }

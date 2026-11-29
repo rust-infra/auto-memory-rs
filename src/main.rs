@@ -858,10 +858,12 @@ struct WatchArgs {
     /// Apply a single batch and exit.
     #[arg(long)]
     once: bool,
-    /// Not a `watch` flag. Declared only so the command can refuse it with the
-    /// `reindex --embeddings` alternative instead of clap's generic error.
-    #[arg(long, hide = true)]
+    /// Refresh the vector index for watched changes. Requires one of the embedding
+    /// runtime flags; the reference watcher embeds whenever its runtime is available.
+    #[arg(long)]
     embeddings: bool,
+    #[command(flatten)]
+    embed: EmbeddingArgs,
 }
 
 /// `auto-memory mcp --vault <dir> --index <db>`.
@@ -3660,16 +3662,8 @@ async fn watch_command(args: WatchArgs) -> ExitCode {
         window_ms,
         once,
         embeddings,
+        embed,
     } = args;
-    // `--embeddings` is declared (hidden) only to reach this refusal: an operator would
-    // pass it expecting vectors to follow the vault, and a markdown-only run that looks
-    // like a semantic one is worse than an error naming the command that does the work.
-    if embeddings {
-        return usage(
-            "watch does not take --embeddings: it only keeps the markdown index current — \
-             run `auto-memory reindex --vault <dir> --index <db> --embeddings` for the vectors",
-        );
-    }
     let Some((index, user)) = cli_index(index) else {
         return ExitCode::FAILURE;
     };
@@ -3696,6 +3690,27 @@ async fn watch_command(args: WatchArgs) -> ExitCode {
         }
     };
     let window = window_ms.map_or(DEFAULT_WATCH_WINDOW, Duration::from_millis);
+    // Reference behavior: a watcher with a semantic runtime embeds every accepted
+    // change inline. `--embeddings` opts into loading the default model even when no
+    // explicit runtime flag was given.
+    let provider: Option<Arc<dyn EmbeddingProvider>> = if embeddings
+        || embed.embedding_fixture.is_some()
+        || embed.model_cache.is_some()
+        || embed.onnx_runtime.is_some()
+    {
+        match embedding_provider(&embed) {
+            Ok(provider) => {
+                let provider: Box<dyn EmbeddingProvider> = provider;
+                Some(Arc::from(provider))
+            }
+            Err(message) => {
+                eprintln!("Error: {message}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
 
     let mut service = IndexService::new(
         &mut store,
@@ -3703,6 +3718,9 @@ async fn watch_command(args: WatchArgs) -> ExitCode {
         &vault,
         IndexOptions::new(&permalink),
     );
+    if let Some(provider) = provider {
+        service = service.with_provider(provider);
+    }
     tracing::info!(
         vault = %vault.display(),
         index = %index.display(),

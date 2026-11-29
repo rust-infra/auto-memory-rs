@@ -126,6 +126,102 @@ The tool descriptions and input schemas exposed by this MCP server are authorita
 for the installed tool names and arguments.
 ";
 
+/// Pull `tag:<value>` shorthand out of a search query.
+///
+/// Reference `search_notes` parses the shorthand at the tool boundary so it works in
+/// every mode, including hybrid/vector where a literal `tag:` would be meaningless.
+/// Values may be comma-separated; leftover `AND`/`OR`/`NOT` connectors are dropped,
+/// and any remaining text stays as the query. An explicit `tags` filter is merged.
+fn extract_tag_shorthand(
+    query: Option<&str>,
+    tags: Option<Vec<String>>,
+) -> (Option<String>, Option<Vec<String>>) {
+    let Some(query) = query else {
+        return (None, tags);
+    };
+    if !query.to_ascii_lowercase().contains("tag:") {
+        return (Some(query.to_owned()), tags);
+    }
+    let mut extracted = Vec::new();
+    let mut remainder = Vec::new();
+    for token in query.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        let Some(index) = lower.find("tag:") else {
+            remainder.push(token);
+            continue;
+        };
+        for tag in token[index + 4..].split(',') {
+            if !tag.is_empty() {
+                extracted.push(tag.to_owned());
+            }
+        }
+        let prefix = &token[..index];
+        if !prefix.is_empty() {
+            remainder.push(prefix);
+        }
+    }
+    if extracted.is_empty() {
+        return (Some(query.to_owned()), tags);
+    }
+    let mut merged: Vec<String> = Vec::new();
+    for tag in tags.unwrap_or_default().into_iter().chain(extracted) {
+        if !merged.contains(&tag) {
+            merged.push(tag);
+        }
+    }
+    let leftover = remainder
+        .into_iter()
+        .filter(|word| !matches!(word.to_ascii_uppercase().as_str(), "AND" | "OR" | "NOT"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let query = (!leftover.trim().is_empty()).then(|| leftover.trim().to_owned());
+    (query, Some(merged))
+}
+
+/// Stamp every result row with the project that produced it.
+///
+/// Reference `SearchResult`: `project_id` is the integer row id, `project_external_id`
+/// the stable UUID, and a multi-project page additionally names the project for the
+/// caller's next routed call.
+fn stamp_project_fields(
+    payload: &mut Value,
+    project_id: i64,
+    external_id: &str,
+    name: Option<&str>,
+) {
+    let Some(rows) = payload["results"].as_array_mut() else {
+        return;
+    };
+    for row in rows {
+        let Some(object) = row.as_object_mut() else {
+            continue;
+        };
+        object.insert("project_id".to_owned(), json!(project_id));
+        object.insert("project_external_id".to_owned(), json!(external_id));
+        match name {
+            Some(name) => {
+                object.insert("project".to_owned(), json!(name));
+            }
+            None => {
+                object.remove("project");
+            }
+        }
+    }
+}
+
+/// The text embedded to look for notes near a freshly created one.
+///
+/// Reference `_compose_similarity_probe`: title, a blank line, then the body without
+/// frontmatter, capped at 900 characters.
+fn similarity_probe(title: &str, content: &str) -> String {
+    let body = crate::markdown::serialize::split_frontmatter(content)
+        .ok()
+        .flatten()
+        .map_or_else(|| content.to_owned(), |(_, rest)| rest);
+    let opening: String = body.chars().take(900).collect();
+    format!("{title}\n\n{opening}")
+}
+
 /// Choose the notes worth mentioning as "similar existing" (upstream 0.24.0 #1259).
 ///
 /// Split out of [`McpServer::similar_notes`] so the selection rule is testable without an
@@ -139,8 +235,14 @@ fn select_similar_notes(
     limit: usize,
 ) -> Vec<Value> {
     let mut similar = Vec::new();
+    let mut seen_paths = std::collections::HashSet::new();
     for row in rows {
         if row.file_path == written_path || row.score < similarity_floor {
+            continue;
+        }
+        // One row per note: a note can contribute several chunks, and the caller
+        // only needs each candidate named once.
+        if !seen_paths.insert(row.file_path.clone()) {
             continue;
         }
         // A target is stored as authored, so compare against the path, the permalink and
@@ -1821,6 +1923,15 @@ impl<'a> McpServer<'a> {
     }
 
     async fn search_notes(&mut self, params: &SearchNotesParams) -> Result<Value> {
+        // `tag:` shorthand is a tool-level argument, not FTS syntax: strip it before
+        // the mode is chosen so vector/hybrid searches see the tags instead of text.
+        let mut normalized = params.clone();
+        let (query, tags) =
+            extract_tag_shorthand(normalized.query.as_deref(), normalized.tags.take());
+        normalized.query = query;
+        normalized.tags = tags;
+        let params = &normalized;
+
         let query = params.query.clone();
         let output_format = params.output_format();
         // `projects` implies the cross-project path even without `search_all_projects`:
@@ -1872,7 +1983,18 @@ impl<'a> McpServer<'a> {
     /// payload; and the semantic modes need an embedding runtime, so without one they
     /// say so instead of quietly running a text search.
     async fn search_outcome(&mut self, params: &SearchNotesParams) -> Result<SearchOutcome> {
-        self.search_outcome_for(self.project_id, params).await
+        match self.search_outcome_for(self.project_id, params).await? {
+            SearchOutcome::Payload(mut payload) => {
+                stamp_project_fields(
+                    &mut payload,
+                    self.project_id,
+                    &self.project_external_id,
+                    None,
+                );
+                Ok(SearchOutcome::Payload(payload))
+            }
+            guidance => Ok(guidance),
+        }
     }
 
     /// Search every registered project and merge the pages.
@@ -1963,14 +2085,14 @@ impl<'a> McpServer<'a> {
             any_project_has_more |= payload["has_more"] == json!(true);
             // Upstream 0.24.0 (#1558): every row on a page that spans projects says which
             // project it came from, so the next call can be routed to the right one.
-            for row in rows {
-                let mut row = row;
-                if let Some(object) = row.as_object_mut() {
-                    object.insert("project".to_owned(), json!(project.name));
-                    object.insert("project_id".to_owned(), json!(project.external_id));
-                }
-                merged.push(row);
-            }
+            let mut payload = json!({ "results": rows });
+            stamp_project_fields(
+                &mut payload,
+                project.id,
+                &project.external_id,
+                Some(&project.name),
+            );
+            merged.extend(payload["results"].as_array().cloned().unwrap_or_default());
         }
 
         // Stable descending sort by strength: bm25 is negative in SQLite, so the
@@ -2733,17 +2855,12 @@ impl<'a> McpServer<'a> {
     ) -> Result<Vec<Value>> {
         /// Similarity below which a neighbour is not worth mentioning on the default model.
         const SIMILARITY_FLOOR: f32 = 0.70;
-        /// How much of the body the probe embeds: enough to characterize the note without
-        /// paying to embed the whole thing.
-        const PROBE_CHARS: usize = 600;
-
         let Some(provider) = self.provider.as_ref() else {
             return Ok(Vec::new());
         };
-        // The body is stripped of its frontmatter by the caller's parse, but a note written
-        // with an inline fence could still carry one; the probe only needs the opening.
-        let opening: String = content.chars().take(PROBE_CHARS).collect();
-        let probe = format!("{title}\n\n{opening}");
+        // The probe is the title plus the body with any frontmatter removed, capped at
+        // the reference's 900 characters.
+        let probe = similarity_probe(title, content);
         // The advisory is not part of the write contract: a provider that cannot
         // embed the probe (an offline fixture, a model error) answers "no
         // suggestions" instead of failing a note that was already written.
@@ -2754,6 +2871,12 @@ impl<'a> McpServer<'a> {
             min_similarity: SIMILARITY_FLOOR,
             page: 1,
             page_size: 5,
+            // Generated notes (folder indexes, logs, run logs) are rewritten by
+            // their generator; nobody means to write into one.
+            metadata_filters: vec![crate::search::filters::FieldFilter {
+                key: "generated".to_owned(),
+                ops: vec![crate::search::filters::FilterOp::IsNull],
+            }],
             ..crate::search::vector::VectorSearchOptions::default()
         };
         let page = crate::search::vector::search_vector(
@@ -3565,6 +3688,45 @@ pub async fn ensure_project(
 mod tests {
     use super::*;
 
+    #[test]
+    fn tag_shorthand_moves_tags_out_of_every_query_shape() {
+        // A tag-only query leaves no text, so it works in vector/hybrid modes too.
+        assert_eq!(
+            extract_tag_shorthand(Some("tag:coffee tag:brewing"), None),
+            (None, Some(vec!["coffee".to_owned(), "brewing".to_owned()]))
+        );
+        // Connectors around tag tokens are not search text.
+        assert_eq!(
+            extract_tag_shorthand(Some("rust tag:coffee AND tag:brewing"), None),
+            (
+                Some("rust".to_owned()),
+                Some(vec!["coffee".to_owned(), "brewing".to_owned()])
+            )
+        );
+        // A comma list is two tags, not one literal.
+        assert_eq!(
+            extract_tag_shorthand(Some("tag:coffee,brewing"), None),
+            (None, Some(vec!["coffee".to_owned(), "brewing".to_owned()]))
+        );
+        // An explicit tags filter merges without duplicating.
+        assert_eq!(
+            extract_tag_shorthand(Some("tag:coffee"), Some(vec!["coffee".to_owned()])),
+            (None, Some(vec!["coffee".to_owned()]))
+        );
+    }
+
+    #[test]
+    fn a_query_without_tag_shorthand_is_untouched() {
+        assert_eq!(
+            extract_tag_shorthand(Some("coffee brewing"), Some(vec!["x".to_owned()])),
+            (
+                Some("coffee brewing".to_owned()),
+                Some(vec!["x".to_owned()])
+            )
+        );
+        assert_eq!(extract_tag_shorthand(None, None), (None, None));
+    }
+
     /// `tools/list`, `tools/call`, and the diagnostics report share one name set.
     ///
     /// `call_tool` matches on `ToolName` exhaustively, so this covers the remaining
@@ -3617,6 +3779,27 @@ mod tests {
         let rows = vec![similar_row("New", "new.md", 0.99)];
         let selected = select_similar_notes(rows, "new.md", &[], 0.70, 3);
         assert!(selected.is_empty(), "{selected:?}");
+    }
+
+    #[test]
+    fn the_similarity_probe_strips_frontmatter_and_caps_the_body() {
+        let content = format!("---\ntags: [demo]\n---\n\n{}\n", "x".repeat(1200));
+        let probe = similarity_probe("Title", &content);
+        assert!(probe.starts_with("Title\n\n"), "{probe:.30}");
+        assert!(!probe.contains("tags"), "frontmatter must be stripped");
+        // Title + blank line + at most 900 body characters.
+        assert_eq!(probe.chars().count(), "Title\n\n".chars().count() + 900);
+        assert!(probe.contains('x'), "the body survives the strip");
+    }
+
+    #[test]
+    fn a_note_with_several_chunks_is_suggested_once() {
+        let rows = vec![
+            similar_row("Related", "related.md", 0.95),
+            similar_row("Related", "related.md", 0.90),
+        ];
+        let selected = select_similar_notes(rows, "new.md", &[], 0.70, 3);
+        assert_eq!(selected.len(), 1, "{selected:?}");
     }
 
     #[test]

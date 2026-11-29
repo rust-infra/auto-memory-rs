@@ -233,6 +233,60 @@ fn every_tag_is_and_ed_against_the_owning_note() {
 }
 
 #[test]
+fn tag_shorthand_is_equivalent_to_the_tags_filter() {
+    // The shorthand applies at the tool boundary, so it also works where `tag:`
+    // would be meaningless FTS text (and leaves a tag-only query filter-only).
+    let shorthand = search(json!({ "query": "tag:rust" }));
+    let explicit = search(json!({ "tags": ["rust"] }));
+    assert_eq!(shorthand["total"], explicit["total"], "{shorthand}");
+    assert_eq!(
+        shorthand["results"], explicit["results"],
+        "tag: shorthand must filter exactly like tags"
+    );
+    assert!(
+        !shorthand["results"].as_array().expect("results").is_empty(),
+        "the fixture has a rust-tagged note"
+    );
+}
+
+#[test]
+fn relation_rows_name_both_endpoints_and_the_owning_project() {
+    let payload = search(json!({"query": "alpha", "entity_types": ["relation"]}));
+    let rows = payload["results"].as_array().expect("results");
+    assert!(!rows.is_empty(), "{payload}");
+    for row in rows {
+        assert!(
+            row["from_entity"].as_str().is_some(),
+            "relation row must name its source: {row}"
+        );
+        assert!(
+            row["to_entity"].as_str().is_some(),
+            "relation row must name its resolved target: {row}"
+        );
+        assert!(
+            row["project_id"].as_i64().is_some(),
+            "project_id must be the integer row id: {row}"
+        );
+        assert!(
+            row["project_external_id"].as_str().is_some(),
+            "project_external_id must be the UUID: {row}"
+        );
+    }
+}
+
+#[test]
+fn an_all_projects_page_attributes_every_row() {
+    let payload = search(json!({"query": "rust", "search_all_projects": true}));
+    let rows = payload["results"].as_array().expect("results");
+    assert!(!rows.is_empty(), "{payload}");
+    for row in rows {
+        assert_eq!(row["project"], "oracle", "{row}");
+        assert!(row["project_id"].as_i64().is_some(), "{row}");
+        assert!(row["project_external_id"].as_str().is_some(), "{row}");
+    }
+}
+
+#[test]
 fn note_types_resolve_the_owning_note_for_observation_rows() {
     let page = search(json!({
         "entity_types": ["observation"],

@@ -27,9 +27,12 @@ Fixed in this pass, each with a regression test:
 - **H4** permalink collisions: desired permalinks are suffixed (`-1`, `-2`, …), an
   existing note keeps its stored permalink on overwrite, and a write whose path differs
   only by case targets the existing note (reference `detect_potential_file_conflicts`).
-- **H5 (write path)** an accepted MCP write/edit/move embeds the note immediately when
-  an embedding runtime is attached; deletes clear the entity's vectors. A Watch/CLI
-  pass still only refreshes text until `reindex --embeddings`.
+- **H5** write-path, watch and CLI embeddings: an accepted MCP write/edit/move embeds
+  the note immediately when an embedding runtime is attached; `watch` (with runtime
+  flags or `--embeddings`) embeds its startup reconcile and every accepted batch;
+  `full_rebuild` refreshes vectors when a runtime is attached. Deletes clear the
+  entity's vectors. A Watch/CLI pass with no runtime stays text-only until a later
+  `reindex --embeddings`.
 - **H6** default search type: an un-typed `search_notes` call uses
   `default_search_type` (new config key), else `hybrid` when an embedding runtime is
   attached, else `text`; Boolean queries stay text.
@@ -60,6 +63,13 @@ Fixed in this pass, each with a regression test:
   title/permalink. Cross-project results order by `abs(score)` like the reference.
 - **Relation-search repair** single/directory deletes, reconcile/rebuild prune passes,
   and moved notes refresh the surviving relation search rows.
+- **Attribution** relation results fill `from_entity`/`to_entity` with endpoint
+  permalinks, and search pages stamp integer `project_id` plus `project_external_id`
+  (and the project name on a cross-project page).
+- **`tag:` shorthand** is parsed at the tool boundary, merges with `tags`, strips the
+  connectors, and leaves a tag-only request as a filter-only search.
+- **Similar-note probe** uses the reference's 900-character body-after-frontmatter
+  probe, excludes `generated` notes, and collapses chunk duplicates.
 - **Watcher stale-object guard** a remove event whose path still exists on disk is
   ignored instead of deleting the entity.
 - **Moves** preserve the destination body and other frontmatter; only the permalink key
@@ -71,11 +81,10 @@ Fixed in this pass, each with a regression test:
 - **`embed: false`** per-entity opt-out is honored by `reindex --embeddings` and by the
   readiness counts.
 
-Still open (next batches): H1 is out of scope by decision; H5's watch/CLI path;
-H11 per-call project routing; attribution/CJK retrieval; the 50k vector admission cap;
-checksum atomicity; similar-note probe shaping; the remaining config keys; `reindex`
-all-projects/`--search`; the `wiki`/`project remove` flag gaps; and the CLI spellings
-of the new POSIX arguments (MCP parity landed first).
+Still open (next batches): H1 is out of scope by decision; H11 per-call project routing;
+CJK retrieval; the 50k vector admission cap; checksum atomicity; the remaining config
+keys; `reindex` all-projects/`--search`; the `wiki`/`project remove` flag gaps; and the
+CLI spellings of the new POSIX arguments (MCP parity landed first).
 
 The sections below are the original audit findings, kept as the evidence record.
 
