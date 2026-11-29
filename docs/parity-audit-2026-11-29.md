@@ -111,13 +111,13 @@ Fixed in this pass, each with a regression test:
 - **Config keys** the behavior booleans are accepted by `config set`/`unset`, persisted
   only when non-default, and applied: `permalinks_include_project` and
   `update_permalinks_on_move` shape generated permalinks, `index_changes=false`
-  disables the watch loop, `write_note_overwrite_default`, `kebab_filenames` and
-  `enable_posix_tools` change the MCP surface, and the stale `disable_permalinks` key
-  is refused. `ensure_frontmatter_on_sync` and `format_on_save` remain accepted but not
-  applied (the indexer does not rewrite files and formatting stays a CLI verb).
+  disables the watch loop, `write_note_overwrite_default`, `kebab_filenames`,
+  `enable_posix_tools` and `format_on_save` change the MCP surface, and the stale
+  `disable_permalinks` key is refused. `ensure_frontmatter_on_sync` remains accepted
+  but not applied: the indexer does not rewrite user files.
 
-Still open (next batches): H1 is out of scope by decision; and the two config keys
-noted above.
+Still open (next batches): H1 is out of scope by decision; and
+`ensure_frontmatter_on_sync`.
 
 The sections below are the original audit findings, kept as the evidence record.
 

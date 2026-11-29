@@ -31,6 +31,8 @@ fn posix_visibility_overwrite_default_and_kebab_filenames_follow_config() {
             "enable_posix_tools": false,
             "write_note_overwrite_default": true,
             "kebab_filenames": true,
+            "format_on_save": true,
+            "formatter_command": "printf 'formatted\\n' >> {file}",
         }),
     );
 
@@ -76,5 +78,9 @@ fn posix_visibility_overwrite_default_and_kebab_filenames_follow_config() {
     assert!(
         written.contains("# Two"),
         "write_note_overwrite_default must allow the second write: {written}"
+    );
+    assert!(
+        written.contains("formatted"),
+        "format_on_save must run the configured formatter: {written}"
     );
 }

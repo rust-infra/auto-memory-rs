@@ -3,6 +3,7 @@
 pub mod activity;
 pub mod context;
 pub mod directory;
+pub mod format;
 pub mod imports;
 pub mod ingest;
 pub mod inspect;

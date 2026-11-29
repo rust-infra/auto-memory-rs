@@ -1326,6 +1326,7 @@ impl<'a> McpServer<'a> {
             }
             Err(other) => return Err(other),
         };
+        self.format_saved(&written.file_path);
         let action = if existed { "updated" } else { "created" };
         let entity = self
             .store
@@ -1521,6 +1522,7 @@ impl<'a> McpServer<'a> {
             }
             Err(other) => return Err(other),
         };
+        self.format_saved(&document.file_path);
 
         // Upstream 0.24.0 (#1636): accepted edits and edit-created notes land in the
         // journal too; the Wiki log is meant to list every accepted change.
@@ -1712,6 +1714,7 @@ impl<'a> McpServer<'a> {
             let mut notes = self.notes();
             notes.move_note(&identifier, &destination).await?
         };
+        self.format_saved(&moved.file_path);
         let previous_path = entity.file_path.clone();
         if let Some(moved_entity) = self
             .store
@@ -3709,6 +3712,15 @@ impl<'a> McpServer<'a> {
             &self.vault,
             IndexOptions::new(&self.permalink).with_config(&self.config),
         )
+    }
+
+    /// Reference `format_on_save`: format a just-written note without failing the write
+    /// when the external formatter errors.
+    fn format_saved(&self, file_path: &str) {
+        let path = self.vault.join(file_path);
+        if let Err(error) = crate::application::format::format_on_save(&self.config, &path) {
+            tracing::warn!(%error, path = %file_path, "format_on_save failed");
+        }
     }
 
     /// Whether the connected client identified itself as OpenAI's MCP client.
