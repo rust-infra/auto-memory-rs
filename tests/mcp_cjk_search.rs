@@ -109,6 +109,18 @@ fn latin_text_still_uses_the_word_index() {
 }
 
 #[test]
+fn a_mixed_query_ands_words_with_script_bigrams() {
+    // Reference `analyze_script_query`: a query that mixes a Latin word with an
+    // unsegmented-script phrase runs both channels in one MATCH, so the note must carry
+    // both `English` as a word and `本地索引` as ordered bigrams.
+    let page = search("cjk-mixed-phrase", "English 本地索引");
+    assert!(
+        titles(&page).contains(&"中文测试文档".to_owned()),
+        "a mixed word+script query must match both channels: {page}"
+    );
+}
+
+#[test]
 fn a_mixed_query_does_not_regress_latin_matching() {
     // `这是一个中文笔记，包含 English 混合内容` mixes scripts; the word index still
     // answers the Latin part.

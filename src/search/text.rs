@@ -148,7 +148,12 @@ pub fn search_text(
     let page = options.page.max(1);
     let page_size = options.page_size.max(1);
 
-    let strict = options.query.as_deref().and_then(prepare_fts_query);
+    let strict = options.query.as_deref().and_then(|input| {
+        // A query with unsegmented-script text becomes one table-level MATCH that ANDs
+        // the word terms with the script bigrams, so a mixed query ranks both channels
+        // together (reference `analyze_script_query`).
+        crate::search::query::prepare_script_query(input).or_else(|| prepare_fts_query(input))
+    });
     let result = run_query(
         conn,
         project_id,
@@ -157,27 +162,6 @@ pub fn search_text(
         page,
         page_size,
     )?;
-    // Upstream 0.24.0 (#1294): when the ordinary word index finds nothing for a query
-    // written in a script without spaces, retry against the character n-grams. The
-    // `unicode61` tokenizer files a whole Chinese sentence as one token, so without this
-    // leg a search for `中文` never matches a note that contains it.
-    if result.total == 0
-        && let Some(input) = options.query.as_deref()
-        && let Some(ngram_query) = crate::search::query::prepare_ngram_query(input)
-    {
-        let ngram_result = run_query_with_match(
-            conn,
-            project_id,
-            options,
-            Some(&ngram_query),
-            Some("cjk_grams"),
-            page,
-            page_size,
-        )?;
-        if ngram_result.total > 0 {
-            return Ok(ngram_result);
-        }
-    }
     if result.total == 0 {
         if let Some(input) = options.query.as_deref() {
             if let Some(relaxed) = relaxed_query(input) {
@@ -483,11 +467,17 @@ fn match_filter_with_column(
             // the *relaxed* fallback is itself an `a* OR b*` disjunction, so testing the
             // prepared text would route every relaxed search through this branch and
             // change its scores. `options.query` is the raw input.
-            if options
+            //
+            // A script query is one table-level expression by construction: it combines
+            // the word columns and `cjk_grams` with AND.
+            let table_level = options
                 .query
                 .as_deref()
                 .is_some_and(has_user_boolean_operator)
-            {
+                || options.query.as_deref().is_some_and(|query| {
+                    crate::search::query::prepare_script_query(query).is_some()
+                });
+            if table_level {
                 return Some((
                     "search_index MATCH ?".to_owned(),
                     vec![Value::Text(query.clone())],

@@ -87,9 +87,14 @@ Fixed in this pass, each with a regression test:
   **`project remove`** accepts `--delete-notes` (removes the local directory) and
   refuses the cloud-only `--delete-local-files`.
 
+- **CJK retrieval** a query with unsegmented-script text is one table-level MATCH that
+  ANDs the word columns with each run's ordered bigram phrase; the index keeps n-grams
+  per run with a boundary marker, so a later run's phrase is not broken by a character
+  repeated earlier in the note.
+
 Still open (next batches): H1 is out of scope by decision; H11 per-call project routing;
-CJK retrieval; the 50k vector admission cap; checksum atomicity; the remaining config
-keys; and the CLI spellings of the new POSIX arguments (MCP parity landed first).
+the 50k vector admission cap; checksum atomicity; the remaining config keys; and the
+CLI spellings of the new POSIX arguments (MCP parity landed first).
 
 The sections below are the original audit findings, kept as the evidence record.
 

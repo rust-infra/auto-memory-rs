@@ -109,10 +109,10 @@ fn collect_ngrams(
         .chain(std::iter::once(file_path))
         .chain(tags.iter().map(String::as_str))
     {
-        grams.extend(crate::search::ngram::ngrams(text));
+        grams.push(crate::search::ngram::script_ngrams_text(text));
     }
-    grams.dedup();
-    grams.join(" ")
+    grams.retain(|text| !text.is_empty());
+    grams.join(&format!(" {} ", crate::search::ngram::SCRIPT_BOUNDARY))
 }
 
 /// Build the entity-level search row.
@@ -186,7 +186,7 @@ pub fn observation_row(
         item_type: "observation".to_owned(),
         title,
         content_stems: join_variants(text_variants(&observation.content)),
-        cjk_grams: crate::search::ngram::ngrams(&observation.content).join(" "),
+        cjk_grams: crate::search::ngram::script_ngrams_text(&observation.content),
         content_snippet: Some(observation.content.clone()),
         permalink,
         file_path: file_path.to_owned(),
@@ -221,7 +221,7 @@ pub fn relation_row(
         item_type: "relation".to_owned(),
         title: title.clone(),
         content_stems: join_variants(text_variants(&title)),
-        cjk_grams: crate::search::ngram::ngrams(&title).join(" "),
+        cjk_grams: crate::search::ngram::script_ngrams_text(&title),
         content_snippet: None,
         permalink: permalink.map(str::to_owned),
         file_path: file_path.to_owned(),

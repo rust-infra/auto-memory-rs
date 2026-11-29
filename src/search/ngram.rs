@@ -52,22 +52,27 @@ pub fn contains_unsegmented_script(text: &str) -> bool {
     text.chars().any(is_unsegmented_script)
 }
 
-/// Every unigram and bigram in `text`'s unsegmented runs, in first-appearance order.
+/// Separator inserted between script runs in the indexed column.
 ///
-/// Runs are split on any character that is *not* part of an unsegmented script, so Latin
-/// words, digits, punctuation and whitespace all act as boundaries. Duplicates are
-/// dropped: the index is a bag of terms, and repeating one only inflates the row.
+/// Reference `build_script_ngrams`: the marker is a searchable term, so a phrase query
+/// for one run can never match bigrams assembled across a punctuation or Latin boundary.
+pub const SCRIPT_BOUNDARY: &str = "bm_script_boundary";
+
+/// Every unigram and bigram of `text`'s unsegmented runs, grouped per run.
+///
+/// Duplicates are dropped within a run, but runs stay separate: the bigrams of one run
+/// must remain adjacent for the ordered phrase query, even when the same character
+/// appeared in an earlier run.
 #[must_use]
-pub fn ngrams(text: &str) -> Vec<String> {
-    let mut seen = std::collections::BTreeSet::new();
-    let mut out = Vec::new();
+pub fn ngram_runs(text: &str) -> Vec<Vec<String>> {
+    let mut runs = Vec::new();
     let mut run: Vec<char> = Vec::new();
-    let flush = |run: &mut Vec<char>,
-                 out: &mut Vec<String>,
-                 seen: &mut std::collections::BTreeSet<String>| {
+    let flush = |run: &mut Vec<char>, runs: &mut Vec<Vec<String>>| {
         if run.is_empty() {
             return;
         }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut grams = Vec::new();
         for window in 1..=2 {
             if run.len() < window {
                 continue;
@@ -75,21 +80,41 @@ pub fn ngrams(text: &str) -> Vec<String> {
             for start in 0..=(run.len() - window) {
                 let gram: String = run[start..start + window].iter().collect();
                 if seen.insert(gram.clone()) {
-                    out.push(gram);
+                    grams.push(gram);
                 }
             }
         }
+        runs.push(grams);
         run.clear();
     };
     for character in text.chars() {
         if is_unsegmented_script(character) {
             run.push(character);
         } else {
-            flush(&mut run, &mut out, &mut seen);
+            flush(&mut run, &mut runs);
         }
     }
-    flush(&mut run, &mut out, &mut seen);
-    out
+    flush(&mut run, &mut runs);
+    runs
+}
+
+/// Every unigram and bigram in `text`'s unsegmented runs, in first-appearance order.
+///
+/// Runs are split on any character that is *not* part of an unsegmented script, so Latin
+/// words, digits, punctuation and whitespace all act as boundaries.
+#[must_use]
+pub fn ngrams(text: &str) -> Vec<String> {
+    ngram_runs(text).into_iter().flatten().collect()
+}
+
+/// The `cjk_grams` column text for one field: run terms joined by [`SCRIPT_BOUNDARY`].
+#[must_use]
+pub fn script_ngrams_text(text: &str) -> String {
+    ngram_runs(text)
+        .iter()
+        .map(|run| run.join(" "))
+        .collect::<Vec<_>>()
+        .join(&format!(" {SCRIPT_BOUNDARY} "))
 }
 
 /// Append `text`'s n-grams to `parts`, preserving the ordinary words as well.
@@ -190,6 +215,20 @@ mod tests {
             assert!(contains_unsegmented_script(sample), "{sample}");
             assert!(!ngrams(sample).is_empty(), "{sample}");
         }
+    }
+
+    #[test]
+    fn runs_stay_separate_for_ordered_phrases() {
+        // The same character appearing in two runs must not collapse the second run's
+        // bigrams: the indexed column keeps a boundary between runs so a phrase query
+        // for the body still matches.
+        let text = script_ngrams_text("中文。中文");
+        assert_eq!(text.matches(SCRIPT_BOUNDARY).count(), 1, "{text}");
+        assert!(text.starts_with("中 文 中文"), "{text}");
+        assert!(text.ends_with("中 文 中文"), "{text}");
+        let runs = ngram_runs("中文。中文");
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0], runs[1]);
     }
 
     #[test]

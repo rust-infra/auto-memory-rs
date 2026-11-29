@@ -142,6 +142,74 @@ pub fn prepare_fts_query(input: &str) -> Option<String> {
     (!prepared.is_empty()).then_some(prepared)
 }
 
+/// Prepare the combined word + script query for one search expression.
+///
+/// Reference `analyze_script_query` + `compile_fts_filter`: a mixed query is one
+/// table-level `MATCH` that ANDs the word terms (scoped to the three word columns) with
+/// the ordered bigram phrase of every unsegmented-script run. Boolean expressions and
+/// quoted input keep the existing word path, because splitting an operand into a second
+/// channel would change their semantics.
+#[must_use]
+pub fn prepare_script_query(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.contains('"') || has_boolean_operators(trimmed) {
+        return None;
+    }
+    let runs = script_runs(trimmed);
+    if runs.is_empty() {
+        return None;
+    }
+    let words: Vec<&str> = trimmed
+        .split_whitespace()
+        .filter(|token| {
+            token.chars().any(|character| {
+                character.is_alphanumeric()
+                    && !crate::search::ngram::is_unsegmented_script(character)
+            })
+        })
+        .collect();
+    let phrases: Vec<String> = runs
+        .iter()
+        .map(|run| {
+            let grams: Vec<String> = if run.len() == 1 {
+                run.iter().map(char::to_string).collect()
+            } else {
+                run.windows(2)
+                    .map(|pair| pair.iter().collect::<String>())
+                    .collect()
+            };
+            format!("\"{}\"", grams.join(" "))
+        })
+        .collect();
+    let script_clause = format!("cjk_grams : ({})", phrases.join(" AND "));
+    if words.is_empty() {
+        return Some(script_clause);
+    }
+    let word_text = words.join(" ");
+    let prepared = prepare_single_term(&word_text, true);
+    Some(format!(
+        "(title : ({prepared}) OR content_stems : ({prepared}) OR \
+         content_snippet : ({prepared})) AND ({script_clause})"
+    ))
+}
+
+/// Split `input` into runs of unsegmented-script characters.
+fn script_runs(input: &str) -> Vec<Vec<char>> {
+    let mut runs = Vec::new();
+    let mut current = Vec::new();
+    for character in input.chars() {
+        if crate::search::ngram::is_unsegmented_script(character) {
+            current.push(character);
+        } else if !current.is_empty() {
+            runs.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        runs.push(current);
+    }
+    runs
+}
+
 /// Prepare the `cjk_grams` leg of a query.
 ///
 /// Upstream 0.24.0 (#1294): a query for a script written without spaces is expanded into
