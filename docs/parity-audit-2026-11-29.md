@@ -40,6 +40,14 @@ Fixed in this pass, each with a regression test:
   leg too. The 50,000-row filter-only admission cap remains.
 - **H9** `bm_parse_semantics: false` suppresses observation/relation parsing; an
   ingestion sidecar's authored `derived_from` still yields its provenance edge.
+- **H12** prompt/resource/HTTP surface: four reference prompts (with their arguments),
+  `memory://ai_assistant_guide`, `resources/templates/list`, the `local/<project>` URI
+  spelling, HTTP resources/prompts/instructions capabilities, and the
+  `basic_memory_diagnostics` alias.
+- **POSIX read tools** `tail` now lists recently changed notes with `timeframe`/`lines`;
+  `find` takes `meta`, `name`, `depth`, page/page_size; `cat` takes `identifier`,
+  `max_tokens` and `include_frontmatter`; `man` takes `page`/`query`; `ls` and `grep`
+  paginate, and `grep(semantic=true)` uses the attached runtime.
 - **H10 (Markdown scope)** directory move/delete use the index snapshot rather than a
   disk walk, and a directory delete refuses the whole directory when any note is locked.
 - **Moves** preserve the destination body and other frontmatter; only the permalink key
@@ -52,11 +60,12 @@ Fixed in this pass, each with a regression test:
   readiness counts.
 
 Still open (next batches): H1 is out of scope by decision; H5's watch/CLI path;
-H11 per-call project routing; H12 prompt/resource/HTTP surface; the POSIX verb flags;
-metadata/tags/note_types filter semantics; compact/ordering/attribution/CJK retrieval;
-the 50k vector admission cap; checksum atomicity; deleted-note vector cleanup; watcher
-stale-object guard; similar-note probe shaping; the remaining config keys; `reindex`
-all-projects/`--search`; and the `wiki`/`project remove` flag gaps.
+H11 per-call project routing; metadata/tags/note_types filter semantics;
+compact/ordering/attribution/CJK retrieval; the 50k vector admission cap; checksum
+atomicity; relation-search repair after deletes; watcher stale-object guard; similar-note
+probe shaping; the remaining config keys; `reindex` all-projects/`--search`; the
+`wiki`/`project remove` flag gaps; and the CLI spellings of the new POSIX arguments
+(MCP parity landed first).
 
 The sections below are the original audit findings, kept as the evidence record.
 

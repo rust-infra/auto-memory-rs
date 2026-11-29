@@ -60,8 +60,10 @@ fn resources_list_covers_the_project_info_and_the_manual() {
         .iter()
         .filter_map(|resource| resource["uri"].as_str())
         .collect();
-    // The project info resource a client asks for first.
-    assert!(uris.contains(&"memory://oracle/oracle/info"), "{uris:?}");
+    // The project info resource a client asks for first (reference canonical form).
+    assert!(uris.contains(&"memory://local/oracle/info"), "{uris:?}");
+    // The onboarding guide.
+    assert!(uris.contains(&"memory://ai_assistant_guide"), "{uris:?}");
     // The manual index…
     assert!(uris.contains(&"memory://man"), "{uris:?}");
     // …and one concrete resource per page, so a browsing client sees each with its
@@ -187,7 +189,7 @@ fn a_non_memory_uri_is_refused() {
 }
 
 #[test]
-fn prompts_list_advertises_getting_started() {
+fn prompts_list_advertises_the_reference_prompts() {
     let frames = run(
         "mcp-prompts-list",
         vec![json!({"jsonrpc": "2.0", "id": 2, "method": "prompts/list"})],
@@ -195,11 +197,28 @@ fn prompts_list_advertises_getting_started() {
     let prompts = frame_of(&frames, 2)["result"]["prompts"]
         .as_array()
         .expect("prompts");
-    assert_eq!(prompts.len(), 1);
-    assert_eq!(prompts[0]["name"], json!("getting_started"));
+    let names: Vec<&str> = prompts
+        .iter()
+        .filter_map(|prompt| prompt["name"].as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "getting_started",
+            "search_knowledge_base",
+            "recent_activity",
+            "continue_conversation"
+        ]
+    );
+    let getting_started = &prompts[0];
     assert!(
-        prompts[0]["description"].is_string(),
+        getting_started["description"].is_string(),
         "a prompt needs a description"
+    );
+    assert_eq!(
+        getting_started["arguments"][0]["name"],
+        json!("project"),
+        "getting_started takes the reference project argument"
     );
 }
 
@@ -356,4 +375,41 @@ fn a_read_only_session_still_advertises_hints() {
             "a read-only session only advertises read tools: {tool}"
         );
     }
+}
+
+#[test]
+fn the_ai_assistant_guide_resource_is_served() {
+    let frames = run(
+        "mcp-guide-resource",
+        vec![
+            json!({"jsonrpc": "2.0", "id": 2, "method": "resources/read",
+                    "params": {"uri": "memory://ai_assistant_guide"}}),
+        ],
+    );
+    let text = frame_of(&frames, 2)["result"]["contents"][0]["text"]
+        .as_str()
+        .expect("guide text");
+    assert!(text.contains("AI Assistant Guide"), "{text}");
+    assert!(
+        text.contains("recent_activity"),
+        "the guide must point at the orientation tool: {text}"
+    );
+}
+
+#[test]
+fn resource_templates_are_advertised() {
+    let frames = run(
+        "mcp-resource-templates",
+        vec![json!({"jsonrpc": "2.0", "id": 2, "method": "resources/templates/list"})],
+    );
+    let templates = frame_of(&frames, 2)["result"]["resourceTemplates"]
+        .as_array()
+        .expect("templates");
+    let uri_templates: Vec<&str> = templates
+        .iter()
+        .filter_map(|template| template["uriTemplate"].as_str())
+        .collect();
+    assert!(uri_templates.contains(&"memory://{project}/{path}"));
+    assert!(uri_templates.contains(&"memory://man/{page}"));
+    assert!(uri_templates.contains(&"memory://{project}/info"));
 }

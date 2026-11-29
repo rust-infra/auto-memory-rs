@@ -433,15 +433,15 @@ struct FindArgs {
     posix: PosixArgs,
 }
 
-/// `auto-memory tail [path] [--count N]`.
+/// `auto-memory tail [--timeframe 7d] [-n N]`.
 #[derive(Args)]
 struct TailArgs {
-    /// Restrict to this path.
-    #[arg(default_value = "")]
-    path: String,
-    /// How many lines per note.
-    #[arg(long, value_name = "N", default_value_t = 10)]
-    count: usize,
+    /// Time window, e.g. `7d`, `yesterday`, `24h`.
+    #[arg(long, value_name = "WINDOW", default_value = "7d")]
+    timeframe: String,
+    /// Maximum rows (1-100).
+    #[arg(short = 'n', long = "lines", alias = "count", default_value_t = 10)]
+    lines: usize,
     #[command(flatten)]
     posix: PosixArgs,
 }
@@ -4250,47 +4250,48 @@ async fn find_command(args: FindArgs) -> ExitCode {
 
 /// `auto-memory tail` — the last lines of recently updated notes.
 async fn tail_command(args: TailArgs) -> ExitCode {
-    let TailArgs { path, count, posix } = args;
-    let (_store, _project, vault) = match posix_target(posix.index, posix.project).await {
+    let TailArgs {
+        timeframe,
+        lines,
+        posix,
+    } = args;
+    if !(1..=100).contains(&lines) {
+        return usage(&format!("lines must be between 1 and 100, got {lines}"));
+    }
+    let (store, project_name, _vault) = match posix_target(posix.index, posix.project).await {
         Ok(target) => target,
         Err(message) => return usage(&message),
     };
-    let mut notes = match vault_notes(&vault) {
-        Ok(notes) => notes,
-        Err(message) => return usage(&message),
+    let project_id = match store.projects().await {
+        Ok(projects) => match projects.into_iter().find(|row| row.name == project_name) {
+            Some(row) => row.id,
+            None => return usage(&format!("project not found: {project_name}")),
+        },
+        Err(error) => return usage(&format!("failed to read projects: {error}")),
     };
-    if !path.is_empty() {
-        let wanted = path
-            .trim_start_matches('/')
-            .trim_end_matches('/')
-            .to_owned();
-        notes.retain(|(file_path, _)| {
-            file_path == &wanted || file_path.starts_with(&format!("{wanted}/"))
-        });
+    let mut options = TextSearchOptions {
+        query: None,
+        entity_types: vec![SearchItemType::Entity],
+        page: 1,
+        page_size: lines as u32,
+        ..TextSearchOptions::default()
+    };
+    options.after_date = auto_memory::domain::dateparser::parse_after_date(&timeframe);
+    let page = match store.search_text(project_id, &options).await {
+        Ok(page) => page,
+        Err(error) => return usage(&format!("tail failed: {error}")),
+    };
+    if page.results.is_empty() {
+        println!("No recent notes within {timeframe}.");
+        return ExitCode::SUCCESS;
     }
-    notes.sort_by(|left, right| {
-        let left_time = std::fs::metadata(vault.join(&left.0))
-            .and_then(|metadata| metadata.modified())
-            .ok();
-        let right_time = std::fs::metadata(vault.join(&right.0))
-            .and_then(|metadata| metadata.modified())
-            .ok();
-        right_time.cmp(&left_time)
-    });
-    let mut printed = 0usize;
-    for (file_path, body) in notes.iter().take(20) {
-        let lines = auto_memory::application::posix::tail(body, count);
-        if lines.is_empty() {
-            continue;
-        }
-        println!("==> {file_path} <==");
-        for (_, line) in lines {
-            println!("{line}");
-        }
-        printed += 1;
-    }
-    if printed == 0 {
-        return usage("no notes");
+    for row in &page.results {
+        println!(
+            "{}\t{}\t{}",
+            row.file_path,
+            row.title,
+            row.updated_at.as_deref().unwrap_or("")
+        );
     }
     ExitCode::SUCCESS
 }

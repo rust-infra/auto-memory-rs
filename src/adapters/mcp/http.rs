@@ -37,9 +37,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use rmcp::ServerHandler;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, Implementation, InitializeRequestParams,
-    InitializeResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities,
-    Tool,
+    CallToolRequestParams, CallToolResult, GetPromptRequestParams, GetPromptResult, Implementation,
+    InitializeRequestParams, InitializeResult, ListPromptsResult, ListResourceTemplatesResult,
+    ListResourcesResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
+    ReadResourceRequestParams, ReadResourceResult, ServerCapabilities, Tool,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::{
@@ -52,7 +53,7 @@ use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
-use super::server::{ClientInfo, McpServer, SERVER_NAME, advertised_tools};
+use super::server::{ClientInfo, McpServer, SERVER_INSTRUCTIONS, SERVER_NAME, advertised_tools};
 use crate::error::{Error, Result};
 use crate::runtime::rerank::{
     DEFAULT_RERANKER_CANDIDATES, DEFAULT_RERANKER_MAX_DOCUMENT_CHARS, RerankProvider,
@@ -118,6 +119,29 @@ impl HttpServer {
             reranker_candidates: DEFAULT_RERANKER_CANDIDATES,
             reranker_max_document_chars: DEFAULT_RERANKER_MAX_DOCUMENT_CHARS,
         }
+    }
+
+    /// Build the shared `McpServer` over one locked store.
+    fn session_server<'a>(&self, store: &'a mut Store) -> McpServer<'a> {
+        let mut server = McpServer::new(
+            store,
+            self.project_id,
+            &self.project_name,
+            &self.project_external_id,
+            &self.permalink,
+            &self.vault,
+        )
+        .with_read_only(self.read_only);
+        if let Some(provider) = &self.provider {
+            server = server.with_provider(Arc::clone(provider));
+        }
+        if let Some(reranker) = &self.reranker {
+            server = server
+                .with_reranker(Arc::clone(reranker))
+                .with_reranker_candidates(self.reranker_candidates)
+                .with_reranker_max_document_chars(self.reranker_max_document_chars);
+        }
+        server
     }
 
     /// Serve a read-only session: the mutating tools are hidden from `tools/list` and
@@ -283,13 +307,17 @@ impl ServerHandler for HttpSession {
             // Pinned to the stdio transport's `MCP_PROTOCOL_VERSION` so a client sees
             // the same `initialize` result whichever transport it connected over.
             protocol_version: ProtocolVersion::V_2024_11_05,
-            capabilities: ServerCapabilities::builder().enable_tools().build(),
+            capabilities: ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .enable_prompts()
+                .build(),
             server_info: Implementation {
                 name: SERVER_NAME.to_owned(),
                 version: env!("CARGO_PKG_VERSION").to_owned(),
                 ..Default::default()
             },
-            instructions: None,
+            instructions: Some(SERVER_INSTRUCTIONS.to_owned()),
         }
     }
 
@@ -341,6 +369,73 @@ impl ServerHandler for HttpSession {
         Arc::clone(&self.backend)
             .dispatch_tool(&params, client_info)
             .await
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ListResourcesResult, rmcp::ErrorData> {
+        let mut store = self.backend.store.lock().await;
+        let server = self.backend.session_server(&mut store);
+        serde_json::from_value(server.resource_list_payload())
+            .map_err(|error| rmcp::ErrorData::internal_error(error.to_string(), None))
+    }
+
+    async fn list_resource_templates(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ListResourceTemplatesResult, rmcp::ErrorData> {
+        let mut store = self.backend.store.lock().await;
+        let server = self.backend.session_server(&mut store);
+        serde_json::from_value(server.resource_template_payload())
+            .map_err(|error| rmcp::ErrorData::internal_error(error.to_string(), None))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ReadResourceResult, rmcp::ErrorData> {
+        let mut store = self.backend.store.lock().await;
+        let mut server = self.backend.session_server(&mut store);
+        let payload = server
+            .resource_read_payload(&request.uri)
+            .await
+            .map_err(|error| rmcp::ErrorData::internal_error(error.to_string(), None))?;
+        serde_json::from_value(payload)
+            .map_err(|error| rmcp::ErrorData::internal_error(error.to_string(), None))
+    }
+
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ListPromptsResult, rmcp::ErrorData> {
+        let mut store = self.backend.store.lock().await;
+        let server = self.backend.session_server(&mut store);
+        serde_json::from_value(server.prompt_list_payload())
+            .map_err(|error| rmcp::ErrorData::internal_error(error.to_string(), None))
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<GetPromptResult, rmcp::ErrorData> {
+        let mut store = self.backend.store.lock().await;
+        let mut server = self.backend.session_server(&mut store);
+        let arguments = request
+            .arguments
+            .map(Value::Object)
+            .unwrap_or(Value::Object(Default::default()));
+        let payload = server
+            .prompt_get_payload(&request.name, arguments)
+            .await
+            .map_err(|error| rmcp::ErrorData::internal_error(error.to_string(), None))?;
+        serde_json::from_value(payload)
+            .map_err(|error| rmcp::ErrorData::internal_error(error.to_string(), None))
     }
 }
 

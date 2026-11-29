@@ -154,10 +154,12 @@ fn find_refuses_a_malformed_predicate() {
 }
 
 #[test]
-fn tail_prints_headers() {
-    let (ok, stdout, stderr) = run("cli-tail", &["tail", "--count", "2"]);
+fn tail_lists_recently_changed_notes() {
+    let (ok, stdout, stderr) = run("cli-tail", &["tail", "--lines", "2"]);
     assert!(ok, "tail failed: {stderr}");
-    assert!(stdout.contains("==>"), "{stdout}");
+    let rows: Vec<&str> = stdout.lines().filter(|line| line.contains('\t')).collect();
+    assert!(!rows.is_empty(), "expected recent rows: {stdout}");
+    assert!(rows.len() <= 2, "{stdout}");
 }
 
 #[test]

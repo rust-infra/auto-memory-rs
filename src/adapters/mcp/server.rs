@@ -90,6 +90,42 @@ pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 /// Server name reported in `initialize`.
 pub const SERVER_NAME: &str = "auto-memory-rs";
 
+/// Orientation text delivered in `initialize` and over HTTP.
+pub(crate) const SERVER_INSTRUCTIONS: &str = "\
+Auto Memory is a persistent Markdown knowledge base shared by the user and their AI \
+assistants. Start with `recent_activity` to orient yourself, search before creating a \
+note, and read a note before updating it. The notes are the source of truth; the index \
+is derived from them. `memory://ai_assistant_guide` has the full onboarding guide.";
+
+/// The onboarding resource served at `memory://ai_assistant_guide`.
+const AI_ASSISTANT_GUIDE: &str = "\
+# AI Assistant Guide for Auto Memory
+
+Auto Memory is a persistent Markdown knowledge base shared by the user and their AI
+assistants. Use it for information that should survive this conversation: decisions,
+discoveries, plans, preferences, and connected reference material.
+
+## Start usefully
+
+1. Call `recent_activity` to orient in the user's existing notes.
+2. This server is pinned to one project; its notes are the project you are working in.
+3. No recent activity does not prove the knowledge base is empty. If the user appears
+   new, explain the shared-memory loop and offer a useful first note. Wait for
+   agreement before creating it.
+
+## Work with the user's knowledge
+
+- Search before creating a note so related knowledge is reused instead of duplicated.
+- Read a matching note before updating it, then use `edit_note` for focused changes.
+- Use `write_note` for a new note. Use its `directory` parameter to choose the folder.
+- Keep notes useful and connected; add observations, tags, or WikiLinks when they
+  improve later retrieval, not to satisfy a quota.
+- Confirm meaningful writes.
+
+The tool descriptions and input schemas exposed by this MCP server are authoritative
+for the installed tool names and arguments.
+";
+
 /// Choose the notes worth mentioning as "similar existing" (upstream 0.24.0 #1259).
 ///
 /// Split out of [`McpServer::similar_notes`] so the selection rule is testable without an
@@ -142,6 +178,34 @@ fn resource_contents(uri: &str, mime_type: &str, text: String) -> Value {
             "text": text,
         }]
     })
+}
+
+/// One prompt response: a single user message carrying the rendered guidance.
+fn prompt_payload(description: &str, text: String) -> Value {
+    json!({
+        "description": description,
+        "messages": [{
+            "role": "user",
+            "content": { "type": "text", "text": text },
+        }],
+    })
+}
+
+/// The recent-activity prompt guidance (the model calls the tool itself).
+fn recent_activity_prompt(timeframe: &str) -> String {
+    format!(
+        "# Recent Activity Context\n\n\
+         This is a memory retrieval session showing recent activity.\n\n\
+         Call `recent_activity(timeframe=\"{timeframe}\")` to load it.\n\n\
+         ---\n\n\
+         ## Next Steps\n\n\
+         1. **Explore specific items** — use `read_note(\"permalink\")`.\n\
+         2. **Search for related content** — use `search_notes(\"topic\")`.\n\
+         3. **Build context** — use `build_context(\"memory://path\")`.\n\n\
+         ## Capture Opportunity\n\n\
+         If this activity shows a pattern or development worth tracking, offer to record \
+         it with `write_note`."
+    )
 }
 
 /// The tools `tools/list` advertises and `tools/call` accepts.
@@ -549,15 +613,17 @@ impl<'a> McpServer<'a> {
                         "name": SERVER_NAME,
                         "version": env!("CARGO_PKG_VERSION"),
                     },
+                    "instructions": SERVER_INSTRUCTIONS,
                 }))
             }
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": self.tools() })),
             "tools/call" => self.call_tool(&request["params"]).await,
             "resources/list" => Ok(self.resources_list()),
+            "resources/templates/list" => Ok(self.resource_templates_list()),
             "resources/read" => self.resources_read(&request["params"]).await,
             "prompts/list" => Ok(self.prompts_list()),
-            "prompts/get" => self.prompts_get(&request["params"]),
+            "prompts/get" => self.prompts_get(&request["params"]).await,
             other => Err(Error::InvalidArgument {
                 message: format!("unsupported method: {other}"),
             }),
@@ -576,6 +642,12 @@ impl<'a> McpServer<'a> {
     /// rmcp's typed request into this same `{name, arguments}` shape.
     pub(crate) async fn call_tool(&mut self, params: &Value) -> Result<Value> {
         let name = params["name"].as_str().unwrap_or_default();
+        // Reference-named diagnostics calls keep working through the rename.
+        let name = if name == "basic_memory_diagnostics" {
+            "auto_memory_diagnostics"
+        } else {
+            name
+        };
         let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
         let tool = name
             .parse::<ToolName>()
@@ -2251,10 +2323,17 @@ impl<'a> McpServer<'a> {
         let mut resources: Vec<Value> = Vec::new();
         // The project info resource, which is what a client asks for first.
         resources.push(json!({
-            "uri": format!("memory://{}/{}/info", self.project_name, self.project_name),
+            "uri": format!("memory://local/{}/info", self.project_name),
             "name": format!("{} project info", self.project_name),
             "description": "Project name, permalink, and index counts.",
             "mimeType": "application/json",
+        }));
+        // The onboarding guide the server instructions point at.
+        resources.push(json!({
+            "uri": "memory://ai_assistant_guide",
+            "name": "ai assistant guide",
+            "description": "Bootstrap an AI assistant on Auto Memory and how to work with the user's notes.",
+            "mimeType": "text/markdown",
         }));
         // The manual index and one resource per page.
         resources.push(json!({
@@ -2274,8 +2353,33 @@ impl<'a> McpServer<'a> {
         json!({ "resources": resources })
     }
 
-    /// `resources/read` — the note's raw markdown, or a manual page.
-    ///
+    /// `resources/templates/list` — the URI shapes a client can construct.
+    fn resource_templates_list(&self) -> Value {
+        json!({
+            "resourceTemplates": [
+                {
+                    "uriTemplate": "memory://{project}/{path}",
+                    "name": "note",
+                    "description": "A note's raw markdown by project-relative path.",
+                    "mimeType": "text/markdown",
+                },
+                {
+                    "uriTemplate": "memory://man/{page}",
+                    "name": "manual page",
+                    "description": "One section-3 page per MCP tool.",
+                    "mimeType": "text/markdown",
+                },
+                {
+                    "uriTemplate": "memory://{project}/info",
+                    "name": "project info",
+                    "description": "Project name, permalink, and index counts.",
+                    "mimeType": "application/json",
+                },
+            ]
+        })
+    }
+
+    /// `resources/read` — the note's raw markdown, or a manual page.    ///
     /// `memory://<project>/<path>` returns the note's raw markdown with its frontmatter,
     /// accepting a permalink, title, or file path. A miss points at `search_notes`; a
     /// binary file points at `read_content`.
@@ -2286,6 +2390,9 @@ impl<'a> McpServer<'a> {
                 message: format!("unsupported resource URI '{uri}'. Expected memory://"),
             });
         };
+        // Reference canonical form uses the `local` workspace sentinel:
+        // `memory://local/<project>/info` / `memory://local/<project>/<path>`.
+        let rest = rest.strip_prefix("local/").unwrap_or(rest);
         // The manual is matched first: `memory://man/...` would otherwise look like a
         // project named `man`.
         if rest == "man" {
@@ -2308,6 +2415,13 @@ impl<'a> McpServer<'a> {
                     format!("No manual entry for '{page}'. Try memory://man."),
                 )),
             };
+        }
+        if rest == "ai_assistant_guide" {
+            return Ok(resource_contents(
+                uri,
+                "text/markdown",
+                AI_ASSISTANT_GUIDE.to_owned(),
+            ));
         }
         // `<project>/<path>`: strip the project prefix, then resolve inside it.
         let trimmed = rest.trim_matches('/');
@@ -2356,40 +2470,69 @@ impl<'a> McpServer<'a> {
         }
     }
 
-    /// `prompts/list` — the one onboarding prompt.
+    /// `prompts/list` — the reference's four prompts.
     fn prompts_list(&self) -> Value {
         json!({
-            "prompts": [{
-                "name": "getting_started",
-                "description": "How to use this knowledge base: what to write, how to search, \
-                                and which tool to reach for.",
-                "arguments": [],
-            }]
+            "prompts": [
+                {
+                    "name": "getting_started",
+                    "description": "How to use this knowledge base: what to write, how to search, and which tool to reach for.",
+                    "arguments": [{
+                        "name": "project",
+                        "description": "Project to orient in (this server is pinned to one project).",
+                        "required": false,
+                    }],
+                },
+                {
+                    "name": "search_knowledge_base",
+                    "description": "Search across all content in the knowledge base.",
+                    "arguments": [
+                        {"name": "query", "description": "The search text.", "required": true},
+                        {"name": "timeframe", "description": "How far back to search (e.g. '7d').", "required": false},
+                    ],
+                },
+                {
+                    "name": "recent_activity",
+                    "description": "Get recent activity from the project.",
+                    "arguments": [
+                        {"name": "timeframe", "description": "How far back to look (e.g. '7d').", "required": false},
+                        {"name": "project", "description": "Project to inspect.", "required": false},
+                    ],
+                },
+                {
+                    "name": "continue_conversation",
+                    "description": "Continue a previous conversation.",
+                    "arguments": [
+                        {"name": "topic", "description": "Topic or keyword to search for.", "required": false},
+                        {"name": "timeframe", "description": "How far back to look (e.g. '7d').", "required": false},
+                    ],
+                },
+            ]
         })
     }
 
-    /// `prompts/get` — the onboarding prompt's text.
-    fn prompts_get(&self, params: &Value) -> Result<Value> {
+    /// `prompts/get` — the onboarding, search, activity and continuation prompts.
+    async fn prompts_get(&mut self, params: &Value) -> Result<Value> {
         let name = params["name"].as_str().unwrap_or_default();
-        if name != "getting_started" {
-            return Err(Error::InvalidArgument {
-                message: format!("unknown prompt '{name}'. Available: getting_started"),
-            });
-        }
-        Ok(json!({
-            "description": "How to use this knowledge base",
-            "messages": [{
-                "role": "user",
-                "content": {
-                    "type": "text",
-                    "text": format!(
+        let arguments = params["arguments"].as_object();
+        let argument = |key: &str| {
+            arguments
+                .and_then(|arguments| arguments.get(key))
+                .and_then(Value::as_str)
+        };
+        match name {
+            "getting_started" => {
+                let project = argument("project").unwrap_or(&self.project_name);
+                Ok(prompt_payload(
+                    "How to use this knowledge base",
+                    format!(
                         "# Getting started with {project}\n\n\
                          This server exposes a Markdown knowledge base. The notes are the \
                          source of truth; the index is derived from them.\n\n\
                          ## Writing\n\n\
                          - `write_note` creates a note. Pass `expected_checksum` with \
                          `overwrite=True` to replace only the revision you read.\n\
-                         - `edit_note` appends, prepends, or replaces part of a note.\
+                         - `edit_note` appends, prepends, or replaces part of a note.\n\
                          - An observation is a line like `- [decision] text`; a relation is \
                          `- relates_to [[Other Note]]`. Those two patterns are what make \
                          the note searchable as knowledge rather than text.\n\
@@ -2405,12 +2548,106 @@ impl<'a> McpServer<'a> {
                          - `man` for any tool's full contract before first use.\n\n\
                          ## Before writing\n\n\
                          Search first. If the knowledge exists, extend that note with \
-                         `edit_note` rather than creating a near-duplicate.",
-                        project = self.project_name
+                         `edit_note` rather than creating a near-duplicate."
                     ),
-                },
-            }],
-        }))
+                ))
+            }
+            "search_knowledge_base" => {
+                let Some(query) = argument("query").filter(|query| !query.trim().is_empty()) else {
+                    return Err(Error::InvalidArgument {
+                        message: "search_knowledge_base requires a query".to_owned(),
+                    });
+                };
+                self.search_prompt(query, argument("timeframe")).await
+            }
+            "recent_activity" => Ok(prompt_payload(
+                "Recent activity context",
+                recent_activity_prompt(argument("timeframe").unwrap_or("7d")),
+            )),
+            "continue_conversation" => {
+                match argument("topic").filter(|topic| !topic.trim().is_empty()) {
+                    Some(topic) => self.search_prompt(topic, argument("timeframe")).await,
+                    None => Ok(prompt_payload(
+                        "Continue from recent activity",
+                        recent_activity_prompt(argument("timeframe").unwrap_or("7d")),
+                    )),
+                }
+            }
+            other => Err(Error::InvalidArgument {
+                message: format!(
+                    "unknown prompt '{other}'. Available: getting_started, \
+                     search_knowledge_base, recent_activity, continue_conversation"
+                ),
+            }),
+        }
+    }
+
+    /// Search the index and render the result page as prompt guidance.
+    async fn search_prompt(&mut self, query: &str, timeframe: Option<&str>) -> Result<Value> {
+        let mut options = TextSearchOptions {
+            query: Some(query.to_owned()),
+            page: 1,
+            page_size: 20,
+            ..TextSearchOptions::default()
+        };
+        if let Some(timeframe) = timeframe {
+            options.after_date = crate::domain::dateparser::parse_after_date(timeframe);
+        }
+        let page = self.store.search_text(self.project_id, &options).await?;
+        let mut text = format!("# Search Results: \"{query}\"\n\n");
+        if page.results.is_empty() {
+            text.push_str(&format!("No results found for '{query}'.\n"));
+        } else {
+            text.push_str(&format!("Found {} results:\n\n", page.results.len()));
+            for row in &page.results {
+                text.push_str(&format!("- **{}**", row.title));
+                if let Some(permalink) = &row.permalink {
+                    text.push_str(&format!("\n  permalink: {permalink}"));
+                }
+                if let Some(content) = &row.content {
+                    let excerpt: String = content.chars().take(200).collect();
+                    text.push_str(&format!("\n  {excerpt}"));
+                }
+                text.push('\n');
+            }
+        }
+        text.push_str(
+            "\n---\n\n## Next Steps\n\n\
+             1. **Read a specific note** — use `read_note(\"permalink\")`.\n\
+             2. **Build context** — use `build_context(\"memory://path\")`.\n\
+             3. **Refine search** — use `search_notes(\"refined query\")`.\n\
+             4. **Check recent activity** — use `recent_activity(timeframe=\"7d\")`.",
+        );
+        Ok(prompt_payload(
+            &format!("Search results for \"{query}\""),
+            text,
+        ))
+    }
+
+    /// Payloads for the rmcp HTTP transport, which shares this session's logic.
+    pub(crate) fn resource_list_payload(&self) -> Value {
+        self.resources_list()
+    }
+
+    pub(crate) fn resource_template_payload(&self) -> Value {
+        self.resource_templates_list()
+    }
+
+    pub(crate) async fn resource_read_payload(&mut self, uri: &str) -> Result<Value> {
+        self.resources_read(&json!({ "uri": uri })).await
+    }
+
+    pub(crate) fn prompt_list_payload(&self) -> Value {
+        self.prompts_list()
+    }
+
+    pub(crate) async fn prompt_get_payload(
+        &mut self,
+        name: &str,
+        arguments: Value,
+    ) -> Result<Value> {
+        self.prompts_get(&json!({ "name": name, "arguments": arguments }))
+            .await
     }
 
     /// Every markdown note in this project as `(relative path, body)`.
@@ -2538,7 +2775,7 @@ impl<'a> McpServer<'a> {
 
     /// `cat` — print a note, one section of it, or a line range.
     async fn cat_tool(&mut self, params: &CatParams) -> Result<Value> {
-        let path = required_str(params.path.as_deref(), "path")?.to_owned();
+        let path = required_str(params.path(), "path")?.to_owned();
         let resolved =
             crate::application::posix::resolve_path(self.store, &self.project_name, &path).await?;
         let file_path = if resolved.relative.is_empty() {
@@ -2554,23 +2791,86 @@ impl<'a> McpServer<'a> {
                 format!("could not read {file_path}: {error}")
             },
         })?;
-        let body = crate::markdown::serialize::split_frontmatter(&raw)
+        let frontmatter = crate::markdown::serialize::split_frontmatter(&raw)
             .ok()
             .flatten()
-            .map_or(raw.clone(), |(_, rest)| rest.to_owned());
+            .map(|(mapping, rest)| (mapping, rest));
+        let body = frontmatter
+            .as_ref()
+            .map_or(raw.clone(), |(_, rest)| rest.clone());
         let options = crate::application::posix::CatOptions {
             section: params.section.clone(),
             start_line: params.start_line.map(|line| line as usize),
             end_line: params.end_line.map(|line| line as usize),
-            max_chars: params.max_chars.map(|chars| chars as usize),
+            max_chars: params
+                .max_chars
+                .or_else(|| params.max_tokens.map(|tokens| tokens.saturating_mul(4)))
+                .map(|chars| chars as usize),
         };
         let result = crate::application::posix::cat(&file_path, &body, &options)?;
-        Ok(text_result(crate::application::posix::render_cat(&result)))
+        let mut rendered = crate::application::posix::render_cat(&result);
+        // Reference `cat` includes frontmatter by default; a section or line range
+        // addresses the body, so the block is only prepended to a whole-note read.
+        if params.include_frontmatter.unwrap_or(true)
+            && params.section.is_none()
+            && params.start_line.is_none()
+            && params.end_line.is_none()
+            && let Some((mapping, _)) = &frontmatter
+        {
+            rendered = format!(
+                "---\n{}---\n\n{rendered}",
+                crate::markdown::serialize::dump_yaml(mapping)
+            );
+        }
+        Ok(text_result(rendered))
     }
 
     /// `grep` — find matching lines, case-insensitively.
     async fn grep_tool(&mut self, params: &GrepParams) -> Result<Value> {
         let pattern = required_str(params.pattern.as_deref(), "pattern")?.to_owned();
+        let page_number = params.page.unwrap_or(1).max(1) as usize;
+        let page_size = params.page_size.unwrap_or(100).max(1) as usize;
+        if params.semantic.unwrap_or(false) {
+            let Some(provider) = self.provider.clone() else {
+                return Err(Error::InvalidArgument {
+                    message: "semantic grep requires an embedding runtime; start the server \
+                              with --model-cache or --embedding-fixture"
+                        .to_owned(),
+                });
+            };
+            let query_vector = provider.embed_query(&pattern)?;
+            let options = crate::search::vector::VectorSearchOptions {
+                page: page_number as u32,
+                page_size: page_size as u32,
+                ..crate::search::vector::VectorSearchOptions::default()
+            };
+            let page = search_hybrid(
+                self.store,
+                self.project_id,
+                &pattern,
+                &query_vector,
+                provider.model_name(),
+                &options,
+                None,
+            )
+            .await?;
+            if page.results.is_empty() {
+                return Ok(text_result(format!("No matches for '{pattern}'.")));
+            }
+            let lines: Vec<String> = page
+                .results
+                .iter()
+                .map(|row| {
+                    let detail = row
+                        .matched_chunk
+                        .as_deref()
+                        .or(row.content.as_deref())
+                        .unwrap_or(&row.title);
+                    format!("{}: {detail}", row.file_path)
+                })
+                .collect();
+            return Ok(text_result(lines.join("\n")));
+        }
         let notes = self.vault_notes()?;
         // A `path` narrows the search the same way a shell path argument does: a file
         // matches exactly, a directory prefix matches everything under it.
@@ -2592,6 +2892,8 @@ impl<'a> McpServer<'a> {
         let context_lines = params.context_lines.unwrap_or(0) as usize;
         let max_matches = params.max_matches.unwrap_or(100).min(1000) as usize;
         let found = crate::application::posix::grep(&scoped, &pattern, context_lines, max_matches);
+        let start = (page_number - 1).saturating_mul(page_size);
+        let found: Vec<_> = found.into_iter().skip(start).take(page_size).collect();
         let rendered = crate::application::posix::render_grep(&found);
         if rendered.is_empty() {
             // Upstream 0.24.0 (#1685): grep matches keywords by default, so a pattern in no
@@ -2605,6 +2907,7 @@ impl<'a> McpServer<'a> {
     async fn ls_tool(&mut self, params: &LsParams) -> Result<Value> {
         let path = params.path.as_deref().unwrap_or("/");
         let trimmed = path.trim().trim_start_matches('/').trim_end_matches('/');
+        let start = (params.page() - 1).saturating_mul(params.page_size());
         if trimmed.is_empty() {
             // `ls /` lists the mounts, so a caller can see what it can reach.
             let mounts = crate::application::posix::mounts(self.store).await?;
@@ -2613,6 +2916,8 @@ impl<'a> McpServer<'a> {
             }
             let lines: Vec<String> = mounts
                 .iter()
+                .skip(start)
+                .take(params.page_size())
                 .map(|mount| format!("{}/  {}", mount.name, mount.path))
                 .collect();
             return Ok(text_result(lines.join("\n")));
@@ -2624,6 +2929,8 @@ impl<'a> McpServer<'a> {
         }
         let lines: Vec<String> = entries
             .iter()
+            .skip(start)
+            .take(params.page_size())
             .map(|entry| {
                 if entry.is_directory {
                     format!("{}/", entry.name)
@@ -2632,13 +2939,24 @@ impl<'a> McpServer<'a> {
                 }
             })
             .collect();
+        if lines.is_empty() {
+            return Ok(text_result(format!(
+                "No files in '{trimmed}' on this page."
+            )));
+        }
         Ok(text_result(lines.join("\n")))
     }
 
     /// `find` — find notes by metadata predicates.
     async fn find_tool(&mut self, params: &FindParams) -> Result<Value> {
         let mut predicates = Vec::new();
-        for expression in params.predicate.as_deref().unwrap_or_default() {
+        for expression in params
+            .predicate
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .chain(params.meta.as_deref().unwrap_or_default())
+        {
             predicates.push(crate::application::posix::MetadataPredicate::parse(
                 expression,
             )?);
@@ -2655,23 +2973,48 @@ impl<'a> McpServer<'a> {
                 metadata: row.metadata.clone(),
             })
             .collect();
-        let scoped: Vec<crate::application::posix::FindNote<'_>> = match params.path.as_deref() {
-            None | Some("/") | Some("") => notes,
-            Some(path) => {
-                let wanted = path
-                    .trim_start_matches('/')
-                    .trim_end_matches('/')
-                    .to_owned();
-                notes
-                    .into_iter()
-                    .filter(|note| {
-                        note.file_path == wanted
-                            || note.file_path.starts_with(&format!("{wanted}/"))
-                    })
-                    .collect()
-            }
-        };
+        let scope = params.path.as_deref().unwrap_or("");
+        let scoped: Vec<crate::application::posix::FindNote<'_>> = notes
+            .into_iter()
+            .filter(|note| {
+                if !matches!(scope, "" | "/") {
+                    let wanted = scope.trim_matches('/');
+                    if note.file_path != wanted
+                        && !note.file_path.starts_with(&format!("{wanted}/"))
+                    {
+                        return false;
+                    }
+                }
+                if let Some(pattern) = params.name.as_deref() {
+                    let name = note.file_path.rsplit('/').next().unwrap_or(&note.file_path);
+                    if !crate::indexing::watcher::glob_match(pattern, name) {
+                        return false;
+                    }
+                }
+                if let Some(depth) = params.depth {
+                    let relative = if matches!(scope, "" | "/") {
+                        note.file_path
+                    } else {
+                        note.file_path
+                            .strip_prefix(scope.trim_matches('/'))
+                            .unwrap_or(note.file_path)
+                            .trim_start_matches('/')
+                    };
+                    if relative.split('/').count() as u64 > depth.max(1) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
         let hits = crate::application::posix::find(&scoped, &predicates, &fields);
+        let page = params.page.unwrap_or(1).max(1) as usize;
+        let page_size = params.page_size.unwrap_or(10).max(1) as usize;
+        let hits: Vec<_> = hits
+            .into_iter()
+            .skip((page - 1).saturating_mul(page_size))
+            .take(page_size)
+            .collect();
         if hits.is_empty() {
             return Ok(text_result("No notes match.".to_owned()));
         }
@@ -2680,62 +3023,76 @@ impl<'a> McpServer<'a> {
 
     /// `tail` — the last lines of recently updated notes.
     async fn tail_tool(&mut self, params: &TailParams) -> Result<Value> {
-        let count = params.count.unwrap_or(10).min(200) as usize;
-        let notes = self.vault_notes()?;
-        let scoped: Vec<(String, String)> = match params.path.as_deref() {
-            None | Some("/") | Some("") => notes,
-            Some(path) => {
-                let wanted = path
-                    .trim_start_matches('/')
-                    .trim_end_matches('/')
-                    .to_owned();
-                notes
-                    .into_iter()
-                    .filter(|(file_path, _)| {
-                        file_path == &wanted || file_path.starts_with(&format!("{wanted}/"))
-                    })
-                    .collect()
-            }
+        let lines = params.lines();
+        if !(1..=100).contains(&lines) {
+            return Err(Error::InvalidArgument {
+                message: format!("lines must be between 1 and 100, got {lines}"),
+            });
+        }
+        // Reference `tail` lists recently changed notes, newest first; the search
+        // index's `updated_at DESC` order with no query text is exactly that view.
+        let mut options = TextSearchOptions {
+            query: None,
+            entity_types: vec![SearchItemType::Entity],
+            page: 1,
+            page_size: lines as u32,
+            ..TextSearchOptions::default()
         };
-        // The newest notes first, so a caller tailing the vault sees what changed.
-        let mut ordered: Vec<(String, String)> = scoped;
-        ordered.sort_by(|left, right| {
-            let left_time = std::fs::metadata(self.vault.join(&left.0))
-                .and_then(|metadata| metadata.modified())
-                .ok();
-            let right_time = std::fs::metadata(self.vault.join(&right.0))
-                .and_then(|metadata| metadata.modified())
-                .ok();
-            right_time.cmp(&left_time)
-        });
-        let mut out: Vec<String> = Vec::new();
-        for (file_path, body) in ordered.iter().take(20) {
-            let lines = crate::application::posix::tail(body, count);
-            if lines.is_empty() {
-                continue;
-            }
-            out.push(format!("==> {file_path} <=="));
-            for (_, line) in lines {
-                out.push(line);
-            }
-        }
-        if out.is_empty() {
-            return Ok(text_result("No notes.".to_owned()));
-        }
-        Ok(text_result(out.join("\n")))
+        options.after_date = crate::domain::dateparser::parse_after_date(params.timeframe());
+        let page = self.store.search_text(self.project_id, &options).await?;
+        let rows: Vec<Value> = page
+            .results
+            .iter()
+            .map(|row| {
+                json!({
+                    "type": <&str>::from(row.item_type),
+                    "title": row.title,
+                    "permalink": row.permalink,
+                    "file_path": row.file_path,
+                    "created_at": Value::Null,
+                    "updated_at": row.updated_at,
+                })
+            })
+            .collect();
+        json_result(Value::Array(rows))
     }
 
     /// `man` — the packaged manual.
     async fn man_tool(&mut self, params: &ManParams) -> Result<Value> {
         let pages = crate::application::manual::pages();
-        if params.list.unwrap_or(false) || params.topic.is_none() {
+        if let Some(query) = params
+            .query
+            .as_deref()
+            .filter(|query| !query.trim().is_empty())
+        {
+            let needle = query.to_ascii_lowercase();
+            let mut lines = Vec::new();
+            for page in pages {
+                if page.name.to_ascii_lowercase().contains(&needle)
+                    || page.summary.to_ascii_lowercase().contains(&needle)
+                    || page.body.to_ascii_lowercase().contains(&needle)
+                {
+                    lines.push(format!("  {}  — {}", page.name, page.summary));
+                }
+            }
+            if lines.is_empty() {
+                return Ok(text_result(format!("No manual pages mention '{query}'.")));
+            }
+            lines.insert(0, format!("Pages mentioning '{query}':"));
+            return Ok(text_result(lines.join("\n")));
+        }
+        if params.list.unwrap_or(false) || (params.topic.is_none() && params.page.is_none()) {
             let mut lines = vec!["Available pages:".to_owned()];
             for page in pages {
                 lines.push(format!("  {}  — {}", page.name, page.summary));
             }
             return Ok(text_result(lines.join("\n")));
         }
-        let topic = params.topic.as_deref().unwrap_or_default();
+        let topic = params
+            .page
+            .as_deref()
+            .or(params.topic.as_deref())
+            .unwrap_or_default();
         match crate::application::manual::find(topic) {
             Some(page) => Ok(text_result(page.body.to_owned())),
             None => Ok(text_result(format!(

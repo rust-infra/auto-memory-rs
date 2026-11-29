@@ -266,6 +266,36 @@ async fn session_lists_and_calls_tools_over_streamable_http() {
         json!("auto-memory-rs")
     );
     assert_eq!(result["result"]["protocolVersion"], json!("2024-11-05"));
+    assert!(
+        result["result"]["instructions"].is_string(),
+        "HTTP initialize carries the orientation instructions"
+    );
+
+    let resources = client.post(
+        "/mcp",
+        &json!({ "jsonrpc": "2.0", "id": 4, "method": "resources/list", "params": {} }),
+    );
+    let resources_frame = resources.frame(4);
+    let uris: Vec<&str> = resources_frame["result"]["resources"]
+        .as_array()
+        .expect("resources")
+        .iter()
+        .filter_map(|resource| resource["uri"].as_str())
+        .collect();
+    assert!(uris.contains(&"memory://ai_assistant_guide"), "{uris:?}");
+
+    let prompts = client.post(
+        "/mcp",
+        &json!({ "jsonrpc": "2.0", "id": 5, "method": "prompts/list", "params": {} }),
+    );
+    let prompts_frame = prompts.frame(5);
+    let names: Vec<&str> = prompts_frame["result"]["prompts"]
+        .as_array()
+        .expect("prompts")
+        .iter()
+        .filter_map(|prompt| prompt["name"].as_str())
+        .collect();
+    assert!(names.contains(&"search_knowledge_base"), "{names:?}");
 
     let listed = client.post(
         "/mcp",

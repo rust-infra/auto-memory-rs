@@ -257,12 +257,15 @@ fn find_refuses_a_malformed_predicate() {
 }
 
 #[test]
-fn tail_prints_the_last_lines_with_a_header() {
-    let out = call("posix-tail", "tail", json!({ "count": 2 }));
-    assert!(out.contains("==>"), "{out}");
-    // Two lines per note means the note's last two lines, not its first two.
-    let notes = out.matches("==>").count();
-    assert!(notes >= 1, "{out}");
+fn tail_lists_recently_changed_notes() {
+    let out = call(
+        "posix-tail",
+        "tail",
+        json!({ "timeframe": "7d", "lines": 2 }),
+    );
+    assert!(out.contains("file_path"), "{out}");
+    assert!(out.contains("updated_at"), "{out}");
+    assert!(!out.contains("==>"), "{out}");
 }
 
 #[test]
@@ -328,4 +331,71 @@ fn every_posix_tool_is_advertised() {
             "{name} must be advertised: {tools:?}"
         );
     }
+}
+
+#[test]
+fn find_accepts_the_reference_meta_name_depth_and_paging() {
+    let out = call(
+        "posix-find-reference",
+        "find",
+        json!({
+            "meta": ["status=active"],
+            "name": "*.md",
+            "depth": 2,
+            "page": 1,
+            "page_size": 5,
+        }),
+    );
+    assert!(!out.contains("No notes match"), "{out}");
+    assert!(out.contains("frontmatter.md"), "{out}");
+}
+
+#[test]
+fn ls_paginates_its_entries() {
+    let all = call(
+        "posix-ls-all",
+        "ls",
+        json!({ "path": "notes", "page_size": 100 }),
+    );
+    let first = call(
+        "posix-ls-page",
+        "ls",
+        json!({ "path": "notes", "page": 1, "page_size": 1 }),
+    );
+    assert_eq!(first.lines().count(), 1, "{first}");
+    assert!(all.lines().count() >= first.lines().count(), "{all}");
+}
+
+#[test]
+fn man_accepts_the_reference_page_and_query_arguments() {
+    let page = call(
+        "posix-man-page-arg",
+        "man",
+        json!({ "page": "search-notes(3)" }),
+    );
+    assert!(page.contains("## SYNOPSIS"), "{page}");
+    let hits = call("posix-man-query", "man", json!({ "query": "search" }));
+    assert!(hits.contains("search-notes"), "{hits}");
+}
+
+#[test]
+fn grep_paginates_and_reports_missing_semantic_runtime() {
+    let first = call(
+        "posix-grep-page",
+        "grep",
+        json!({ "pattern": "e", "page": 1, "page_size": 1 }),
+    );
+    assert!(!first.contains("No matches"), "{first}");
+    assert_eq!(first.lines().count(), 1, "{first}");
+
+    let (dir, vault, mut requests) = session("posix-grep-semantic");
+    requests.push(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "grep", "arguments": {"pattern": "rust", "semantic": true}}
+    }));
+    let output = Session::new(&vault, dir.join("memory.db")).run(&requests);
+    let error = frame_of(&output.frames, 2)["error"]["message"]
+        .as_str()
+        .expect("semantic grep without a runtime must fail");
+    assert!(error.contains("embedding runtime"), "{error}");
 }
