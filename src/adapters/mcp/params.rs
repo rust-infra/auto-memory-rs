@@ -296,6 +296,13 @@ pub(crate) struct SearchNotesParams {
     /// The text query; a request without one is filter-only.
     #[serde(deserialize_with = "lax")]
     pub(crate) query: Option<String>,
+    /// Per-call project route (name or permalink). The dispatcher applies the route;
+    /// retaining the field lets `search_notes` suppress the all-projects fan-out.
+    #[serde(deserialize_with = "lax")]
+    pub(crate) project: Option<String>,
+    /// Per-call project route by external id.
+    #[serde(deserialize_with = "lax")]
+    pub(crate) project_id: Option<String>,
     /// `text` (default), `title`, `permalink`, `vector`, `semantic` or `hybrid`.
     #[serde(deserialize_with = "lax")]
     pub(crate) search_type: Option<String>,

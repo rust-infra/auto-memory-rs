@@ -344,8 +344,10 @@ Twenty-six tools are exposed: the note family (`write_note`, `read_note`, `view_
 navigation (`list_directory`), activity (`recent_activity`), the POSIX read set (`cat`,
 `grep`, `ls`, `find`, `tail`, `man`), projects
 (`list_memory_projects`, `create_memory_project`, `delete_project`), the schema tools
-(`schema_validate`, `schema_infer`, `schema_diff`), and `auto_memory_diagnostics`. The server is
-always constrained to one project; use the CLI for project lifecycle and for indexing.
+(`schema_validate`, `schema_infer`, `schema_diff`), and `auto_memory_diagnostics`. A server
+started with `--project` is constrained to that project; without the flag, a call may route to
+another registered project with `project` or `project_id`, and the project lifecycle tools work.
+Use the CLI for indexing.
 
 `--read-only` hides the six mutating tools (`write_note`, `edit_note`, `move_note`,
 `delete_note`, `create_memory_project`, `delete_project`) and refuses them if called, leaving

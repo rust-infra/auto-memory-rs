@@ -3619,6 +3619,9 @@ async fn mcp_command(args: McpArgs) -> ExitCode {
         None if http => McpTransport::Http,
         None => McpTransport::Stdio,
     };
+    // Reference single-project mode is exactly an explicit `--project`; without it the
+    // session may route each call to another registered project.
+    let constrained = project.is_some();
     let Some((index, user)) = cli_index(index) else {
         return ExitCode::FAILURE;
     };
@@ -3714,6 +3717,7 @@ async fn mcp_command(args: McpArgs) -> ExitCode {
         if read_only {
             server = server.with_read_only(true);
         }
+        server = server.with_constrained(constrained);
         if let Some(provider) = provider {
             server = server.with_provider(provider);
         }
@@ -3771,6 +3775,7 @@ async fn mcp_command(args: McpArgs) -> ExitCode {
     if read_only {
         server = server.with_read_only(true);
     }
+    server = server.with_constrained(constrained);
     if let Some(provider) = provider {
         server = server.with_provider(provider);
     }

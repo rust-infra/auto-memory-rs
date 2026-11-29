@@ -101,8 +101,15 @@ Fixed in this pass, each with a regression test:
   `--depth`, paging and `--json`; `ls` and `grep` paginate, and `grep --semantic` uses
   the embedding runtime; `man` takes `--page` and `--query`.
 
-Still open (next batches): H1 is out of scope by decision; H11 per-call project routing;
-and the remaining config keys.
+- **H11** a server started with `--project` stays constrained and ignores per-call
+  project arguments, as the reference does; without it, `project`/`project_id` route
+  each call (including a routed `search_notes` overriding `search_all_projects`), and
+  `list_memory_projects`/`create_memory_project`/`delete_project` work. The initial
+  default scope still comes from the registered vault or `default_project`, so an
+  entirely empty index still needs `project add` before startup.
+
+Still open (next batches): H1 is out of scope by decision; and the remaining config
+keys.
 
 The sections below are the original audit findings, kept as the evidence record.
 

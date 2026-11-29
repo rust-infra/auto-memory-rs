@@ -108,7 +108,8 @@ discoveries, plans, preferences, and connected reference material.
 ## Start usefully
 
 1. Call `recent_activity` to orient in the user's existing notes.
-2. This server is pinned to one project; its notes are the project you are working in.
+2. A server started with `--project` is pinned to that project. Otherwise pass
+   `project` or `project_id` on a call to reach another registered project.
 3. No recent activity does not prove the knowledge base is empty. If the user appears
    new, explain the shared-memory loop and offer a useful first note. Wait for
    agreement before creating it.
@@ -428,6 +429,16 @@ impl ToolName {
 }
 
 /// One MCP session bound to a project.
+/// The server's default scope, saved while one call is routed elsewhere.
+struct SavedScope {
+    project_id: i64,
+    project_name: String,
+    project_external_id: String,
+    permalink: String,
+    vault: std::path::PathBuf,
+}
+
+/// One MCP session: tools over one indexed project.
 pub struct McpServer<'a> {
     store: &'a mut Store,
     project_id: i64,
@@ -459,6 +470,10 @@ pub struct McpServer<'a> {
     /// `default_search_type`). `None` falls back to `hybrid` when a provider is
     /// attached, else `text`.
     default_search_type: Option<String>,
+    /// When true, a per-call `project`/`project_id` is ignored (reference
+    /// `BASIC_MEMORY_MCP_PROJECT` single-project mode). `auto-memory mcp --project`
+    /// pins the server; without the flag one session may route between projects.
+    constrained: bool,
 }
 
 /// What one `search_notes` call turned into.
@@ -554,6 +569,7 @@ impl<'a> McpServer<'a> {
             default_search_type: crate::config::load_user_config()
                 .values()
                 .and_then(|config| config.default_search_type.clone()),
+            constrained: true,
             reranker: None,
             reranker_candidates: DEFAULT_RERANKER_CANDIDATES,
             reranker_max_document_chars: DEFAULT_RERANKER_MAX_DOCUMENT_CHARS,
@@ -566,6 +582,17 @@ impl<'a> McpServer<'a> {
     #[must_use]
     pub fn with_read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
+        self
+    }
+
+    /// Whether per-call `project`/`project_id` arguments are honored.
+    ///
+    /// The reference constrains a server started with `--project` and leaves it
+    /// unconstrained otherwise; an unconstrained server still has a default scope for
+    /// calls that name no project.
+    #[must_use]
+    pub fn with_constrained(mut self, constrained: bool) -> Self {
+        self.constrained = constrained;
         self
     }
 
@@ -761,6 +788,79 @@ impl<'a> McpServer<'a> {
                 message: format!("tool not available in read-only mode: {name}"),
             });
         }
+        // An unconstrained server resolves a per-call `project`/`project_id` before
+        // dispatch, and restores its default scope afterward even when the tool fails.
+        let saved = self.enter_call_scope(&arguments).await?;
+        let result = self.call_tool_scoped(tool, &arguments).await;
+        self.restore_call_scope(saved);
+        result
+    }
+
+    /// Resolve and apply an explicit per-call project scope.
+    async fn enter_call_scope(&mut self, arguments: &Value) -> Result<Option<SavedScope>> {
+        if self.constrained {
+            return Ok(None);
+        }
+        let requested = arguments
+            .get("project_id")
+            .and_then(|value| {
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| value.as_i64().map(|id| id.to_string()))
+            })
+            .or_else(|| {
+                arguments
+                    .get("project")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            });
+        let Some(requested) = requested else {
+            return Ok(None);
+        };
+        let projects = self.store.projects().await?;
+        let Some(row) = projects.iter().find(|project| {
+            project.external_id == requested
+                || project.name == requested
+                || project.permalink == requested
+        }) else {
+            return Err(Error::InvalidArgument {
+                message: format!(
+                    "unknown project '{requested}'. Known projects: {}",
+                    projects
+                        .iter()
+                        .map(|project| project.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            });
+        };
+        if row.id == self.project_id {
+            return Ok(None);
+        }
+        let row = row.clone();
+        Ok(Some(SavedScope {
+            project_id: std::mem::replace(&mut self.project_id, row.id),
+            project_name: std::mem::replace(&mut self.project_name, row.name),
+            project_external_id: std::mem::replace(&mut self.project_external_id, row.external_id),
+            permalink: std::mem::replace(&mut self.permalink, row.permalink),
+            vault: std::mem::replace(&mut self.vault, std::path::PathBuf::from(row.path)),
+        }))
+    }
+
+    fn restore_call_scope(&mut self, saved: Option<SavedScope>) {
+        let Some(saved) = saved else {
+            return;
+        };
+        self.project_id = saved.project_id;
+        self.project_name = saved.project_name;
+        self.project_external_id = saved.project_external_id;
+        self.permalink = saved.permalink;
+        self.vault = saved.vault;
+    }
+
+    /// Dispatch one tool with its arguments. The caller owns scope and read-only checks.
+    async fn call_tool_scoped(&mut self, tool: ToolName, arguments: &Value) -> Result<Value> {
         // Every branch returns a complete MCP tool result. Text surfaces (for
         // example `build_context(output_format="text")`) must not be re-encoded as
         // JSON, so wrapping happens once, here and in the helpers below. The match is
@@ -1936,12 +2036,16 @@ impl<'a> McpServer<'a> {
         let output_format = params.output_format();
         // `projects` implies the cross-project path even without `search_all_projects`:
         // naming any project has to be honored through the merge, and an unknown name must
-        // fail the call rather than be ignored.
-        let spans_projects = params.search_all_projects.unwrap_or(false)
-            || params
-                .projects
-                .as_ref()
-                .is_some_and(|projects| !projects.is_empty());
+        // fail the call rather than be ignored. A per-call `project`/`project_id` route
+        // wins: the reference searches only that project even when `search_all_projects`
+        // is also set.
+        let routed = !self.constrained && (params.project.is_some() || params.project_id.is_some());
+        let spans_projects = !routed
+            && (params.search_all_projects.unwrap_or(false)
+                || params
+                    .projects
+                    .as_ref()
+                    .is_some_and(|projects| !projects.is_empty()));
         if spans_projects {
             return self.search_all_projects(params, output_format).await;
         }
@@ -2614,7 +2718,7 @@ impl<'a> McpServer<'a> {
                     "description": "How to use this knowledge base: what to write, how to search, and which tool to reach for.",
                     "arguments": [{
                         "name": "project",
-                        "description": "Project to orient in (this server is pinned to one project).",
+                        "description": "Project to orient in (defaults to the session's project).",
                         "required": false,
                     }],
                 },
@@ -3392,8 +3496,28 @@ impl<'a> McpServer<'a> {
             return json_result(json!({
                 "projects": merged,
                 "default_project": default_project,
-                "constrained_project": self.project_name,
+                "constrained_project": if self.constrained {
+                    json!(self.project_name)
+                } else {
+                    Value::Null
+                },
             }));
+        }
+        if !self.constrained {
+            let mut lines = vec!["Projects:".to_owned()];
+            for project in &projects {
+                lines.push(format!(
+                    "  {}  {}{}",
+                    project.name,
+                    project.path,
+                    if project.id == self.project_id {
+                        "  (default)"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            return Ok(text_result(lines.join("\n")));
         }
         Ok(text_result(format!(
             "Project: {}\n\nNote: This MCP server is constrained to a single project.\nAll operations will automatically use this project.",
@@ -3401,41 +3525,83 @@ impl<'a> McpServer<'a> {
         )))
     }
 
-    /// Project creation through a `--project`-constrained server is refused.
-    ///
-    /// The reference short-circuits on `BASIC_MEMORY_MCP_PROJECT` before opening any
-    /// routed client; `auto-memory mcp` is always constrained to one project, so this is
-    /// the whole surface rather than an error path. Project lifecycle belongs to the CLI.
+    /// Create a project unless the server is pinned to one by `--project`.
     async fn create_memory_project(&mut self, params: &CreateMemoryProjectParams) -> Result<Value> {
         let project_name = required_str(params.project_name.as_deref(), "project_name")?;
+        if self.constrained {
+            if params.output_format().is_json() {
+                return json_result(json!({
+                    "name": project_name,
+                    "path": params.project_path.as_deref().unwrap_or_default(),
+                    "is_default": false,
+                    "created": false,
+                    "already_exists": false,
+                    "error": "PROJECT_CONSTRAINED",
+                    "message": format!(
+                        "Project creation disabled - MCP server is constrained to project '{}'.",
+                        self.project_name
+                    ),
+                }));
+            }
+            return Ok(text_result(format!(
+                "# Error\n\nProject creation disabled - MCP server is constrained to project '{}'.\nUse the CLI to create projects: `auto-memory project add \"{project_name}\" \"{}\"`",
+                self.project_name,
+                params.project_path.as_deref().unwrap_or_default()
+            )));
+        }
+
+        let project_path = required_str(params.project_path.as_deref(), "project_path")?;
+        let permalink = crate::domain::permalink::generate_permalink(project_name);
+        let already_exists = self.store.project_by_permalink(&permalink).await?.is_some();
+        let path = std::path::PathBuf::from(project_path);
+        std::fs::create_dir_all(&path)?;
+        let project_id = self
+            .store
+            .upsert_project(project_name, &permalink, project_path)
+            .await?;
+        let mut service =
+            IndexService::new(self.store, project_id, &path, IndexOptions::new(&permalink));
+        let report = service.reconcile().await?;
+        drop(service);
         if params.output_format().is_json() {
             return json_result(json!({
                 "name": project_name,
-                "path": params.project_path.as_deref().unwrap_or_default(),
+                "path": project_path,
+                "permalink": permalink,
                 "is_default": false,
-                "created": false,
-                "already_exists": false,
-                "error": "PROJECT_CONSTRAINED",
-                "message": format!(
-                    "Project creation disabled - MCP server is constrained to project '{}'.",
-                    self.project_name
-                ),
+                "created": !already_exists,
+                "already_exists": already_exists,
+                "indexed": report,
             }));
         }
         Ok(text_result(format!(
-            "# Error\n\nProject creation disabled - MCP server is constrained to project '{}'.\nUse the CLI to create projects: `auto-memory project add \"{project_name}\" \"{}\"`",
-            self.project_name,
-            params.project_path.as_deref().unwrap_or_default()
+            "# Project {}\n\n- name: {project_name}\n- path: {project_path}\n- permalink: {permalink}",
+            if already_exists { "Updated" } else { "Created" }
         )))
     }
 
-    /// Project deletion through a `--project`-constrained server is refused.
+    /// Delete a project unless the server is pinned to one by `--project`.
     async fn delete_project(&mut self, params: &DeleteProjectParams) -> Result<Value> {
-        // The reference requires the argument and echoes it in the hint.
         let project_name = required_str(params.project_name.as_deref(), "project_name")?;
+        if self.constrained {
+            return Ok(text_result(format!(
+                "# Error\n\nProject deletion disabled - MCP server is constrained to project '{}'.\nUse the CLI to delete projects: `auto-memory project remove \"{project_name}\"`",
+                self.project_name
+            )));
+        }
+        let projects = self.store.projects().await?;
+        let Some(row) = projects
+            .iter()
+            .find(|project| project.name == project_name || project.permalink == project_name)
+        else {
+            return Ok(text_result(format!(
+                "# Error\n\nProject not found: '{project_name}'"
+            )));
+        };
+        let permalink = row.permalink.clone();
+        self.store.delete_project(&permalink).await?;
         Ok(text_result(format!(
-            "# Error\n\nProject deletion disabled - MCP server is constrained to project '{}'.\nUse the CLI to delete projects: `auto-memory project remove \"{project_name}\"`",
-            self.project_name
+            "# Project Removed\n\n- name: {project_name}\n- permalink: {permalink}\n\nThe note files were left on disk."
         )))
     }
 

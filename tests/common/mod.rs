@@ -259,6 +259,16 @@ impl<'a> Session<'a> {
         }
     }
 
+    /// A session without `--project`: the default scope comes from the registered
+    /// vault, but each call may route with `project`/`project_id`.
+    pub fn unconstrained(vault: &'a Path, index: impl Into<PathBuf>) -> Self {
+        Self {
+            vault,
+            index: index.into(),
+            args: Vec::new(),
+        }
+    }
+
     /// Append extra `auto-memory mcp` arguments.
     #[must_use]
     pub fn with_args<I, S>(mut self, args: I) -> Self

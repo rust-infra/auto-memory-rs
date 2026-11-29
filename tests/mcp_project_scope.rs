@@ -245,3 +245,149 @@ fn a_single_project_page_stamps_the_project_ids_without_a_name() {
         );
     }
 }
+
+/// Register both projects (idempotently) and return the index path.
+fn register(
+    dir: &Scratch,
+    alpha: &std::path::PathBuf,
+    beta: &std::path::PathBuf,
+) -> std::path::PathBuf {
+    let index = dir.join("memory.db");
+    for (name, vault) in [("oracle", alpha), ("beta", beta)] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_auto-memory"))
+            .args(["project", "add", name])
+            .arg(vault)
+            .arg("--index")
+            .arg(&index)
+            .output()
+            .expect("project add");
+        assert!(output.status.success(), "project add {name} failed");
+    }
+    index
+}
+
+#[test]
+fn an_unconstrained_session_routes_reads_and_writes_per_call() {
+    let (dir, alpha, beta) = two_projects("projects-routing");
+    let index = register(&dir, &alpha, &beta);
+    let requests = vec![
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+               "params": {"protocolVersion": "2024-11-05", "capabilities": {}}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+               "params": {"name": "read_note",
+                          "arguments": {"identifier": "note.md", "project": "beta"}}}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+               "params": {"name": "write_note",
+                          "arguments": {"title": "Routed", "project": "beta",
+                                        "content": "# Routed\n\n- [fact] written through beta\n"}}}),
+    ];
+    let output = Session::unconstrained(&alpha, &index).run(&requests);
+    let read = common::text_payload(frame_of(&output.frames, 2));
+    assert!(
+        read.contains("Beta Note"),
+        "the read must route to beta: {read}"
+    );
+    let write = frame_of(&output.frames, 3);
+    assert!(write.get("error").is_none(), "{write}");
+    assert!(
+        beta.join("Routed.md").is_file(),
+        "the write must land in the beta vault"
+    );
+    assert!(
+        !alpha.join("Routed.md").exists(),
+        "the write must not touch the default vault"
+    );
+}
+
+#[test]
+fn a_constrained_session_ignores_a_per_call_project() {
+    let (dir, alpha, beta) = two_projects("projects-constrained-ignore");
+    let index = register(&dir, &alpha, &beta);
+    let requests = vec![
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+               "params": {"protocolVersion": "2024-11-05", "capabilities": {}}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+               "params": {"name": "read_note",
+                          "arguments": {"identifier": "note.md", "project": "beta"}}}),
+    ];
+    let output = Session::new(&alpha, &index).run(&requests);
+    let read = common::text_payload(frame_of(&output.frames, 2));
+    assert!(
+        read.contains("Alpha Note"),
+        "single-project mode pins the default project: {read}"
+    );
+}
+
+#[test]
+fn an_unconstrained_session_lists_creates_and_deletes_projects() {
+    let (dir, alpha, beta) = two_projects("projects-admin");
+    let index = register(&dir, &alpha, &beta);
+    let gamma = dir.join("gamma-vault");
+    let requests = vec![
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+               "params": {"protocolVersion": "2024-11-05", "capabilities": {}}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+               "params": {"name": "list_memory_projects",
+                          "arguments": {"output_format": "json"}}}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+               "params": {"name": "create_memory_project",
+                          "arguments": {"project_name": "gamma",
+                                        "project_path": gamma.to_string_lossy(),
+                                        "output_format": "json"}}}),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+               "params": {"name": "delete_project",
+                          "arguments": {"project_name": "gamma"}}}),
+    ];
+    let output = Session::unconstrained(&alpha, &index).run(&requests);
+    let listed = payload(frame_of(&output.frames, 2));
+    assert!(listed["constrained_project"].is_null(), "{listed}");
+    assert_eq!(
+        listed["projects"].as_array().expect("projects").len(),
+        2,
+        "{listed}"
+    );
+    let created = payload(frame_of(&output.frames, 3));
+    assert_eq!(created["created"], true, "{created}");
+    assert!(gamma.is_dir(), "the project directory must exist");
+    let deleted = common::text_payload(frame_of(&output.frames, 4));
+    assert!(deleted.contains("Project Removed"), "{deleted}");
+    assert!(gamma.is_dir(), "delete_project leaves note files on disk");
+}
+
+#[test]
+fn a_per_call_project_wins_over_the_all_projects_flag() {
+    let (dir, alpha, beta) = two_projects("projects-route-search");
+    let index = register(&dir, &alpha, &beta);
+    let requests = vec![
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+               "params": {"protocolVersion": "2024-11-05", "capabilities": {}}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+               "params": {"name": "search_notes",
+                          "arguments": {"query": "shared", "project": "beta",
+                                        "search_all_projects": true,
+                                        "output_format": "json", "page_size": 50}}}),
+    ];
+    let output = Session::unconstrained(&alpha, &index).run(&requests);
+    let page = payload(frame_of(&output.frames, 2));
+    assert_eq!(page["total"], 1, "{page}");
+    assert_eq!(page["results"][0]["title"], "Beta Note", "{page}");
+}
+
+#[test]
+fn an_unknown_per_call_project_is_an_error() {
+    let (dir, alpha, beta) = two_projects("projects-route-unknown");
+    let index = register(&dir, &alpha, &beta);
+    let requests = vec![
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+               "params": {"protocolVersion": "2024-11-05", "capabilities": {}}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+               "params": {"name": "read_note",
+                          "arguments": {"identifier": "note.md", "project": "gamma"}}}),
+    ];
+    let output = Session::unconstrained(&alpha, &index).run(&requests);
+    let error = frame_of(&output.frames, 2)["error"]["message"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(error.contains("unknown project 'gamma'"), "{error}");
+    assert!(error.contains("beta"), "{error}");
+}

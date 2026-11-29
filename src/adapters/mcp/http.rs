@@ -90,6 +90,7 @@ pub struct HttpServer {
     permalink: String,
     vault: PathBuf,
     read_only: bool,
+    constrained: bool,
     provider: Option<Arc<dyn EmbeddingProvider + Send + Sync>>,
     reranker: Option<Arc<dyn RerankProvider + Send + Sync>>,
     reranker_candidates: usize,
@@ -114,6 +115,7 @@ impl HttpServer {
             permalink: permalink.into(),
             vault: vault.into(),
             read_only: false,
+            constrained: true,
             provider: None,
             reranker: None,
             reranker_candidates: DEFAULT_RERANKER_CANDIDATES,
@@ -131,7 +133,8 @@ impl HttpServer {
             &self.permalink,
             &self.vault,
         )
-        .with_read_only(self.read_only);
+        .with_read_only(self.read_only)
+        .with_constrained(self.constrained);
         if let Some(provider) = &self.provider {
             server = server.with_provider(Arc::clone(provider));
         }
@@ -149,6 +152,13 @@ impl HttpServer {
     #[must_use]
     pub fn with_read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
+        self
+    }
+
+    /// Whether per-call `project`/`project_id` arguments are honored.
+    #[must_use]
+    pub fn with_constrained(mut self, constrained: bool) -> Self {
+        self.constrained = constrained;
         self
     }
 
@@ -225,6 +235,7 @@ impl HttpServer {
             &self.vault,
         )
         .with_read_only(self.read_only)
+        .with_constrained(self.constrained)
         .with_client_info(client_info);
         if let Some(provider) = &self.provider {
             server = server.with_provider(Arc::clone(provider));
@@ -260,7 +271,8 @@ impl HttpServer {
             &self.permalink,
             &self.vault,
         )
-        .with_read_only(self.read_only);
+        .with_read_only(self.read_only)
+        .with_constrained(self.constrained);
         if let Some(provider) = &self.provider {
             server = server.with_provider(Arc::clone(provider));
         }
