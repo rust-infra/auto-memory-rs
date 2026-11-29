@@ -1038,6 +1038,9 @@ impl<'a> McpServer<'a> {
                 )
                 .await?;
         }
+        if let Err(error) = self.sync_written_vectors(&written.file_path).await {
+            tracing::warn!(%error, path = %written.file_path, "write-time embedding failed");
+        }
 
         // Upstream 0.24.0 (#1259, #1718): a *create* on a server with semantic search
         // probes the vector index with the new note's title and opening content, and
@@ -1230,6 +1233,9 @@ impl<'a> McpServer<'a> {
                 )
                 .await?;
         }
+        if let Err(error) = self.sync_written_vectors(&document.file_path).await {
+            tracing::warn!(%error, path = %document.file_path, "edit-time embedding failed");
+        }
 
         if output_format.is_json() {
             return json_result(json!({
@@ -1416,6 +1422,9 @@ impl<'a> McpServer<'a> {
                 )
                 .await?;
         }
+        if let Err(error) = self.sync_written_vectors(&moved.file_path).await {
+            tracing::warn!(%error, path = %moved.file_path, "move-time embedding failed");
+        }
         move_result(
             output_format,
             json!({
@@ -1476,6 +1485,9 @@ impl<'a> McpServer<'a> {
                                 None,
                             )
                             .await?;
+                    }
+                    if let Err(error) = self.sync_written_vectors(&target).await {
+                        tracing::warn!(%error, path = %target, "directory-move embedding failed");
                     }
                     moved.push(target);
                 }
@@ -1597,6 +1609,9 @@ impl<'a> McpServer<'a> {
             let mut notes = self.notes();
             notes.delete_note(&entity.file_path).await?;
         }
+        self.store
+            .delete_entity_vectors(self.project_id, entity.id)
+            .await?;
         if output_format.is_json() {
             return json_result(json!({
                 "deleted": true,
@@ -1647,6 +1662,15 @@ impl<'a> McpServer<'a> {
         let mut deleted: Vec<String> = Vec::new();
         let mut failed: Vec<String> = Vec::new();
         for file in &files {
+            if let Some(entry) = self
+                .store
+                .entity_by_file_path(self.project_id, file)
+                .await?
+            {
+                self.store
+                    .delete_entity_vectors(self.project_id, entry.id)
+                    .await?;
+            }
             let mut notes = self.notes();
             match notes.delete_note(file).await {
                 Ok(_) => deleted.push(file.clone()),
@@ -2409,6 +2433,31 @@ impl<'a> McpServer<'a> {
         Ok(notes)
     }
 
+    /// Re-embed one written/moved note when a semantic runtime is attached.
+    ///
+    /// Reference accepted-note materialization embeds after indexing; doing it here
+    /// keeps a newly written note searchable semantically without a project-wide
+    /// `reindex --embeddings`. A failure is logged and never fails the write.
+    async fn sync_written_vectors(&mut self, file_path: &str) -> Result<()> {
+        let Some(provider) = self.provider.clone() else {
+            return Ok(());
+        };
+        let Some(entity) = self
+            .store
+            .entity_by_file_path(self.project_id, file_path)
+            .await?
+        else {
+            return Ok(());
+        };
+        let options = crate::indexing::IndexOptions::new(&self.permalink);
+        let mut service =
+            crate::indexing::IndexService::new(self.store, self.project_id, &self.vault, options);
+        service
+            .reindex_entity_embeddings(provider.as_ref(), entity.id)
+            .await?;
+        Ok(())
+    }
+
     /// Notes a freshly created note looks like (upstream 0.24.0 #1259, #1718).
     ///
     /// The probe is the new note's title plus its opening content, embedded and searched
@@ -2445,7 +2494,12 @@ impl<'a> McpServer<'a> {
         // with an inline fence could still carry one; the probe only needs the opening.
         let opening: String = content.chars().take(PROBE_CHARS).collect();
         let probe = format!("{title}\n\n{opening}");
-        let query_vector = provider.embed_query(&probe)?;
+        // The advisory is not part of the write contract: a provider that cannot
+        // embed the probe (an offline fixture, a model error) answers "no
+        // suggestions" instead of failing a note that was already written.
+        let Ok(query_vector) = provider.embed_query(&probe) else {
+            return Ok(Vec::new());
+        };
         let options = crate::search::vector::VectorSearchOptions {
             min_similarity: SIMILARITY_FLOOR,
             page: 1,

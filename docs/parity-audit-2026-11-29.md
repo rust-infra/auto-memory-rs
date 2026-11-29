@@ -27,6 +27,9 @@ Fixed in this pass, each with a regression test:
 - **H4** permalink collisions: desired permalinks are suffixed (`-1`, `-2`, …), an
   existing note keeps its stored permalink on overwrite, and a write whose path differs
   only by case targets the existing note (reference `detect_potential_file_conflicts`).
+- **H5 (write path)** an accepted MCP write/edit/move embeds the note immediately when
+  an embedding runtime is attached; deletes clear the entity's vectors. A Watch/CLI
+  pass still only refreshes text until `reindex --embeddings`.
 - **H6** default search type: an un-typed `search_notes` call uses
   `default_search_type` (new config key), else `hybrid` when an embedding runtime is
   attached, else `text`; Boolean queries stay text.
@@ -48,7 +51,7 @@ Fixed in this pass, each with a regression test:
 - **`embed: false`** per-entity opt-out is honored by `reindex --embeddings` and by the
   readiness counts.
 
-Still open (next batches): H1 is out of scope by decision; H5 write-time embeddings;
+Still open (next batches): H1 is out of scope by decision; H5's watch/CLI path;
 H11 per-call project routing; H12 prompt/resource/HTTP surface; the POSIX verb flags;
 metadata/tags/note_types filter semantics; compact/ordering/attribution/CJK retrieval;
 the 50k vector admission cap; checksum atomicity; deleted-note vector cleanup; watcher

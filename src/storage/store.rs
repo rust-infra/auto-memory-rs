@@ -335,6 +335,60 @@ impl Store {
         }).await
     }
 
+    /// Read the semantic chunk inputs owned by one entity.
+    pub async fn semantic_rows_for_entity(
+        &self,
+        project_id: i64,
+        entity_id: i64,
+    ) -> Result<Vec<SemanticRow>> {
+        self.call(move |conn| {
+            let mut statement = conn.prepare(
+                "SELECT id, type, title, permalink, content_snippet, category, relation_type, entity_id
+                   FROM search_index
+                  WHERE project_id = ?1 AND entity_id = ?2
+                  ORDER BY type, id",
+            )?;
+            let rows = statement
+                .query_map(params![project_id, entity_id], |row| {
+                    Ok(SemanticRow {
+                        id: row.get(0)?,
+                        item_type: row.get(1)?,
+                        title: row.get(2)?,
+                        permalink: row.get(3)?,
+                        content_snippet: row.get(4)?,
+                        category: row.get(5)?,
+                        relation_type: row.get(6)?,
+                        entity_id: row.get(7)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        }).await
+    }
+
+    /// Remove one entity's vector manifest and `vec0` rows.
+    pub async fn delete_entity_vectors(&mut self, project_id: i64, entity_id: i64) -> Result<()> {
+        self.call(move |conn| {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "DELETE FROM search_vector_embeddings
+                  WHERE rowid IN (
+                      SELECT id FROM search_vector_chunks
+                       WHERE project_id = ?1 AND entity_id = ?2
+                  )",
+                params![project_id, entity_id],
+            )?;
+            tx.execute(
+                "DELETE FROM search_vector_chunks
+                  WHERE project_id = ?1 AND entity_id = ?2",
+                params![project_id, entity_id],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Run a text search against this index.
     pub async fn search_text(
         &self,
@@ -1423,6 +1477,40 @@ impl Store {
         .await
     }
 
+    /// Reusable vectors for one entity (per-entity write sync).
+    pub async fn entity_vector_embeddings(
+        &self,
+        project_id: i64,
+        entity_id: i64,
+        model: &str,
+    ) -> Result<HashMap<String, (String, Vec<f32>)>> {
+        let model = model.to_owned();
+        self.call(move |conn| {
+            let mut statement = conn.prepare(
+                "SELECT c.chunk_key, c.source_hash, e.embedding
+                   FROM search_vector_chunks c
+                   JOIN search_vector_embeddings e ON e.rowid = c.id
+                  WHERE c.project_id = ?1 AND c.entity_id = ?2
+                    AND c.embedding_model = ?3
+                    AND c.embedding_status = 'ready' AND e.source_hash = c.source_hash",
+            )?;
+            let rows = statement.query_map(params![project_id, entity_id, model], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })?;
+            let mut embeddings = HashMap::new();
+            for row in rows {
+                let (chunk_key, source_hash, blob) = row?;
+                embeddings.insert(chunk_key, (source_hash, decode_vector(&blob)));
+            }
+            Ok(embeddings)
+        })
+        .await
+    }
+
     /// Replace a project's vector index with `rows`.
     ///
     /// The reference maintains the same rows incrementally (pending → ready across
@@ -1434,23 +1522,66 @@ impl Store {
         model: &str,
         rows: &[VectorRow],
     ) -> Result<usize> {
+        self.replace_vector_scope(project_id, None, model, rows)
+            .await
+    }
+
+    /// Replace one entity's vector rows, leaving every other entity untouched.
+    ///
+    /// This is the write-path counterpart of [`Self::replace_vector_index`]: an
+    /// accepted note is embedded immediately instead of waiting for a project-wide
+    /// `reindex --embeddings`.
+    pub async fn replace_entity_vector_index(
+        &mut self,
+        project_id: i64,
+        entity_id: i64,
+        model: &str,
+        rows: &[VectorRow],
+    ) -> Result<usize> {
+        self.replace_vector_scope(project_id, Some(entity_id), model, rows)
+            .await
+    }
+
+    async fn replace_vector_scope(
+        &mut self,
+        project_id: i64,
+        entity_id: Option<i64>,
+        model: &str,
+        rows: &[VectorRow],
+    ) -> Result<usize> {
         let model = model.to_owned();
         let rows = rows.to_vec();
         let row_count = rows.len();
         self.call(move |conn| {
             let now = timeframe::now_storage_timestamp();
             let tx = conn.transaction()?;
-            tx.execute(
-                "DELETE FROM search_vector_embeddings
-                  WHERE rowid IN (
-                      SELECT id FROM search_vector_chunks WHERE project_id = ?1
-                  )",
-                [project_id],
-            )?;
-            tx.execute(
-                "DELETE FROM search_vector_chunks WHERE project_id = ?1",
-                [project_id],
-            )?;
+            if let Some(entity_id) = entity_id {
+                tx.execute(
+                    "DELETE FROM search_vector_embeddings
+                      WHERE rowid IN (
+                          SELECT id FROM search_vector_chunks
+                           WHERE project_id = ?1 AND entity_id = ?2
+                      )",
+                    params![project_id, entity_id],
+                )?;
+                tx.execute(
+                    "DELETE FROM search_vector_chunks
+                      WHERE project_id = ?1 AND entity_id = ?2",
+                    params![project_id, entity_id],
+                )?;
+            } else {
+                tx.execute(
+                    "DELETE FROM search_vector_embeddings
+                      WHERE rowid IN (
+                          SELECT id FROM search_vector_chunks WHERE project_id = ?1
+                      )",
+                    [project_id],
+                )?;
+                tx.execute(
+                    "DELETE FROM search_vector_chunks WHERE project_id = ?1",
+                    [project_id],
+                )?;
+            }
             if !rows.is_empty() {
                 // #1788: stage the incoming batch, then write the metadata rows in one
                 // set-based statement instead of one INSERT per chunk.
@@ -1495,17 +1626,31 @@ impl Store {
                        FROM _incoming_vector_chunks",
                     params![project_id, model, VECTOR_INDEX_NAME, now],
                 )?;
-                tx.execute(
-                    "INSERT INTO search_vector_embeddings (rowid, embedding, source_hash)
-                     SELECT c.id, s.embedding, s.source_hash
-                       FROM search_vector_chunks c
-                       JOIN _incoming_vector_chunks s
-                         ON s.entity_id = c.entity_id
-                        AND s.row_key = c.row_key
-                        AND s.chunk_key = c.chunk_key
-                      WHERE c.project_id = ?1",
-                    [project_id],
-                )?;
+                if let Some(entity_id) = entity_id {
+                    tx.execute(
+                        "INSERT INTO search_vector_embeddings (rowid, embedding, source_hash)
+                         SELECT c.id, s.embedding, s.source_hash
+                           FROM search_vector_chunks c
+                           JOIN _incoming_vector_chunks s
+                             ON s.entity_id = c.entity_id
+                            AND s.row_key = c.row_key
+                            AND s.chunk_key = c.chunk_key
+                          WHERE c.project_id = ?1 AND c.entity_id = ?2",
+                        params![project_id, entity_id],
+                    )?;
+                } else {
+                    tx.execute(
+                        "INSERT INTO search_vector_embeddings (rowid, embedding, source_hash)
+                         SELECT c.id, s.embedding, s.source_hash
+                           FROM search_vector_chunks c
+                           JOIN _incoming_vector_chunks s
+                             ON s.entity_id = c.entity_id
+                            AND s.row_key = c.row_key
+                            AND s.chunk_key = c.chunk_key
+                          WHERE c.project_id = ?1",
+                        [project_id],
+                    )?;
+                }
                 tx.execute("DROP TABLE _incoming_vector_chunks", [])?;
             }
             tx.commit()?;

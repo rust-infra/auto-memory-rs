@@ -401,109 +401,53 @@ impl<'a> IndexService<'a> {
             .into_iter()
             .filter(|row| row.entity_id.is_none_or(|id| !opted_out.contains(&id)))
             .collect();
-        let records = build_chunk_records(&rows);
         let existing = self
             .store
             .vector_embeddings(self.project_id, provider.model_name())
             .await?;
-
-        // Fingerprints are per owning search row, so group the chunk records the way
-        // the reference does before writing them.
-        let mut fingerprints: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
-        for row in &rows {
-            let row_key = format!("{}:{}", row.item_type, row.id);
-            let owned: Vec<_> = records
-                .iter()
-                .filter(|record| record.row_key == row_key)
-                .cloned()
-                .collect();
-            if owned.is_empty() {
-                continue;
-            }
-            fingerprints.insert(row_key, entity_fingerprint(&owned));
-        }
-
-        let mut report = EmbeddingReport {
-            chunks: records.len(),
-            reused: 0,
-            embedded: 0,
-        };
-        let mut pending: Vec<&crate::search::chunking::ChunkRecord> = Vec::new();
-        for record in &records {
-            match existing.get(&record.chunk_key) {
-                Some((source_hash, _)) if *source_hash == record.source_hash => {
-                    report.reused += 1;
-                }
-                _ => {
-                    report.embedded += 1;
-                    pending.push(record);
-                }
-            }
-        }
-        let pending_texts: Vec<String> = pending
-            .iter()
-            .map(|record| record.chunk_text.clone())
-            .collect();
-        let embedded = provider.embed_documents(&pending_texts)?;
-        if embedded.len() != pending_texts.len() {
-            return Err(crate::error::Error::Embedding {
-                message: format!(
-                    "provider returned {} vectors for {} chunks",
-                    embedded.len(),
-                    pending_texts.len()
-                ),
-            });
-        }
-        // Keyed by chunk key: several chunks can share one text, and the lookup
-        // below is per chunk.
-        let mut fresh: std::collections::HashMap<&str, Vec<f32>> = std::collections::HashMap::new();
-        for (record, vector) in pending.iter().zip(embedded) {
-            fresh.insert(record.chunk_key.as_str(), vector);
-        }
-
-        // A chunk names its row as `type:id`. `None` — an unparseable key, or a row missing
-        // from `rows` — skips the chunk rather than writing a vector with no owner.
-        let owner_of = |row_key: &str| -> Option<i64> {
-            let (item_type, id) = row_key.split_once(':')?;
-            let id = id.split(':').next()?.parse::<i64>().ok()?;
-            rows.iter()
-                .find(|row| row.item_type == item_type && row.id == id)
-                .and_then(|row| row.entity_id)
-        };
-
-        let mut vector_rows = Vec::with_capacity(records.len());
-        for record in &records {
-            let Some(entity_id) = owner_of(&record.row_key) else {
-                continue;
-            };
-            let vector = match existing.get(&record.chunk_key) {
-                Some((source_hash, vector)) if *source_hash == record.source_hash => vector.clone(),
-                _ => fresh
-                    .get(record.chunk_key.as_str())
-                    .cloned()
-                    .unwrap_or_default(),
-            };
-            if vector.is_empty() {
-                continue;
-            }
-            vector_rows.push(VectorRow {
-                entity_id,
-                chunk_key: record.chunk_key.clone(),
-                row_key: record.row_key.clone(),
-                chunk_text: record.chunk_text.clone(),
-                source_hash: record.source_hash.clone(),
-                // Keyed by `type:id`; the chunk key is content-addressed, so the row is read
-                // from the field that names it.
-                entity_fingerprint: fingerprints
-                    .get(&record.row_key)
-                    .cloned()
-                    .unwrap_or_default(),
-                embedding: vector,
-            });
-        }
+        let (vector_rows, report) = build_embedding_rows(&rows, &existing, provider)?;
         self.store
             .replace_vector_index(self.project_id, provider.model_name(), &vector_rows)
+            .await?;
+        Ok(report)
+    }
+
+    /// Recompute one entity's vectors after an accepted write, edit, move or delete.
+    ///
+    /// Reference accepted-note materialization embeds the note after indexing; a
+    /// project-wide rebuild here would pay for every note on every write. An opted-out
+    /// entity (or a deleted one, whose search rows are gone) is cleared instead.
+    pub async fn reindex_entity_embeddings(
+        &mut self,
+        provider: &dyn EmbeddingProvider,
+        entity_id: i64,
+    ) -> Result<EmbeddingReport> {
+        let opted_out = self
+            .store
+            .embedding_opted_out_entities(self.project_id)
+            .await?;
+        let rows = if opted_out.contains(&entity_id) {
+            Vec::new()
+        } else {
+            self.store
+                .semantic_rows_for_entity(self.project_id, entity_id)
+                .await?
+        };
+        let existing = if rows.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            self.store
+                .entity_vector_embeddings(self.project_id, entity_id, provider.model_name())
+                .await?
+        };
+        let (vector_rows, report) = build_embedding_rows(&rows, &existing, provider)?;
+        self.store
+            .replace_entity_vector_index(
+                self.project_id,
+                entity_id,
+                provider.model_name(),
+                &vector_rows,
+            )
             .await?;
         Ok(report)
     }
@@ -583,6 +527,116 @@ impl<'a> IndexService<'a> {
         }
         Ok(())
     }
+}
+
+/// Build the vector rows for `rows`, reusing any unchanged stored vectors.
+///
+/// Shared by the project-wide rebuild and the per-entity write sync: chunk keys are
+/// content-addressed, so an unchanged `(chunk_key, source_hash)` keeps its vector and
+/// only new or edited text reaches the provider.
+fn build_embedding_rows(
+    rows: &[crate::search::SemanticRow],
+    existing: &std::collections::HashMap<String, (String, Vec<f32>)>,
+    provider: &dyn EmbeddingProvider,
+) -> Result<(Vec<VectorRow>, EmbeddingReport)> {
+    let records = build_chunk_records(rows);
+
+    // Fingerprints are per owning search row, so group the chunk records the way
+    // the reference does before writing them.
+    let mut fingerprints: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for row in rows {
+        let row_key = format!("{}:{}", row.item_type, row.id);
+        let owned: Vec<_> = records
+            .iter()
+            .filter(|record| record.row_key == row_key)
+            .cloned()
+            .collect();
+        if owned.is_empty() {
+            continue;
+        }
+        fingerprints.insert(row_key, entity_fingerprint(&owned));
+    }
+
+    let mut report = EmbeddingReport {
+        chunks: records.len(),
+        reused: 0,
+        embedded: 0,
+    };
+    let mut pending: Vec<&crate::search::chunking::ChunkRecord> = Vec::new();
+    for record in &records {
+        match existing.get(&record.chunk_key) {
+            Some((source_hash, _)) if *source_hash == record.source_hash => {
+                report.reused += 1;
+            }
+            _ => {
+                report.embedded += 1;
+                pending.push(record);
+            }
+        }
+    }
+    let pending_texts: Vec<String> = pending
+        .iter()
+        .map(|record| record.chunk_text.clone())
+        .collect();
+    let embedded = provider.embed_documents(&pending_texts)?;
+    if embedded.len() != pending_texts.len() {
+        return Err(crate::error::Error::Embedding {
+            message: format!(
+                "provider returned {} vectors for {} chunks",
+                embedded.len(),
+                pending_texts.len()
+            ),
+        });
+    }
+    // Keyed by chunk key: several chunks can share one text, and the lookup
+    // below is per chunk.
+    let mut fresh: std::collections::HashMap<&str, Vec<f32>> = std::collections::HashMap::new();
+    for (record, vector) in pending.iter().zip(embedded) {
+        fresh.insert(record.chunk_key.as_str(), vector);
+    }
+
+    // A chunk names its row as `type:id`. `None` — an unparseable key, or a row missing
+    // from `rows` — skips the chunk rather than writing a vector with no owner.
+    let owner_of = |row_key: &str| -> Option<i64> {
+        let (item_type, id) = row_key.split_once(':')?;
+        let id = id.split(':').next()?.parse::<i64>().ok()?;
+        rows.iter()
+            .find(|row| row.item_type == item_type && row.id == id)
+            .and_then(|row| row.entity_id)
+    };
+
+    let mut vector_rows = Vec::with_capacity(records.len());
+    for record in &records {
+        let Some(entity_id) = owner_of(&record.row_key) else {
+            continue;
+        };
+        let vector = match existing.get(&record.chunk_key) {
+            Some((source_hash, vector)) if *source_hash == record.source_hash => vector.clone(),
+            _ => fresh
+                .get(record.chunk_key.as_str())
+                .cloned()
+                .unwrap_or_default(),
+        };
+        if vector.is_empty() {
+            continue;
+        }
+        vector_rows.push(VectorRow {
+            entity_id,
+            chunk_key: record.chunk_key.clone(),
+            row_key: record.row_key.clone(),
+            chunk_text: record.chunk_text.clone(),
+            source_hash: record.source_hash.clone(),
+            // Keyed by `type:id`; the chunk key is content-addressed, so the row is read
+            // from the field that names it.
+            entity_fingerprint: fingerprints
+                .get(&record.row_key)
+                .cloned()
+                .unwrap_or_default(),
+            embedding: vector,
+        });
+    }
+    Ok((vector_rows, report))
 }
 
 #[cfg(test)]
