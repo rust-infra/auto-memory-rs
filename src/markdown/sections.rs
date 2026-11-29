@@ -71,17 +71,12 @@ pub fn split_sections(body: &str) -> Vec<NoteSection> {
     // Collect heading positions first: a section's extent depends on the *next* heading of
     // the same or higher level, which is not known until every heading is found.
     let mut headings: Vec<(usize, u8, String)> = Vec::new();
-    let mut in_fence = false;
+    let fenced = crate::markdown::edit::fenced_code_line_flags(&lines[..total]);
     for (index, line) in lines.iter().enumerate().take(total) {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
+        if fenced[index] {
             continue;
         }
-        if in_fence {
-            continue;
-        }
-        if let Some((level, text)) = parse_heading(trimmed) {
+        if let Some((level, text)) = parse_heading(line.trim_start()) {
             headings.push((index, level, text));
         }
     }

@@ -4623,7 +4623,8 @@ async fn ls_command(args: LsArgs) -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
-    let entries = auto_memory::application::posix::ls(&notes, trimmed);
+    let entries =
+        auto_memory::application::posix::ls(notes.iter().map(|(path, _)| path.as_str()), trimmed);
     if entries.is_empty() {
         return usage(&format!("no files in '{trimmed}'"));
     }
@@ -5867,28 +5868,17 @@ async fn format_command(args: FormatArgs) -> ExitCode {
     let mut skipped = 0;
     let mut errors = 0;
     for file in &files {
-        let extension = file
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .map(str::to_ascii_lowercase);
-        let formatter = extension
-            .as_deref()
-            .and_then(|extension| formatters.get(extension))
-            .cloned()
-            .or_else(|| default_formatter.clone());
-        let Some(formatter) = formatter else {
+        let Some(command) = auto_memory::application::format::command_for_file(
+            file,
+            default_formatter.as_deref(),
+            &formatters,
+        ) else {
             skipped += 1;
             continue;
         };
-        let quoted = shell_quote(file);
-        let rendered = if formatter.contains("{file}") {
-            formatter.replace("{file}", &quoted)
-        } else {
-            format!("{formatter} {quoted}")
-        };
         let output = std::process::Command::new("sh")
             .arg("-c")
-            .arg(&rendered)
+            .arg(&command)
             .output();
         match output {
             Ok(output) if output.status.success() => formatted += 1,
@@ -5938,10 +5928,6 @@ fn formattable_files(root: &Path) -> Vec<PathBuf> {
         .collect();
     files.sort();
     files
-}
-
-fn shell_quote(path: &Path) -> String {
-    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
 }
 
 /// `auto-memory okf <export|check>` — write or validate an OKF bundle.

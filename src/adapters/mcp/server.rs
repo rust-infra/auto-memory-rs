@@ -2943,14 +2943,32 @@ impl<'a> McpServer<'a> {
             .await
     }
 
-    /// Every markdown note in this project as `(relative path, body)`.
+    /// Markdown paths in one vault, without reading note contents.
+    fn vault_paths_at(&self, vault: &std::path::Path) -> Vec<(String, std::path::PathBuf)> {
+        crate::indexing::document::markdown_files(vault)
+    }
+
+    /// Markdown notes under one vault, optionally narrowed to a file or directory.
     ///
     /// The POSIX tools read the vault rather than the index: `cat` and `grep` exist to show
-    /// a caller the file as it is, and a stale index would make them lie.
-    /// Every markdown note under one project vault.
-    fn vault_notes_at(&self, vault: &std::path::Path) -> Result<Vec<(String, String)>> {
+    /// a caller the file as it is, and a stale index would make them lie. Apply the path scope
+    /// before reading bodies, so a directory grep does not load unrelated notes.
+    fn vault_notes_at(
+        &self,
+        vault: &std::path::Path,
+        scope: Option<&str>,
+    ) -> Result<Vec<(String, String)>> {
+        let wanted = scope
+            .map(|path| path.trim_matches('/'))
+            .filter(|path| !path.is_empty());
         let mut notes = Vec::new();
-        for (relative, path) in crate::indexing::document::markdown_files(vault) {
+        for (relative, path) in self.vault_paths_at(vault) {
+            if let Some(wanted) = wanted
+                && relative != wanted
+                && !relative.starts_with(&format!("{wanted}/"))
+            {
+                continue;
+            }
             let body = match std::fs::read_to_string(&path) {
                 Ok(body) => body,
                 Err(error) => {
@@ -2960,10 +2978,13 @@ impl<'a> McpServer<'a> {
             };
             // The tools address the note body, so the frontmatter block is stripped the
             // same way the index does it.
-            let body = crate::markdown::serialize::split_frontmatter(&body)
+            let body = match crate::markdown::serialize::split_frontmatter(&body)
                 .ok()
                 .flatten()
-                .map_or(body.clone(), |(_, rest)| rest.to_owned());
+            {
+                Some((_, body)) => body,
+                None => body,
+            };
             notes.push((relative, body));
         }
         notes.sort_by(|left, right| left.0.cmp(&right.0));
@@ -3092,13 +3113,13 @@ impl<'a> McpServer<'a> {
                 format!("could not read {file_path}: {error}")
             },
         })?;
-        let frontmatter = crate::markdown::serialize::split_frontmatter(&raw)
+        let (frontmatter, body) = match crate::markdown::serialize::split_frontmatter(&raw)
             .ok()
             .flatten()
-            .map(|(mapping, rest)| (mapping, rest));
-        let body = frontmatter
-            .as_ref()
-            .map_or(raw.clone(), |(_, rest)| rest.clone());
+        {
+            Some((mapping, body)) => (Some(mapping), body),
+            None => (None, raw),
+        };
         let options = crate::application::posix::CatOptions {
             section: params.section.clone(),
             start_line: params.start_line.map(|line| line as usize),
@@ -3116,7 +3137,7 @@ impl<'a> McpServer<'a> {
             && params.section.is_none()
             && params.start_line.is_none()
             && params.end_line.is_none()
-            && let Some((mapping, _)) = &frontmatter
+            && let Some(mapping) = &frontmatter
         {
             rendered = format!(
                 "---\n{}---\n\n{rendered}",
@@ -3196,24 +3217,13 @@ impl<'a> McpServer<'a> {
                 .collect();
             return Ok(text_result(lines.join("\n")));
         }
-        let notes = self.vault_notes_at(&scope_vault)?;
         // A `path` narrows the search the same way a shell path argument does: a file
-        // matches exactly, a directory prefix matches everything under it.
-        let scoped: Vec<(String, String)> = match scope_path.as_deref() {
-            None | Some("/") | Some("") => notes,
-            Some(path) => {
-                let wanted = path
-                    .trim_start_matches('/')
-                    .trim_end_matches('/')
-                    .to_owned();
-                notes
-                    .into_iter()
-                    .filter(|(file_path, _)| {
-                        file_path == &wanted || file_path.starts_with(&format!("{wanted}/"))
-                    })
-                    .collect()
-            }
-        };
+        // matches exactly, a directory prefix matches everything under it. Narrow before
+        // opening the files so scoped grep never reads unrelated note bodies.
+        let scope = scope_path
+            .as_deref()
+            .filter(|path| !matches!(*path, "/" | ""));
+        let scoped = self.vault_notes_at(&scope_vault, scope)?;
         let context_lines = params.context_lines.unwrap_or(0) as usize;
         let max_matches = params.max_matches.unwrap_or(100).min(1000) as usize;
         let found = crate::application::posix::grep(&scoped, &pattern, context_lines, max_matches);
@@ -3252,8 +3262,12 @@ impl<'a> McpServer<'a> {
             crate::application::posix::resolve_path(self.store, &self.project_name, path).await?;
         let vault = std::path::PathBuf::from(&resolved.project.path);
         let trimmed = resolved.relative.as_str();
-        let notes = self.vault_notes_at(&vault)?;
-        let entries = crate::application::posix::ls(&notes, trimmed);
+        let paths: Vec<String> = self
+            .vault_paths_at(&vault)
+            .into_iter()
+            .map(|(relative, _)| relative)
+            .collect();
+        let entries = crate::application::posix::ls(paths.iter().map(String::as_str), trimmed);
         if entries.is_empty() {
             return Ok(text_result(format!("No files in '{trimmed}'.")));
         }

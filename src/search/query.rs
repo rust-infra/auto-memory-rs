@@ -151,6 +151,12 @@ pub fn prepare_fts_query(input: &str) -> Option<String> {
 /// channel would change their semantics.
 #[must_use]
 pub fn prepare_script_query(input: &str) -> Option<String> {
+    prepare_script_query_with_classification(input).map(|(prepared, _)| prepared)
+}
+
+/// Prepare a script query and also report whether it took the script-query path.
+#[must_use]
+pub fn prepare_script_query_with_classification(input: &str) -> Option<(String, bool)> {
     let trimmed = input.trim();
     if trimmed.is_empty() || trimmed.contains('"') || has_boolean_operators(trimmed) {
         return None;
@@ -183,13 +189,16 @@ pub fn prepare_script_query(input: &str) -> Option<String> {
         .collect();
     let script_clause = format!("cjk_grams : ({})", phrases.join(" AND "));
     if words.is_empty() {
-        return Some(script_clause);
+        return Some((script_clause, true));
     }
     let word_text = words.join(" ");
     let prepared = prepare_single_term(&word_text, true);
-    Some(format!(
-        "(title : ({prepared}) OR content_stems : ({prepared}) OR \
-         content_snippet : ({prepared})) AND ({script_clause})"
+    Some((
+        format!(
+            "(title : ({prepared}) OR content_stems : ({prepared}) OR \
+             content_snippet : ({prepared})) AND ({script_clause})"
+        ),
+        true,
     ))
 }
 

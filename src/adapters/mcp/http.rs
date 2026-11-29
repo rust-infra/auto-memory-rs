@@ -226,26 +226,9 @@ impl HttpServer {
         // Recovery, not propagation: a poisoned mutex only means one earlier request
         // panicked, and refusing every later call would turn that into an outage.
         let mut store = self.store.lock().await;
-        let mut server = McpServer::new(
-            &mut store,
-            self.project_id,
-            &self.project_name,
-            &self.project_external_id,
-            &self.permalink,
-            &self.vault,
-        )
-        .with_read_only(self.read_only)
-        .with_constrained(self.constrained)
-        .with_client_info(client_info);
-        if let Some(provider) = &self.provider {
-            server = server.with_provider(Arc::clone(provider));
-        }
-        if let Some(reranker) = &self.reranker {
-            server = server
-                .with_reranker(Arc::clone(reranker))
-                .with_reranker_candidates(self.reranker_candidates)
-                .with_reranker_max_document_chars(self.reranker_max_document_chars);
-        }
+        let mut server = self
+            .session_server(&mut store)
+            .with_client_info(client_info);
         let name = params["name"].as_str().unwrap_or_default();
         let result = server.call_tool(params).await.map_err(|error| {
             tracing::warn!(%error, tool = name, "mcp http: tool call failed");
@@ -263,26 +246,7 @@ impl HttpServer {
     /// Handle one raw JSON-RPC frame for the legacy SSE transport.
     async fn handle_jsonrpc(&self, request: &Value) -> Option<Value> {
         let mut store = self.store.lock().await;
-        let mut server = McpServer::new(
-            &mut store,
-            self.project_id,
-            &self.project_name,
-            &self.project_external_id,
-            &self.permalink,
-            &self.vault,
-        )
-        .with_read_only(self.read_only)
-        .with_constrained(self.constrained);
-        if let Some(provider) = &self.provider {
-            server = server.with_provider(Arc::clone(provider));
-        }
-        if let Some(reranker) = &self.reranker {
-            server = server
-                .with_reranker(Arc::clone(reranker))
-                .with_reranker_candidates(self.reranker_candidates)
-                .with_reranker_max_document_chars(self.reranker_max_document_chars);
-        }
-        server.handle(request).await
+        self.session_server(&mut store).handle(request).await
     }
 }
 

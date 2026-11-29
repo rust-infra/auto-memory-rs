@@ -106,11 +106,48 @@ pub fn ngrams(text: &str) -> Vec<String> {
 /// The `cjk_grams` column text for one field: run terms joined by [`SCRIPT_BOUNDARY`].
 #[must_use]
 pub fn script_ngrams_text(text: &str) -> String {
-    ngram_runs(text)
-        .iter()
-        .map(|run| run.join(" "))
-        .collect::<Vec<_>>()
-        .join(&format!(" {SCRIPT_BOUNDARY} "))
+    let mut output = String::new();
+    let mut run = Vec::new();
+    let mut has_run = false;
+    let flush = |run: &mut Vec<char>, output: &mut String, has_run: &mut bool| {
+        if run.is_empty() {
+            return;
+        }
+        if *has_run {
+            output.push(' ');
+            output.push_str(SCRIPT_BOUNDARY);
+            output.push(' ');
+        }
+        let mut first_gram = true;
+        for window in 1..=2 {
+            if run.len() < window {
+                continue;
+            }
+            for start in 0..=(run.len() - window) {
+                if !first_gram {
+                    output.push(' ');
+                }
+                if window == 1 {
+                    output.push(run[start]);
+                } else {
+                    output.push(run[start]);
+                    output.push(run[start + 1]);
+                }
+                first_gram = false;
+            }
+        }
+        *has_run = true;
+        run.clear();
+    };
+    for character in text.chars() {
+        if is_unsegmented_script(character) {
+            run.push(character);
+        } else {
+            flush(&mut run, &mut output, &mut has_run);
+        }
+    }
+    flush(&mut run, &mut output, &mut has_run);
+    output
 }
 
 /// Append `text`'s n-grams to `parts`, preserving the ordinary words as well.

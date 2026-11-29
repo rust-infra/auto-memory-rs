@@ -14,7 +14,9 @@ use crate::runtime::rerank::RerankRequest;
 use crate::search::chunking::ChunkRecord;
 use crate::search::embedding::cosine_similarity;
 use crate::search::rerank::{rerank_and_paginate, rerank_candidate_limit};
-use crate::search::text::{CONTENT_DISPLAY_LIMIT, SearchPage, TextSearchOptions, truncate_content};
+use crate::search::text::{
+    CONTENT_DISPLAY_LIMIT, SearchPage, TextSearchOptions, truncate_content_with_length,
+};
 use crate::storage::{SearchRowView, Store, VectorChunkRow, VectorMatchRow};
 
 /// Default minimum cosine similarity (reference `semantic_min_similarity`).
@@ -257,19 +259,7 @@ impl VectorSearchOptions {
         // type inside the vector index and widens the window until enough admitted
         // rows accumulate. Without this, a default entity-only search can lose every
         // entity row to observation/relation chunks crowding the first window.
-        !self.entity_types.is_empty()
-            || self.permalink.is_some()
-            || self.permalink_match.is_some()
-            || self.title.is_some()
-            || !self.note_types.is_empty()
-            || !self.categories.is_empty()
-            || !self.tags.is_empty()
-            || self.status.is_some()
-            || !self.metadata_filters.is_empty()
-            || self.after_date.is_some()
-            || self.valid_at.is_some()
-            || self.valid_overlaps.is_some()
-            || self.time_kind.is_some()
+        !self.entity_types.is_empty() || self.filter_requested()
     }
 }
 
@@ -389,34 +379,33 @@ pub fn aggregate_matches(
     });
     scored.truncate(k);
 
+    aggregate_scored_matches(
+        scored
+            .into_iter()
+            .map(|(score, _, row_key, chunk_text)| (row_key.to_owned(), score, chunk_text)),
+    )
+}
+
+/// Aggregate scored chunks while preserving their encounter order.
+fn aggregate_scored_matches(
+    matches: impl IntoIterator<Item = (String, f32, String)>,
+) -> Vec<RowMatch> {
     let mut order: Vec<SearchKey> = Vec::new();
     let mut rows: HashMap<SearchKey, RowMatch> = HashMap::new();
-    for (score, _, row_key, chunk_text) in scored {
-        // The row is named by `row_key`; a chunk key is content-addressed and its second
-        // segment is a hash, not an id (upstream 0.24.0 #1691).
-        let Some(key) = row_key_from_chunk_key(row_key) else {
+    for (row_key, score, chunk_text) in matches {
+        let Some(key) = row_key_from_chunk_key(&row_key) else {
             continue;
         };
-        // entity:7:0 ─┐
-        // entity:7:1 ─┼─> key: entity:7
-        // entity:7:2 ─┘
-        if !rows.contains_key(&key) {
+        let row = rows.entry(key.clone()).or_insert_with(|| {
             order.push(key.clone());
-            rows.insert(
-                key.clone(),
-                RowMatch {
-                    key: key.clone(),
-                    score,
-                    chunks: Vec::new(),
-                },
-            );
-        }
-        if let Some(row) = rows.get_mut(&key) {
-            if score > row.score {
-                row.score = score;
+            RowMatch {
+                key,
+                score,
+                chunks: Vec::new(),
             }
-            row.chunks.push((score, chunk_text));
-        }
+        });
+        row.score = row.score.max(score);
+        row.chunks.push((score, chunk_text));
     }
     order
         .into_iter()
@@ -426,34 +415,11 @@ pub fn aggregate_matches(
 
 /// Aggregate pre-scored `vec0` hits into the same `RowMatch` shape.
 pub fn aggregate_vector_matches(matches: Vec<VectorMatchRow>) -> Vec<RowMatch> {
-    let mut order: Vec<SearchKey> = Vec::new();
-    let mut rows: HashMap<SearchKey, RowMatch> = HashMap::new();
-    for hit in matches {
-        let Some(key) = row_key_from_chunk_key(&hit.row_key) else {
-            continue;
-        };
-        if !rows.contains_key(&key) {
-            order.push(key.clone());
-            rows.insert(
-                key.clone(),
-                RowMatch {
-                    key: key.clone(),
-                    score: hit.similarity,
-                    chunks: Vec::new(),
-                },
-            );
-        }
-        if let Some(row) = rows.get_mut(&key) {
-            if hit.similarity > row.score {
-                row.score = hit.similarity;
-            }
-            row.chunks.push((hit.similarity, hit.chunk_text));
-        }
-    }
-    order
-        .into_iter()
-        .filter_map(|key| rows.remove(&key))
-        .collect()
+    aggregate_scored_matches(
+        matches
+            .into_iter()
+            .map(|hit| (hit.row_key, hit.similarity, hit.chunk_text)),
+    )
 }
 
 /// Candidate chunk window for a page (`semantic_vector_k` with ten times the page).
@@ -588,9 +554,9 @@ async fn hydrate_entries(
         // preview was cut, so a `compact` page stays honest about what it omits.
         let (content, content_length, content_truncated) = match snippet {
             Some(snippet) => {
-                let length = snippet.chars().count();
+                let (content, length) = truncate_content_with_length(snippet);
                 (
-                    Some(truncate_content(snippet)),
+                    Some(content),
                     Some(length),
                     Some(length > CONTENT_DISPLAY_LIMIT),
                 )
@@ -793,22 +759,21 @@ pub async fn search_hybrid(
         })
         .collect();
 
+    // Index chunks by row once; fused keys are ordered, but finding their vector match
+    // by scanning the full vector result for each key is quadratic in the candidate window.
+    let chunks_by_key: HashMap<SearchKey, Vec<(f32, String)>> = vector_matches
+        .into_iter()
+        .map(|row| (row.key, row.chunks))
+        .collect();
     // 融合全文检索和向量搜索的结果
     let fused = fuse_hybrid(&fts_scores, &vector_scores);
     let entries: Vec<HydrationEntry> = fused
         .into_iter()
-        .map(|(key, score)| {
-            let chunks = vector_matches
-                .iter()
-                .find(|row| row.key == key)
-                .map(|row| row.chunks.clone())
-                .unwrap_or_default();
-            HydrationEntry {
-                key,
-                score,
-                chunks,
-                fallback_to_content: true,
-            }
+        .map(|(key, score)| HydrationEntry {
+            chunks: chunks_by_key.get(&key).cloned().unwrap_or_default(),
+            key,
+            score,
+            fallback_to_content: true,
         })
         .collect();
     let results = hydrate_entries(store, project_id, entries).await?;

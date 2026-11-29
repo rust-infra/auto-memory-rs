@@ -205,39 +205,39 @@ impl<'a> IndexService<'a> {
             LoadOutcome::Missing => return Ok(IndexOutcome::Missing),
         };
 
-        let existed = match self
+        let existing = self
             .store
             .entity_by_file_path(self.project_id, relative_path)
-            .await?
+            .await?;
+        if existing
+            .as_ref()
+            .and_then(|entity| entity.checksum.as_deref())
+            == Some(indexed.checksum.as_str())
         {
-            Some(existing) => {
-                if existing.checksum.as_deref() == Some(indexed.checksum.as_str()) {
-                    return Ok(IndexOutcome::Unchanged);
-                }
-                true
-            }
-            None => false,
+            return Ok(IndexOutcome::Unchanged);
+        }
+        let kind = if existing.is_some() {
+            "update"
+        } else {
+            "create"
         };
         self.write(&indexed, resolve).await?;
         // Upstream 0.24.0 (#1422, #1636): the accepted-change journal is what the Wiki
         // projector's log reads. An index pass records the same create/update kinds a tool
         // write does, so a `project add` or a watcher pass produces a usable log too.
-        if let Some(entity) = self
-            .store
-            .entity_by_file_path(self.project_id, relative_path)
-            .await?
-        {
+        let entity_id = match existing {
+            Some(entity) => Some(entity.id),
+            None => self
+                .store
+                .entity_by_file_path(self.project_id, relative_path)
+                .await?
+                .map(|entity| entity.id),
+        };
+        if let Some(entity_id) = entity_id {
             self.store
-                .record_change(
-                    self.project_id,
-                    entity.id,
-                    if existed { "update" } else { "create" },
-                    relative_path,
-                    None,
-                    None,
-                )
+                .record_change(self.project_id, entity_id, kind, relative_path, None, None)
                 .await?;
-            self.embed_entity_if_attached(entity.id).await?;
+            self.embed_entity_if_attached(entity_id).await?;
         }
         Ok(IndexOutcome::Indexed)
     }
@@ -324,6 +324,7 @@ impl<'a> IndexService<'a> {
             None => Some(indexed.permalink.clone()),
         };
 
+        let mut rewrite_permalink = false;
         if let Some(_entity) = &existing {
             // Upstream 0.24.1: a move preserves the body and the other frontmatter.
             // The destination only gains the permalink it should hold — the stored one
@@ -349,17 +350,23 @@ impl<'a> IndexService<'a> {
                     )],
                 )?;
                 crate::markdown::serialize::write_atomic(&absolute, &merged)?;
+                rewrite_permalink = true;
             }
             self.store
                 .move_document(self.project_id, from, to, permalink.as_deref())
                 .await?;
         }
 
-        // Re-read the destination so the index sees any permalink rewrite.
-        let indexed = match load_indexed_document(&self.root, to, &policy)? {
-            LoadOutcome::Loaded(indexed) => indexed,
-            LoadOutcome::MalformedFrontmatter => return Ok(IndexOutcome::SkippedMalformed),
-            LoadOutcome::Missing => return Ok(IndexOutcome::Missing),
+        // Re-read only when we rewrote the permalink; otherwise the initial parse is still
+        // current, avoiding a second disk read, checksum, and Markdown parse on the common move.
+        let indexed = if rewrite_permalink {
+            match load_indexed_document(&self.root, to, &policy)? {
+                LoadOutcome::Loaded(indexed) => indexed,
+                LoadOutcome::MalformedFrontmatter => return Ok(IndexOutcome::SkippedMalformed),
+                LoadOutcome::Missing => return Ok(IndexOutcome::Missing),
+            }
+        } else {
+            indexed
         };
         self.write_with_permalink(&indexed, permalink.as_deref(), true)
             .await?;
@@ -502,9 +509,12 @@ impl<'a> IndexService<'a> {
     ) -> Result<EmbeddingReport> {
         let opted_out = self
             .store
-            .embedding_opted_out_entities(self.project_id)
-            .await?;
-        let rows = if opted_out.contains(&entity_id) {
+            .entity_by_id(entity_id)
+            .await?
+            .is_some_and(|entity| {
+                !crate::search::entity_embeddings_enabled(Some(&entity.metadata))
+            });
+        let rows = if opted_out {
             Vec::new()
         } else {
             self.store
@@ -619,22 +629,27 @@ fn build_embedding_rows(
 ) -> Result<(Vec<VectorRow>, EmbeddingReport)> {
     let records = build_chunk_records(rows);
 
-    // Fingerprints are per owning search row, so group the chunk records the way
-    // the reference does before writing them.
-    let mut fingerprints: std::collections::HashMap<String, String> =
+    // Group once so fingerprints do not clone each row's records or rescan the full
+    // chunk list for every search row.
+    let mut by_row: std::collections::HashMap<&str, Vec<&crate::search::chunking::ChunkRecord>> =
         std::collections::HashMap::new();
+    let mut owners = std::collections::HashMap::new();
     for row in rows {
         let row_key = format!("{}:{}", row.item_type, row.id);
-        let owned: Vec<_> = records
-            .iter()
-            .filter(|record| record.row_key == row_key)
-            .cloned()
-            .collect();
-        if owned.is_empty() {
-            continue;
+        if let Some(entity_id) = row.entity_id {
+            owners.insert(row_key.clone(), entity_id);
         }
-        fingerprints.insert(row_key, entity_fingerprint(&owned));
     }
+    for record in &records {
+        by_row
+            .entry(record.row_key.as_str())
+            .or_default()
+            .push(record);
+    }
+    let fingerprints: std::collections::HashMap<&str, String> = by_row
+        .iter()
+        .map(|(row_key, owned)| (*row_key, entity_fingerprint(owned.iter().copied())))
+        .collect();
 
     let mut report = EmbeddingReport {
         chunks: records.len(),
@@ -674,19 +689,10 @@ fn build_embedding_rows(
         fresh.insert(record.chunk_key.as_str(), vector);
     }
 
-    // A chunk names its row as `type:id`. `None` — an unparseable key, or a row missing
-    // from `rows` — skips the chunk rather than writing a vector with no owner.
-    let owner_of = |row_key: &str| -> Option<i64> {
-        let (item_type, id) = row_key.split_once(':')?;
-        let id = id.split(':').next()?.parse::<i64>().ok()?;
-        rows.iter()
-            .find(|row| row.item_type == item_type && row.id == id)
-            .and_then(|row| row.entity_id)
-    };
-
+    // Missing owners are skipped rather than writing a vector detached from its entity.
     let mut vector_rows = Vec::with_capacity(records.len());
     for record in &records {
-        let Some(entity_id) = owner_of(&record.row_key) else {
+        let Some(entity_id) = owners.get(record.row_key.as_str()).copied() else {
             continue;
         };
         let vector = match existing.get(&record.chunk_key) {
@@ -708,7 +714,7 @@ fn build_embedding_rows(
             // Keyed by `type:id`; the chunk key is content-addressed, so the row is read
             // from the field that names it.
             entity_fingerprint: fingerprints
-                .get(&record.row_key)
+                .get(record.row_key.as_str())
                 .cloned()
                 .unwrap_or_default(),
             embedding: vector,

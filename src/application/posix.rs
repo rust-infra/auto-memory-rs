@@ -137,13 +137,7 @@ pub struct CatResult {
 /// to see the file as it is, and a stale index would make it lie.
 pub fn cat(file_path: &str, body: &str, options: &CatOptions) -> Result<CatResult> {
     let lines: Vec<&str> = body.split('\n').collect();
-    let total = if body.is_empty() {
-        0
-    } else if body.ends_with('\n') {
-        lines.len() - 1
-    } else {
-        lines.len()
-    };
+    let total = crate::application::lines::line_count(body, &lines);
 
     // A section read wins over a line range: naming both is a caller mistake the section
     // makes unambiguous.
@@ -313,22 +307,21 @@ pub struct ListEntry {
 
 /// List one directory's immediate children, directories first then files by name.
 #[must_use]
-pub fn ls(notes: &[(String, String)], directory: &str) -> Vec<ListEntry> {
+pub fn ls<'a>(paths: impl IntoIterator<Item = &'a str>, directory: &str) -> Vec<ListEntry> {
     let prefix = if directory.is_empty() {
         String::new()
     } else {
         format!("{}/", directory.trim_matches('/'))
     };
     let mut entries: Vec<ListEntry> = Vec::new();
-    let mut seen_directories: Vec<String> = Vec::new();
-    for (file_path, _) in notes {
+    let mut seen_directories: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for file_path in paths {
         let Some(rest) = file_path.strip_prefix(&prefix) else {
             continue;
         };
         match rest.split_once('/') {
             Some((directory_name, _)) => {
-                if !seen_directories.iter().any(|seen| seen == directory_name) {
-                    seen_directories.push(directory_name.to_owned());
+                if seen_directories.insert(directory_name) {
                     entries.push(ListEntry {
                         name: directory_name.to_owned(),
                         path: format!("{prefix}{directory_name}"),
@@ -338,7 +331,7 @@ pub fn ls(notes: &[(String, String)], directory: &str) -> Vec<ListEntry> {
             }
             None => entries.push(ListEntry {
                 name: rest.to_owned(),
-                path: file_path.clone(),
+                path: file_path.to_owned(),
                 is_directory: false,
             }),
         }
@@ -525,13 +518,7 @@ pub fn render_find(hits: &[FindHit]) -> String {
 #[must_use]
 pub fn tail(body: &str, count: usize) -> Vec<(usize, String)> {
     let lines: Vec<&str> = body.split('\n').collect();
-    let total = if body.is_empty() {
-        0
-    } else if body.ends_with('\n') {
-        lines.len() - 1
-    } else {
-        lines.len()
-    };
+    let total = crate::application::lines::line_count(body, &lines);
     let start = total.saturating_sub(count);
     (start..total)
         .map(|index| (index + 1, lines[index].to_owned()))
@@ -674,7 +661,7 @@ mod tests {
 
     #[test]
     fn ls_lists_directories_first_then_files() {
-        let entries = ls(&notes(), "");
+        let entries = ls(notes().iter().map(|(path, _)| path.as_str()), "");
         let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
         // `notes` is the only directory, so it sorts ahead of the files.
         assert_eq!(names[0], "notes");
@@ -687,7 +674,7 @@ mod tests {
 
     #[test]
     fn ls_of_a_subdirectory_lists_its_children() {
-        let entries = ls(&notes(), "notes");
+        let entries = ls(notes().iter().map(|(path, _)| path.as_str()), "notes");
         let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
         assert!(names.contains(&"alpha.md"), "{names:?}");
         assert!(names.contains(&"nested"), "{names:?}");

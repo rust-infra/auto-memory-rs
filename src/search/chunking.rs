@@ -110,34 +110,40 @@ pub fn split_text_into_chunks(text: &str) -> Vec<String> {
 
     let mut chunked_sections: Vec<String> = Vec::new();
     let mut current_chunk = String::new();
+    let mut current_len = 0usize;
     for section in sections {
         // A heading starts a new chunk: packing purely by size would merge two short
         // sections into one vector and lose the structure the split is for.
         if is_header_line(section.lines().next().unwrap_or_default()) && !current_chunk.is_empty() {
             chunked_sections.push(std::mem::take(&mut current_chunk));
+            current_len = 0;
         }
-        if char_len(&section) > MAX_VECTOR_CHUNK_CHARS {
+        let section_len = char_len(&section);
+        if section_len > MAX_VECTOR_CHUNK_CHARS {
             if !current_chunk.is_empty() {
                 chunked_sections.push(std::mem::take(&mut current_chunk));
+                current_len = 0;
             }
             let mut long_chunks = split_long_section(&section);
             if !long_chunks.is_empty() {
                 let last = long_chunks.pop().unwrap_or_default();
                 chunked_sections.extend(long_chunks);
+                current_len = char_len(&last);
                 current_chunk = last;
             }
             continue;
         }
-        let candidate = if current_chunk.is_empty() {
-            section.clone()
-        } else {
-            format!("{current_chunk}\n\n{section}")
-        };
-        if char_len(&candidate) <= MAX_VECTOR_CHUNK_CHARS {
-            current_chunk = candidate;
+        let separator_len = usize::from(!current_chunk.is_empty()) * 2;
+        if current_len + separator_len + section_len <= MAX_VECTOR_CHUNK_CHARS {
+            if !current_chunk.is_empty() {
+                current_chunk.push_str("\n\n");
+            }
+            current_chunk.push_str(&section);
+            current_len += separator_len + section_len;
         } else {
             chunked_sections.push(std::mem::take(&mut current_chunk));
             current_chunk = section;
+            current_len = section_len;
         }
     }
     if !current_chunk.is_empty() {
@@ -157,26 +163,30 @@ pub fn split_text_into_chunks(text: &str) -> Vec<String> {
 fn split_long_section(section: &str) -> Vec<String> {
     let mut chunks: Vec<String> = Vec::new();
     let mut current = String::new();
+    let mut current_len = 0usize;
     for line in section.split('\n') {
-        if char_len(line) > MAX_VECTOR_CHUNK_CHARS {
+        let line_len = char_len(line);
+        if line_len > MAX_VECTOR_CHUNK_CHARS {
             if !current.is_empty() {
                 chunks.push(std::mem::take(&mut current));
+                current_len = 0;
             }
             chunks.extend(split_by_char_window(line));
             continue;
         }
-        let candidate = if current.is_empty() {
-            line.to_owned()
-        } else {
-            format!("{current}\n{line}")
-        };
-        if char_len(&candidate) <= MAX_VECTOR_CHUNK_CHARS {
-            current = candidate;
+        let separator_len = usize::from(!current.is_empty());
+        if current_len + separator_len + line_len <= MAX_VECTOR_CHUNK_CHARS {
+            if !current.is_empty() {
+                current.push('\n');
+            }
+            current.push_str(line);
+            current_len += separator_len + line_len;
         } else {
             if !current.is_empty() {
                 chunks.push(std::mem::take(&mut current));
             }
-            current = line.to_owned();
+            current.push_str(line);
+            current_len = line_len;
         }
     }
     if !current.trim().is_empty() {
@@ -238,8 +248,8 @@ pub fn build_chunk_records(rows: &[SemanticRow]) -> Vec<ChunkRecord> {
 }
 
 /// Reference entity fingerprint: SHA-256 over the sorted `(chunk_key, source_hash)` pairs.
-pub fn entity_fingerprint(records: &[ChunkRecord]) -> String {
-    let mut sorted: Vec<&ChunkRecord> = records.iter().collect();
+pub fn entity_fingerprint<'a>(records: impl IntoIterator<Item = &'a ChunkRecord>) -> String {
+    let mut sorted: Vec<&ChunkRecord> = records.into_iter().collect();
     // Content-addressed keys can repeat across rows, so the row key breaks the tie: a
     // fingerprint has to be stable for the same set of chunks in any order.
     sorted.sort_by(|left, right| {

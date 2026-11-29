@@ -65,6 +65,16 @@ impl LineRange {
     }
 }
 
+/// Count the logical lines in a document, excluding a final newline terminator.
+#[must_use]
+pub(crate) fn line_count(content: &str, lines: &[&str]) -> usize {
+    if content.is_empty() {
+        0
+    } else {
+        lines.len() - usize::from(content.ends_with('\n'))
+    }
+}
+
 /// Read lines `[start_line, end_line]` out of `content`.
 ///
 /// `start_line` defaults to 1 and `end_line` to `start + DEFAULT_LINE_WINDOW - 1`.
@@ -78,15 +88,7 @@ pub fn read_lines(
     end_line: Option<usize>,
 ) -> Result<LineRange> {
     let lines: Vec<&str> = content.split('\n').collect();
-    // A trailing newline produces one empty final element; it is not a line of the
-    // document, and counting it would make `total` disagree with every editor.
-    let total = if content.is_empty() {
-        0
-    } else if content.ends_with('\n') {
-        lines.len() - 1
-    } else {
-        lines.len()
-    };
+    let total = line_count(content, &lines);
     let start = start_line.unwrap_or(1).max(1);
     if start > total.max(1) && total > 0 {
         return Err(Error::InvalidArgument {

@@ -11,7 +11,7 @@ use std::path::Path;
 use chrono::{Local, NaiveDateTime, TimeZone};
 use serde::Serialize;
 use serde_json::{Map, Value};
-use serde_yaml_ng::Value as YamlValue;
+use serde_yaml_ng::{Mapping as YamlMapping, Value as YamlValue};
 
 use crate::application::note::{NoteMetadata, NoteService};
 use crate::error::{Error, Result};
@@ -512,13 +512,12 @@ fn required_str<'a>(object: &'a Map<String, Value>, key: &str) -> Result<&'a str
 /// frontmatter title from that stem, so the reference sets it in frontmatter and
 /// this importer has to do the same.
 fn with_title_frontmatter(title: &str, body: &str) -> String {
-    let mut mapping = serde_yaml_ng::Mapping::new();
+    let mut mapping = YamlMapping::new();
     mapping.insert(
         YamlValue::String("title".to_owned()),
         YamlValue::String(title.to_owned()),
     );
-    let yaml = serde_yaml_ng::to_string(&mapping).expect("string map serializes");
-    format!("---\n{yaml}---\n\n{body}")
+    crate::markdown::serialize::render(&mapping, body)
 }
 
 /// The reference's `clean_filename`: separator runs become `_`, other

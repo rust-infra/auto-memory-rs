@@ -20,6 +20,34 @@ pub fn format_on_save(config: &Config, path: &Path) -> Result<()> {
     )
 }
 
+/// Build the shell command for a file using extension-specific or default configuration.
+#[must_use]
+pub fn command_for_file(
+    path: &Path,
+    default: Option<&str>,
+    formatters: &BTreeMap<String, String>,
+) -> Option<String> {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase);
+    let formatter = extension
+        .as_deref()
+        .and_then(|extension| formatters.get(extension))
+        .map(String::as_str)
+        .or(default)?;
+    let quoted = shell_quote(path);
+    Some(if formatter.contains("{file}") {
+        formatter.replace("{file}", &quoted)
+    } else {
+        format!("{formatter} {quoted}")
+    })
+}
+
+fn shell_quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+}
+
 /// [`format_on_save`] over the pieces an indexer carries, so note writes can format
 /// before they reindex.
 pub fn format_file(
@@ -31,23 +59,8 @@ pub fn format_file(
     if !enabled {
         return Ok(());
     }
-    let extension = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(str::to_ascii_lowercase);
-    let formatter = extension
-        .as_deref()
-        .and_then(|extension| formatters.get(extension))
-        .map(String::as_str)
-        .or(default);
-    let Some(formatter) = formatter else {
+    let Some(command) = command_for_file(path, default, formatters) else {
         return Ok(());
-    };
-    let quoted = format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"));
-    let command = if formatter.contains("{file}") {
-        formatter.replace("{file}", &quoted)
-    } else {
-        format!("{formatter} {quoted}")
     };
     let output = std::process::Command::new("sh")
         .arg("-c")

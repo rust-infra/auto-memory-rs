@@ -148,12 +148,14 @@ pub fn search_text(
     let page = options.page.max(1);
     let page_size = options.page_size.max(1);
 
-    let strict = options.query.as_deref().and_then(|input| {
-        // A query with unsegmented-script text becomes one table-level MATCH that ANDs
-        // the word terms with the script bigrams, so a mixed query ranks both channels
-        // together (reference `analyze_script_query`).
-        crate::search::query::prepare_script_query(input).or_else(|| prepare_fts_query(input))
-    });
+    let (strict, script_query) = options
+        .query
+        .as_deref()
+        .and_then(crate::search::query::prepare_script_query_with_classification)
+        .map_or_else(
+            || (options.query.as_deref().and_then(prepare_fts_query), false),
+            |(prepared, script_query)| (Some(prepared), script_query),
+        );
     let result = run_query(
         conn,
         project_id,
@@ -161,11 +163,20 @@ pub fn search_text(
         strict.as_deref(),
         page,
         page_size,
+        script_query,
     )?;
     if result.total == 0 {
         if let Some(input) = options.query.as_deref() {
             if let Some(relaxed) = relaxed_query(input) {
-                return run_query(conn, project_id, options, Some(&relaxed), page, page_size);
+                return run_query(
+                    conn,
+                    project_id,
+                    options,
+                    Some(&relaxed),
+                    page,
+                    page_size,
+                    false,
+                );
             }
         }
     }
@@ -189,7 +200,8 @@ pub(crate) fn filter_scan_keys(
     // batched by the caller's window.
     const BATCH: usize = 400;
     for batch in candidates.chunks(BATCH) {
-        let (clause, mut params) = build_filters_with_column(project_id, options, None, None)?;
+        let (clause, mut params) =
+            build_filters_with_column(project_id, options, None, None, false)?;
         let mut predicates = Vec::with_capacity(batch.len());
         for (item_type, id) in batch {
             predicates.push("(search_index.type = ? AND search_index.id = ?)");
@@ -219,6 +231,7 @@ fn run_query(
     match_query: Option<&str>,
     page: u32,
     page_size: u32,
+    script_query: bool,
 ) -> Result<SearchPage> {
     run_query_with_match(
         conn,
@@ -228,6 +241,7 @@ fn run_query(
         None,
         page,
         page_size,
+        script_query,
     )
 }
 
@@ -244,9 +258,10 @@ fn run_query_with_match(
     match_column: Option<&str>,
     page: u32,
     page_size: u32,
+    script_query: bool,
 ) -> Result<SearchPage> {
     let (where_clause, mut params) =
-        build_filters_with_column(project_id, options, match_query, match_column)?;
+        build_filters_with_column(project_id, options, match_query, match_column, script_query)?;
     let from_clause = "FROM search_index";
 
     let count_sql = format!("SELECT count(*) {from_clause} WHERE {where_clause}");
@@ -331,13 +346,9 @@ fn run_query_with_match(
         // instead of trusting a truncated preview.
         let (content, content_length, content_truncated) = match row.snippet.as_deref() {
             Some(snippet) => {
-                let length = snippet.chars().count();
+                let (content, length) = truncate_content_with_length(snippet);
                 let truncated = length > CONTENT_DISPLAY_LIMIT;
-                (
-                    Some(truncate_content(snippet)),
-                    Some(length),
-                    Some(truncated),
-                )
+                (Some(content), Some(length), Some(truncated))
             }
             None => (None, None, None),
         };
@@ -405,12 +416,20 @@ struct RawRow {
     score: f64,
 }
 
-/// Truncate a snippet to the reference display limit.
-pub(crate) fn truncate_content(text: &str) -> String {
-    if text.chars().count() > CONTENT_DISPLAY_LIMIT {
-        text.chars().take(CONTENT_DISPLAY_LIMIT).collect()
+/// Truncate a snippet to the reference display limit and return its full character count.
+pub(crate) fn truncate_content_with_length(text: &str) -> (String, usize) {
+    let mut displayed = String::new();
+    let mut length = 0;
+    for character in text.chars() {
+        length += 1;
+        if length <= CONTENT_DISPLAY_LIMIT {
+            displayed.push(character);
+        }
+    }
+    if length <= CONTENT_DISPLAY_LIMIT {
+        (text.to_owned(), length)
     } else {
-        text.to_owned()
+        (displayed, length)
     }
 }
 
@@ -483,6 +502,7 @@ fn match_filter_with_column(
     predicates: &[MatchPredicate],
     options: &TextSearchOptions,
     match_column: Option<&str>,
+    script_query: bool,
 ) -> Option<(String, Vec<Value>)> {
     if let Some(column) = match_column {
         let query = predicates.iter().find_map(|predicate| match predicate {
@@ -510,13 +530,11 @@ fn match_filter_with_column(
             //
             // A script query is one table-level expression by construction: it combines
             // the word columns and `cjk_grams` with AND.
-            let table_level = options
-                .query
-                .as_deref()
-                .is_some_and(has_user_boolean_operator)
-                || options.query.as_deref().is_some_and(|query| {
-                    crate::search::query::prepare_script_query(query).is_some()
-                });
+            let table_level = script_query
+                || options
+                    .query
+                    .as_deref()
+                    .is_some_and(has_user_boolean_operator);
             if table_level {
                 return Some((
                     "search_index MATCH ?".to_owned(),
@@ -569,6 +587,7 @@ fn build_filters_with_column(
     options: &TextSearchOptions,
     match_query: Option<&str>,
     match_column: Option<&str>,
+    script_query: bool,
 ) -> Result<(String, Vec<Value>)> {
     let mut clauses = vec!["search_index.project_id = ?".to_owned()];
     let mut params: Vec<Value> = vec![Value::Integer(project_id)];
@@ -745,7 +764,8 @@ fn build_filters_with_column(
         }
     }
 
-    if let Some((clause, match_params)) = match_filter_with_column(&matches, options, match_column)
+    if let Some((clause, match_params)) =
+        match_filter_with_column(&matches, options, match_column, script_query)
     {
         // The MATCH predicate sits directly after the project filter, so its parameters
         // sit directly after the project id.
@@ -779,7 +799,7 @@ mod tests {
     #[test]
     fn filter_sql_defaults_to_entity_rows() {
         let (clause, params) =
-            build_filters_with_column(1, &TextSearchOptions::default(), None, None)
+            build_filters_with_column(1, &TextSearchOptions::default(), None, None, false)
                 .expect("filters");
         assert!(clause.contains("search_index.type IN (?)"));
         assert_eq!(params[0], Value::Integer(1));
@@ -794,7 +814,7 @@ mod tests {
             ..TextSearchOptions::default()
         };
         let (clause, params) =
-            build_filters_with_column(1, &options, Some("coffee* NOT pour*"), None)
+            build_filters_with_column(1, &options, Some("coffee* NOT pour*"), None, false)
                 .expect("filters");
         assert_eq!(clause.matches("MATCH").count(), 1, "{clause}");
         assert!(clause.contains("search_index MATCH ?"), "{clause}");
@@ -809,7 +829,7 @@ mod tests {
             ..TextSearchOptions::default()
         };
         let (clause, _) =
-            build_filters_with_column(1, &options, Some("rust*"), None).expect("filters");
+            build_filters_with_column(1, &options, Some("rust*"), None, false).expect("filters");
         assert!(clause.contains("search_index.title MATCH ?"), "{clause}");
         assert!(clause.contains("content_stems MATCH"), "{clause}");
     }
@@ -820,7 +840,8 @@ mod tests {
             metadata_filters: vec![exact_filter("status", "active")],
             ..TextSearchOptions::default()
         };
-        let (clause, params) = build_filters_with_column(1, &options, None, None).expect("filters");
+        let (clause, params) =
+            build_filters_with_column(1, &options, None, None, false).expect("filters");
         assert!(
             clause.contains("json_extract(entity_metadata, ?) = ?"),
             "{clause}"
@@ -855,7 +876,7 @@ mod tests {
     #[test]
     fn text_match_uses_column_scoped_or() {
         let (clause, params) =
-            build_filters_with_column(1, &TextSearchOptions::default(), Some("rust*"), None)
+            build_filters_with_column(1, &TextSearchOptions::default(), Some("rust*"), None, false)
                 .expect("filters");
         assert!(clause.contains("content_stems MATCH"));
         assert_eq!(
@@ -878,7 +899,7 @@ mod tests {
             ..TextSearchOptions::default()
         };
         let (clause, params) =
-            build_filters_with_column(1, &options, Some("rust*"), None).expect("filters");
+            build_filters_with_column(1, &options, Some("rust*"), None, false).expect("filters");
         assert_eq!(clause.matches("MATCH").count(), 1, "{clause}");
         assert!(clause.contains("search_index MATCH ?"), "{clause}");
         assert_eq!(params[0], Value::Integer(1));
@@ -897,7 +918,7 @@ mod tests {
             ..TextSearchOptions::default()
         };
         let (clause, params) =
-            build_filters_with_column(1, &options, Some("rust*"), None).expect("filters");
+            build_filters_with_column(1, &options, Some("rust*"), None, false).expect("filters");
         assert_eq!(clause.matches("MATCH").count(), 1, "{clause}");
         assert_eq!(
             params[1],
