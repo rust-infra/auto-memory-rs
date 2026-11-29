@@ -414,9 +414,10 @@ link-before-target paths; `tests/incremental_golden.rs` pins incremental/full co
   `document`, `chatgpt`, `claude conversations`, `claude projects` and `memory-json`; `project`
   covers the local surface, including `move`, but not the cloud
   `set-cloud`/`set-local` pair.
-  The `hook` group is ported, but `install`/`remove` wire only `claude` and `codex` (the
-  reference's `claude-code`/`pi` plugin packages are not shipped here; the hook engine itself
-  accepts both payloads). `config` exists but manages this port's own file, not the reference's.
+  The `hook` group is ported, but its `install`/`remove` commands wire direct Claude
+  (`~/.claude/settings.json`) and Codex hook configuration. The dedicated `plugins/claude`
+  package is installed with Claude Code's native `claude plugin` commands; no Pi plugin package
+  is shipped. `config` manages this port's user config file, not the reference's.
   `man install --dir DIR` writes the generated man pages; `mcp` supports stdio,
   Streamable HTTP and SSE.
   `status` shares the reference's name but reports readiness per stage rather than the

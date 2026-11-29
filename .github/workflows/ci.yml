@@ -44,10 +44,12 @@ jobs:
       - name: Documentation
         run: cargo doc --no-deps --locked
 
-      # The DSH bundle is an npm artifact; cargo never sees it. The check is
-      # pure shell + node (already on the runner) and needs no network.
-      - name: DSH bundle
-        run: sh scripts/check-dsh-plugin.sh
+      # These plugin manifests and synced skill copies are separate artifacts
+      # from the Rust crate, so validate them outside cargo.
+      - name: Plugin packages
+        run: |
+          sh scripts/check-dsh-plugin.sh
+          sh scripts/check-claude-plugin.sh
 
   # The bundle's real contract is "DSH can install and resolve it", which the
   # shell check above can only approximate. This job proves it end to end: pack

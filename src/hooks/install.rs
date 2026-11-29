@@ -218,7 +218,9 @@ pub fn status(harness: Harness, mapping_dir: &Path) -> String {
         ),
     ];
     if settings.is_coding() && settings.repository.is_none() {
-        lines.push("warning: coding profile requires basicMemory.repository".to_owned());
+        lines.push(
+            "warning: coding profile requires repository in Auto Memory hook settings".to_owned(),
+        );
     }
     lines.join("\n")
 }

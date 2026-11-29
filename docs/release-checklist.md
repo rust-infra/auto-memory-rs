@@ -16,20 +16,23 @@ cargo clippy --offline --all-targets -- -D warnings
 cargo test --offline
 cargo doc --offline --no-deps
 sh scripts/check-dsh-plugin.sh
+sh scripts/check-claude-plugin.sh
 ```
 
-All six must be clean, and `cargo test` must report no failures.
+All Rust gates must be clean, and `cargo test` must report no failures. Plugin gates need the relevant host CLI installed; the Claude package check runs `claude plugin validate --strict` and detects drift in shared skills.
 
-The last one covers the DSH bundle in `dsh-plugin/`, which cargo never sees. It
+The DSH check covers the bundle in `dsh-plugin/`, which cargo never sees. It
 checks that the packaged `skills/` and `schemas/` still match `plugins/deepseek`
 (fix drift with `sh scripts/sync-dsh-plugin.sh`), that `package.json` still
 declares `dsh.bundle.patch` with a complete `files[]`, and that every row the
 bundle contributes is under `- insert:` — a bare `- id:` row is rejected at load
 with `entry "…" not found`. CI additionally runs `dsh-bundle`, which packs the
 tarball, installs it into a throwaway profile with the published DSH CLI, and
-resolves the skill root the way the Loader does. Ignored tests are the opt-in
-benchmarks (`tests/benchmarks.rs`) only; any other `#[ignore]` needs a written reason in
-`reference.md` or the test itself.
+resolves the skill root the way the Loader does. The Claude package gate validates
+`.claude-plugin/marketplace.json` and `plugins/claude/.claude-plugin/plugin.json`
+with the installed `claude` CLI and checks shared-skill drift. Ignored tests are
+only the opt-in benchmarks (`tests/benchmarks.rs`); any other `#[ignore]` needs
+written justification in `reference.md` or the test itself.
 
 ## 1b. Shipping
 

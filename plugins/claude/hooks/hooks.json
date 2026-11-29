@@ -1,0 +1,33 @@
+{
+  "description": "Brief Claude Code from Auto Memory at session start and request an authored checkpoint after compaction.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact|fork",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/session_start.sh"],
+            "statusMessage": "Loading Auto Memory context",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "matcher": "manual|auto",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/pre_compact.sh"],
+            "statusMessage": "Checkpointing Claude Code work to Auto Memory",
+            "timeout": 60
+          }
+        ]
+      }
+    ]
+  }
+}

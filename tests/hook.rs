@@ -164,7 +164,7 @@ async fn coding_profile_without_repository_is_an_error_brief() {
     )
     .await;
     assert!(
-        brief.contains("`basicMemory.repository` is missing"),
+        brief.contains("`repository` is missing from the Auto Memory hook settings"),
         "{brief}"
     );
 }

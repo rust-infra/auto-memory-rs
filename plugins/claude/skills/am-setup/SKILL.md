@@ -1,0 +1,83 @@
+---
+name: am-setup
+description: Configure Auto Memory for Claude Code by registering a vault, selecting a default project, and connecting the local MCP server.
+---
+
+# Set Up Auto Memory for Claude Code
+
+Use this when the user asks to set up Auto Memory, or when the session-start hook
+reports that no project is configured. Explain the actions and get confirmation
+before registering/indexing a vault or editing Claude Code settings.
+
+## 1. Find the local binary and index
+
+Check that `auto-memory` is on `PATH` and run `auto-memory doctor`. If it is not
+on `PATH`, ask the user where the binary is installed; do not guess machine paths.
+The default index is `~/.local/share/auto-memory/memory.db`. The user config can
+select another index with `auto-memory config set index <path>`.
+
+## 2. Register a vault
+
+Ask which Markdown vault to register and what project name to use. Explain that
+`auto-memory project add <name> <vault-path>` scans and indexes Markdown files,
+but does not rewrite the notes. Run it only after the user confirms the chosen
+vault and project. Set a default when appropriate:
+
+```sh
+auto-memory project add <name> <absolute-vault-path> --default
+```
+
+For an existing project, use its permalink/name rather than registering it again.
+Confirm the selected project with `auto-memory project list` and `auto-memory status
+--project <name>`.
+
+## 3. Connect the MCP server
+
+The plugin asks for the binary, vault, index, and registered project when
+installed; Claude Code stores those values in plugin configuration and starts the
+bundled MCP server. Hook scripts also use the configured binary unless
+`AUTO_MEMORY_BIN` overrides it. If the user installed the plugin before
+registering a vault, ask them to configure/reinstall it with the correct values.
+Verify with `claude mcp list`; the server should be running and its tools available.
+
+For manual testing without the plugin-provided server, add one with:
+
+```sh
+claude mcp add --scope user auto-memory-rs -- \
+  auto-memory mcp --vault <absolute-vault-path> --project <project-name>
+```
+
+Add `--index <absolute-index-path>` when the non-default index is needed.
+
+## 4. Pin the hook project (optional)
+
+The hook reads `autoMemory` from Claude Code's user settings and the current
+project's `.claude/settings.json`. If `default_project` is already set in the
+auto-memory user config, no mapping is needed. To pin this repository
+independently, ask before editing project `.claude/settings.json` or user
+`~/.claude/settings.json`, and merge this block without replacing existing settings:
+
+```json
+{
+  "autoMemory": {
+    "primaryProject": "<project-name>",
+    "captureFolder": "sessions/<repo-name>",
+    "checkpointOnCompact": true
+  }
+}
+```
+
+Do not tell the user to put this mapping in `.claude/settings.local.json` unless
+they specifically want local-only settings: the current hook loader reads
+`settings.json`, and supports `settings.local.json` as a project-level source.
+
+## 5. Verify the hooks
+
+Start a new Claude Code session in the vault. The plugin's `SessionStart` hook
+should return a brief (or a first-run setup nudge if no project is selected).
+After a compaction, the resumed session should receive a deliberate checkpoint
+request. The `PreCompact` hook records the event, but Claude Code receives the
+checkpoint request from `SessionStart(trigger=compact)`.
+
+If configuration is incomplete, do not invent a project or silently write a
+note. Ask the user to choose the target project.

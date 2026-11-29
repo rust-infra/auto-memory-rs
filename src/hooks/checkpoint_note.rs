@@ -367,7 +367,8 @@ fn coding_context(settings: &Settings, directory: &str) -> Result<CodingContext,
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| {
-            "coding session profile requires basicMemory.repository; rerun am-setup".to_owned()
+            "coding session profile requires repository in Auto Memory hook settings; rerun am-setup"
+                .to_owned()
         })?;
     Ok(CodingContext {
         repository: repository.to_owned(),

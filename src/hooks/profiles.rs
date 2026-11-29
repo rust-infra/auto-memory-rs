@@ -126,9 +126,8 @@ const CLAUDE: HarnessProfile = HarnessProfile {
         capture it as a note with type: decision. Cite permalinks when referencing prior work.",
     setup_nudge: "_Auto Memory isn't set up for this project yet. Run `/auto-memory-rs:am-setup` \
         (~2 min) to configure session briefings and checkpoints._",
-    pin_tip: "_Tip: set `basicMemory.primaryProject` in `.claude/settings.json` to pin this project \
-        (see the plugin's settings.example.json)._",
-    status_hint: "Run `/auto-memory-rs:am-status` to check.",
+    pin_tip: "_Tip: set `autoMemory.primaryProject` in Claude Code's `settings.json` to pin this project._",
+    status_hint: "Run `auto-memory status --project <name>` to check.",
 };
 
 const CODEX: HarnessProfile = HarnessProfile {

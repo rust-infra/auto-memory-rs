@@ -44,4 +44,7 @@ cargo doc --no-deps --locked
 echo "==> scripts/check-dsh-plugin.sh"
 sh scripts/check-dsh-plugin.sh
 
+echo "==> scripts/check-claude-plugin.sh"
+sh scripts/check-claude-plugin.sh
+
 echo "All checks passed."

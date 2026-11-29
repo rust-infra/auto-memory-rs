@@ -20,7 +20,7 @@ Project specs and plans are stored outside the user-documentation tree in `../sp
 | [config-discovery-spec.md](../specs/config-discovery-spec.md) | Design spec: how the CLI and `auto-memory hook` resolve index / project / vault — the user config file, precedence chains, and why environment variables are the wrong channel for a per-host setting |
 | [usage.md](usage.md) | Install, Obsidian setup, indexing, MCP setup, querying, recovery |
 | [integration-guide.md](integration-guide.md) | 中文接入指南：构建 → vault/index/project 约定 → 索引/检索/watch → MCP 客户端接入（Codex/Claude Code/通用）→ 工具速查 → 排障 |
-| [hooks.md](hooks.md) | 中文 hook 接入：四层触发点（watch / git hook / Codex·Tact 插件 hook / Tact 进程内）、命令 hook 契约、`tools/auto-memory-hook.py` 用法与实测 |
+| [hooks.md](hooks.md) | 中文 hook 接入：四层触发点（watch / git hook / Codex·Claude Code·Tact 插件 hook / Tact 进程内）、命令 hook 契约、`tools/auto-memory-hook.py` 用法与实测 |
 | [tact-ui-integration.md](tact-ui-integration.md) | 中文集成分析：auto-memory 作为**独立产品**接进 tact-ui——两条进程边界（MCP 子进程 / 插件 command hook）、Tact 侧现状对照、产品侧要补的适配（`tact` harness、插件包、配置发现、分发），以及为什么不链接库 |
 | [architecture-guide.md](architecture-guide.md) | 中文架构与数据流：分层图、磁盘布局、SQLite 表关系（ER）、索引/写入流程、检索各路径流程（文本/向量/混合/重排/图遍历）、常量出处 |
 | [database-schema.md](database-schema.md) | SQLite 索引库 schema 归档：10 张表的逐字段说明、索引/外键与级联清单、schema 版本迁移，以及 Mermaid ER 关联图 |
@@ -131,10 +131,11 @@ Project specs and plans are stored outside the user-documentation tree in `../sp
   - **A `tact` harness** was added to the built-in hook front end (`claude`/`codex`/`pi`/`tact`).
     Its mapping file is auto-memory's own `.tact/auto-memory.json` (`autoMemory` block), not the
     reference's `.codex/basic-memory.json`.
-  - **Two plugin packages** over one skills/schemas set — `plugins/agents` (Codex) and
-    `plugins/tact` (Tact) — plus the repo-local Tact marketplace catalog in
-    `.agents/plugins/marketplace.json`. `docs/hooks.md` §4 and `docs/tact-ui-integration.md` §2.5/§3
-    document the install (including that the plugin must be committed before Tact can copy it).
+  - **Host-specific plugin packages** share durable-memory workflows while preserving host identity:
+    `plugins/agents` (Codex), `plugins/claude` (Claude Code), `plugins/tact` (Tact), and
+    `plugins/deepseek` (DeepSeek Harness). Codex/Tact/DSH use `.agents/plugins/marketplace.json`;
+    Claude Code uses its native `.claude-plugin/marketplace.json`. `scripts/check-claude-plugin.sh`
+    validates the package with the Claude CLI and checks synchronized shared skills.
 - DeepSeek Harness pass (2026-10-20) — a third, **isolated** harness:
   - **`Harness::Deepseek`** (`--harness deepseek`, source id `deepseek`) with its own profile,
     capture folder (`deepseek`), note type (`deepseek_session`), and checkpoint prompt naming

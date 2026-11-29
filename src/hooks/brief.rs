@@ -50,8 +50,8 @@ pub async fn build_session_brief(
             _ => {
                 return format!(
                     "{prompt_prefix}# Auto Memory\n\n_Coding session setup is incomplete: \
-                     `basicMemory.repository` is missing. Rerun Auto Memory setup before recalling \
-                     repository work. {}_",
+                     `repository` is missing from the Auto Memory hook settings. Rerun Auto Memory \
+                     setup before recalling repository work. {}_",
                     profile.status_hint
                 );
             }
