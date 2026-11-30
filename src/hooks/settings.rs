@@ -7,13 +7,11 @@
 //! nudge. A malformed source **fails closed** (capture disabled) rather than
 //! mixing a later route with incomplete earlier settings.
 //!
-//! Harnesses the reference product also serves (Codex, Pi) keep the reference's
-//! own file names and `basicMemory` block — its hook reads the same files, so the
-//! name is a shared contract. Claude Code keeps its own `settings.json` file but
-//! uses this port's `autoMemory` block, matching Tact and DeepSeek. Those two are
-//! this port's additions: nothing outside this repository reads `.tact/` or
-//! `.dsh/`, so each gets its own mapping file (`auto-memory.json`, an `autoMemory`
-//! block) instead of masquerading as another product's. The mapping sources never
+//! Harnesses the reference product also serves (Codex, Pi) use this port's own
+//! mapping files and `autoMemory` block; nothing outside this repository reads
+//! them, so the names are ours rather than upstream's. Claude Code keeps its own
+//! `settings.json` file but also uses the `autoMemory` block. Tact and DeepSeek
+//! each use their own directory and `autoMemory` block. The mapping sources never
 //! overlap, which is what keeps one host's settings from steering another host's
 //! session.
 
@@ -178,7 +176,7 @@ fn load_deepseek_settings_at(
 /// Load settings from a `<dir>/<file_name>` pair: a user-level file under
 /// `home` and the nearest ancestor's project file.
 ///
-/// Codex (`.codex/basic-memory.json`), Claude Code (`.claude/settings.json`),
+/// Codex (`.codex/auto-memory.json`), Claude Code (`.claude/settings.json`),
 /// Tact (`.tact/auto-memory.json`), and DeepSeek (`.dsh/auto-memory.json`) share
 /// the user/project precedence layout, but use host-specific block keys and file
 /// shapes. The loaders remain separate where those shapes differ.
@@ -400,7 +398,7 @@ fn load_pi_settings(directory: &Path) -> (Settings, bool) {
 
 // --- Shared ---
 
-/// Apply one `autoMemory`/`basicMemory` block over the current settings. Unknown keys are
+/// Apply one `autoMemory` block over the current settings. Unknown keys are
 /// ignored; a key of the wrong type leaves the default in place.
 fn apply_block(settings: &mut Settings, block: &serde_json::Map<String, Value>) {
     if let Some(value) = block.get("primaryProject").and_then(Value::as_str)

@@ -394,7 +394,7 @@ auto-memory hook <session-start|pre-compact|stop|flush|status|install|remove> \
 |---|---|
 | `src/hooks/profiles.rs` | 每 harness 的默认值/文案（recall 窗口、capture 目录、session note type、checkpoint 提示） |
 | `src/hooks/event.rs` | 把各 harness 的 stdin JSON 归一成 `NormalizedHookEvent` |
-| `src/hooks/settings.rs` | 合并 user / project 配置（`.codex/basic-memory.json` 的 `basicMemory` 块、`~/.claude/settings.json` 与 `<repo>/.claude/settings.json` 的 `autoMemory` 块、`.tact/auto-memory.json` 与 `$DSH_HOME/auto-memory.json` 的 `autoMemory` 块、`.pi/basic-memory.json`）；坏文件 **fail-closed** |
+| `src/hooks/settings.rs` | 合并 user / project 配置（`.codex/auto-memory.json`、`~/.claude/settings.json` 与 `<repo>/.claude/settings.json`、`.tact/auto-memory.json`、`$DSH_HOME/auto-memory.json`，都读 `autoMemory` 块；`.pi/auto-memory.json` 读顶层键）；坏文件 **fail-closed** |
 | `src/hooks/brief.rs` | 组装 SessionStart brief（fenced 数据 + 截断边界 + 写作指引） |
 | `src/hooks/checkpoint.rs` | 压缩后的 checkpoint 提示（附 host 元数据；按 harness 选提示文本，元数据键沿用 skill 的 `codex_turn_id`） |
 | `src/hooks/envelope.rs` | SPEC-55 envelope：UUIDv7 id、分钟级幂等键、严格反序列化 |

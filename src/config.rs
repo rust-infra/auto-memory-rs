@@ -459,7 +459,7 @@ mod tests {
     #[test]
     fn unknown_reference_keys_are_ignored_and_new_keys_parse() {
         let config = Config::from_json_str(
-            r#"{"basicMemory": true, "index": "~/x/memory.db", "default_project": "oracle"}"#,
+            r#"{"autoMemory": true, "index": "~/x/memory.db", "default_project": "oracle"}"#,
         )
         .expect("parse");
         assert_eq!(config.index, Some(PathBuf::from("~/x/memory.db")));

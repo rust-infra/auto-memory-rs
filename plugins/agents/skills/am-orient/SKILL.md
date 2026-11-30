@@ -11,8 +11,8 @@ permalink, or topic after `$am-orient`.
 
 ## Resolve Configuration
 
-Read `~/.codex/basic-memory.json`, then the nearest project
-`.codex/basic-memory.json`; project keys override user keys. Use
+Read `~/.codex/auto-memory.json`, then the nearest project
+`.codex/auto-memory.json`; project keys override user keys. Use
 `primaryProject`, `secondaryProjects`, `recallTimeframe`, `sessionProfile`,
 `repository`, and `placementConventions`. If the file is missing, continue
 against the default Auto Memory project and mention that setup has not been

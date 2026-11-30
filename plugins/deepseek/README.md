@@ -251,9 +251,9 @@ The three packages share one vault and one index, so the boundary that matters i
 | Plugin id | `auto-memory-rs` | `auto-memory-tact` | `auto-memory-deepseek` |
 | `--harness` | `codex` | `tact` | `deepseek` |
 | Source id (`agent:`) | `codex` | `tact` | `deepseek` |
-| User mapping | `~/.codex/basic-memory.json` | `~/.tact/auto-memory.json` | `$DSH_HOME/auto-memory.json` |
-| Project mapping | `.codex/basic-memory.json` | `.tact/auto-memory.json` | `.dsh/auto-memory.json` |
-| Block key | `basicMemory` | `autoMemory` | `autoMemory` |
+| User mapping | `~/.codex/auto-memory.json` | `~/.tact/auto-memory.json` | `$DSH_HOME/auto-memory.json` |
+| Project mapping | `.codex/auto-memory.json` | `.tact/auto-memory.json` | `.dsh/auto-memory.json` |
+| Block key | `autoMemory` | `autoMemory` | `autoMemory` |
 | Session note type | `codex_session` | `tact_session` | `deepseek_session` |
 | Checkpoint title | `Codex checkpoint - …` | `Tact checkpoint - …` | `DeepSeek checkpoint - …` |
 | Recalls | `codex_session` | `tact_session` + `codex_session` | `deepseek_session` |
@@ -284,5 +284,5 @@ other packages into their own hosts.
 The first slice covers the two verbs the harnesses need. Still missing from the
 reference front door: the SPEC-55 envelope/inbox WAL, `hook stop|flush|status`,
 `hook install|remove`, transcript extraction / auto-capture note writing, and the
-Claude Code / Pi plugin packages. DSH additionally needs a hook host before any
-of this runs automatically.
+Pi plugin package. The Claude Code package lives in `plugins/claude`. DSH additionally needs
+a hook host before any of this runs automatically.

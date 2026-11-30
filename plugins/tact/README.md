@@ -158,7 +158,7 @@ the skills call.
 |---|---|---|
 | Plugin id | `auto-memory-rs` | `auto-memory-tact` |
 | Shims | `--harness codex` | `--harness tact` |
-| Mapping file | `~/.codex/basic-memory.json`, `.codex/…` | `~/.tact/auto-memory.json`, `.tact/…` |
+| Mapping file | `~/.codex/auto-memory.json`, `.codex/…` | `~/.tact/auto-memory.json`, `.tact/…` |
 | Session note type | `codex_session` | `tact_session` |
 | Checkpoint title | `Codex checkpoint - …` | `Tact checkpoint - …` |
 
@@ -173,4 +173,4 @@ for you.
 The first slice covers the two verbs the harnesses need. Still missing from the
 reference front door: the SPEC-55 envelope/inbox WAL, `hook stop|flush|status`,
 `hook install|remove`, transcript extraction / auto-capture note writing, and the
-Claude Code / Pi plugin packages.
+Pi plugin package. The Claude Code package lives in `plugins/claude`.

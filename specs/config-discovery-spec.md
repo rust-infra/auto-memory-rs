@@ -63,11 +63,10 @@ Precedence, highest first. `[new]` marks a step this spec adds.
 ### 3.2 Project (permalink)
 
 1. `--project <permalink>`
-2. the harness mapping file's `primaryProject` — `.tact/auto-memory.json` (an `autoMemory`
-   block; auto-memory's own file, since nothing else reads `.tact/`),
-   `.codex/basic-memory.json`, `.claude/settings.json`, `.pi/basic-memory.json` (the reference
-   product's names, which it reads too), resolved from `--project-dir` or the payload `cwd`
-   *(unchanged; `src/hooks/settings.rs`)*
+2. the harness mapping file's `primaryProject` — `.codex/auto-memory.json`,
+   `.claude/settings.json`, `.tact/auto-memory.json`, and `.dsh/auto-memory.json` (an
+   `autoMemory` block; Pi uses `.pi/auto-memory.json` with top-level keys), resolved from
+   `--project-dir` or the payload `cwd` *(unchanged; `src/hooks/settings.rs`)*
 3. `[new]` user config `default_project` key (§4)
 4. no project: print the first-run nudge and stop (fail-open, §5)
 

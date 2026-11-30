@@ -77,7 +77,7 @@ plugin, so installing both gives you two near-identical skill sets and two
 
 Installing *this* package into Tact still works, but only as the Codex
 configuration: the shims hardcode `--harness codex` and the skills read
-`.codex/basic-memory.json`, so a Tact session gets Codex-worded briefs and a
+`.codex/auto-memory.json`, so a Tact session gets Codex-worded briefs and a
 `codex/<repo>` capture folder.
 
 ## What the hooks do
@@ -111,12 +111,12 @@ per-event table.
 
 Project mapping is read from JSON, project keys overriding user keys:
 
-1. `~/.codex/basic-memory.json`
-2. `<nearest ancestor>/.codex/basic-memory.json`
+1. `~/.codex/auto-memory.json`
+2. `<nearest ancestor>/.codex/auto-memory.json`
 
 ```json
 {
-  "basicMemory": {
+  "autoMemory": {
     "primaryProject": "my-project",
     "captureFolder": "codex/my-repo",
     "recallTimeframe": "7d",
@@ -139,7 +139,7 @@ there is nothing to export in a shell profile. Two chains, each highest preceden
 - **Index:** `--index` → `$AUTO_MEMORY_INDEX` (still honoured, no longer the way to configure the
   tool) → the user config file → the built-in default
   (`~/.local/share/auto-memory/memory.db`).
-- **Project:** `--project` → the mapping file's `primaryProject` (`.codex/basic-memory.json`, or the
+- **Project:** `--project` → the mapping file's `primaryProject` (`.codex/auto-memory.json`, or the
   nearest ancestor that has one) → `default_project` in the user config file. The mapping file is
   the *more* specific source, so it wins over the config file.
 
@@ -192,4 +192,4 @@ tools the skills call. (For Codex, add the same entry under `mcpServers` in
 The first slice covers the two verbs Codex needs. Still missing from the
 reference front door: the SPEC-55 envelope/inbox WAL, `hook stop|flush|status`,
 `hook install|remove`, transcript extraction / auto-capture note writing, and the
-Claude Code / Pi plugin packages.
+Pi plugin package. The Claude Code package lives in `plugins/claude`.

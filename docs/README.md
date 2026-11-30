@@ -129,8 +129,8 @@ Project specs and plans are stored outside the user-documentation tree in `../sp
     `~/.config/auto-memory/config.json`. `doctor` prints each value's origin; a malformed config is
     an error for the CLI and a warning for the hook.
   - **A `tact` harness** was added to the built-in hook front end (`claude`/`codex`/`pi`/`tact`).
-    Its mapping file is auto-memory's own `.tact/auto-memory.json` (`autoMemory` block), not the
-    reference's `.codex/basic-memory.json`.
+    Its mapping file is auto-memory's own `.tact/auto-memory.json` (`autoMemory` block), separate
+    from the Codex package's `.codex/auto-memory.json`.
   - **Host-specific plugin packages** share durable-memory workflows while preserving host identity:
     `plugins/agents` (Codex), `plugins/claude` (Claude Code), `plugins/tact` (Tact), and
     `plugins/deepseek` (DeepSeek Harness). Codex/Tact/DSH use `.agents/plugins/marketplace.json`;

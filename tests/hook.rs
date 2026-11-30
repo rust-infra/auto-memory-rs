@@ -194,7 +194,7 @@ fn file_index(tag: &str) -> (common::Scratch, PathBuf) {
 }
 
 /// Run `auto-memory hook …` with `HOME` pointed at an empty dir so the developer's
-/// real `~/.codex/basic-memory.json` cannot leak into the test.
+/// real `~/.codex/auto-memory.json` cannot leak into the test.
 ///
 /// `XDG_CONFIG_HOME` is redirected too, so the user config file is resolved inside
 /// the scratch home rather than wherever the developer's environment points.
@@ -393,8 +393,8 @@ fn cli_deepseek_does_not_inherit_a_codex_mapping() {
     let home = scratch.join("home");
     std::fs::create_dir_all(home.join(".codex")).expect("codex dir");
     std::fs::write(
-        home.join(".codex/basic-memory.json"),
-        r#"{"basicMemory": {"primaryProject": "codex-only"}}"#,
+        home.join(".codex/auto-memory.json"),
+        r#"{"autoMemory": {"primaryProject": "codex-only"}}"#,
     )
     .expect("write mapping");
     let stdin = format!(
@@ -458,7 +458,7 @@ fn cli_unknown_harness_fails_open() {
 }
 
 /// The first-run nudge names the file Tact actually reads — auto-memory's own
-/// `auto-memory.json`, never the upstream `basic-memory.json`.
+/// `.tact/auto-memory.json`, not another host's mapping file.
 #[tokio::test(flavor = "multi_thread")]
 async fn tact_brief_points_at_the_tact_config_file() {
     let (_dir, store, project_id) = common::indexed_store("hook-tact-nudge");
@@ -472,7 +472,6 @@ async fn tact_brief_points_at_the_tact_config_file() {
     )
     .await;
     assert!(brief.contains(".tact/auto-memory.json"), "{brief}");
-    assert!(!brief.contains("basic-memory.json"), "{brief}");
     assert!(!brief.contains(".codex/"), "{brief}");
 }
 
@@ -736,8 +735,8 @@ fn cli_status_reports_inbox_and_mapping() {
     let home = scratch.join("home");
     std::fs::create_dir_all(home.join(".codex")).expect("codex dir");
     std::fs::write(
-        home.join(".codex/basic-memory.json"),
-        r#"{"basicMemory":{"primaryProject":"oracle","captureEvents":false}}"#,
+        home.join(".codex/auto-memory.json"),
+        r#"{"autoMemory":{"primaryProject":"oracle","captureEvents":false}}"#,
     )
     .expect("mapping");
     let (code, stdout, stderr) = run_hook(

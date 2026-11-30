@@ -16,7 +16,7 @@ for name in am-decide am-remember am-share am-writing; do
   target="plugins/claude/skills/$name/SKILL.md"
   tmp=$(mktemp)
   sed -e 's/Codex/Claude Code/g' \
-      -e 's/basic-memory.json/settings.json/g' \
+      -e 's/auto-memory.json/settings.json/g' \
       -e 's|~/.codex/|~/.claude/|g' \
       -e 's|\.codex/|.claude/|g' \
       -e 's|\.claude/settings.json`; project keys override user keys:|.claude/settings.json`; read routing keys under `autoMemory`, with project\n   values overriding user-level values:|' \
