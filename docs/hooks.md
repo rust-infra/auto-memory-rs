@@ -183,8 +183,9 @@ auto-memory-rs/
 ```
 
 这份 `hooks.json` 在 Tact 和 Codex 上都能用：`SessionStart` 的 brief 会被注入（见 §1 的表）；
-`PreCompact` 那段只是占位——两边都忽略它的 stdout，checkpoint 请求由压缩后那次
-`SessionStart(trigger=compact)` 带出（见 §8）。装完记得让 hook 通过信任检查——
+`PreCompact` 在 `captureEvents` 打开时先把 lifecycle envelope 写进本地 inbox，然后两边都忽略它的
+stdout；checkpoint 请求由压缩后那次 `SessionStart(trigger=compact)` 带出（见 §8）。装完记得让
+hook 通过信任检查——
 `tact-ui hooks list` 会把它列在 "Needs review" 下，`tact-ui hooks trust`（或 `--all`）
 之后才会真的执行。
 

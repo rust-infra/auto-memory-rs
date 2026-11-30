@@ -47,4 +47,9 @@ sh scripts/check-dsh-plugin.sh
 echo "==> scripts/check-claude-plugin.sh"
 sh scripts/check-claude-plugin.sh
 
+# The generic skills are plain files, not Rust: their contract is frontmatter
+# whose name matches its directory and an inventory in skills/README.md.
+echo "==> scripts/check-skills.sh"
+sh scripts/check-skills.sh
+
 echo "All checks passed."

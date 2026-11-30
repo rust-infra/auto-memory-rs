@@ -72,7 +72,7 @@ skills into one of those roots:
 # user scope: every DSH session sees them
 mkdir -p ~/.dsh/skills
 ln -sfn "$PWD/plugins/deepseek/skills/"* ~/.dsh/skills/
-ls ~/.dsh/skills            # am-checkpoint am-decide am-orient am-remember am-share am-writing
+ls ~/.dsh/skills            # am-checkpoint am-decide am-orient am-remember am-setup am-share am-status am-writing
 ```
 
 Symlinks are fine — DSH follows them (`watchFollowSymlinks` defaults to true).
@@ -227,7 +227,7 @@ unknown key.
 |---|---|---|
 | `SessionStart` (`startup`/`resume`) | `hook session-start` | Prints a brief: pinned project, active tasks, open decisions, recent checkpoints. |
 | `SessionStart` (`compact`) | `hook session-start` | Same brief, prefixed with the checkpoint request when `checkpointOnCompact` is on. |
-| `PreCompact` | `hook pre-compact` | Captures nothing yet (lifecycle WAL not ported). The harness keeps only the hook's `control`, so the stdout is ignored. |
+| `PreCompact` | `hook pre-compact` | Captures a lifecycle envelope when `captureEvents` is on. The harness keeps only the hook's `control`, so the authored checkpoint is requested by the post-compaction `SessionStart`. |
 
 **The checkpoint flow**: because the `PreCompact` stdout is dropped, the request
 is delivered by the *post-compaction* `SessionStart`. That prompt tells the
@@ -279,10 +279,15 @@ or Tact packages into `~/.dsh/skills`, you get near-identical skill sets and the
 model may pick the wrong one. Install this package's skills into DSH and the
 other packages into their own hosts.
 
-## Not yet ported
+## Hook surface
 
-The first slice covers the two verbs the harnesses need. Still missing from the
-reference front door: the SPEC-55 envelope/inbox WAL, `hook stop|flush|status`,
-`hook install|remove`, transcript extraction / auto-capture note writing, and the
-Pi plugin package. The Claude Code package lives in `plugins/claude`. DSH additionally needs
-a hook host before any of this runs automatically.
+The package uses the full `auto-memory hook` front end: `session-start`,
+`pre-compact`, `stop`, `flush`, `status`, `install`, and `remove`. When
+`captureEvents` is on (the default), both lifecycle events are written to the
+SPEC-55 envelope inbox; `hook flush` archives them locally and they never become
+graph notes. DSH keeps only the hook's `control` from `PreCompact`, so an
+authored checkpoint is requested by the post-compaction `SessionStart` instead
+of writing an extractive note on the spot. `hook install|remove` target the
+user-level Codex and Claude configs; DSH needs a hook host before any of this
+runs automatically. The Pi plugin package is not part of this port; the Claude
+Code package lives in `plugins/claude`.

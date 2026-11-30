@@ -16,7 +16,7 @@ Read `~/.claude/settings.json`, then the nearest project
 project mapping overrides user-level values:
 
 - `primaryProject`, default omitted
-- `captureFolder`, default `sessions/<git top-level directory name>`
+- `captureFolder`, default `sessions`
 - `placementConventions`, optional
 - `sessionProfile`, default `general`
 - `repository`, required when `sessionProfile` is `coding`

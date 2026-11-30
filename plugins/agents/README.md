@@ -86,7 +86,7 @@ configuration: the shims hardcode `--harness codex` and the skills read
 |---|---|---|
 | `SessionStart` (`startup`/`resume`) | `hook session-start` | Prints a brief: pinned project, active tasks, open decisions, recent checkpoints. |
 | `SessionStart` (`compact`) | `hook session-start` | Same brief, prefixed with the checkpoint request when `checkpointOnCompact` is on. |
-| `PreCompact` | `hook pre-compact` | Captures nothing yet (lifecycle WAL not ported). Codex ignores PreCompact stdout. |
+| `PreCompact` | `hook pre-compact` | Captures a lifecycle envelope when `captureEvents` is on. Codex ignores PreCompact stdout, so the authored checkpoint is requested by the post-compaction `SessionStart`. |
 
 **The checkpoint flow** (ported from the reference): Codex ignores `PreCompact`
 stdout, so the request is delivered by the *post-compaction* `SessionStart`. That
@@ -187,9 +187,13 @@ The server provides the `write_note`, `search`, `fetch`, and `build_context`
 tools the skills call. (For Codex, add the same entry under `mcpServers` in
 `~/.codex/config.toml`.)
 
-## Not yet ported
+## Hook surface
 
-The first slice covers the two verbs Codex needs. Still missing from the
-reference front door: the SPEC-55 envelope/inbox WAL, `hook stop|flush|status`,
-`hook install|remove`, transcript extraction / auto-capture note writing, and the
-Pi plugin package. The Claude Code package lives in `plugins/claude`.
+The package uses the full `auto-memory hook` front end: `session-start`,
+`pre-compact`, `stop`, `flush`, `status`, `install`, and `remove`. When
+`captureEvents` is on (the default), both lifecycle events are written to the
+SPEC-55 envelope inbox; `hook flush` archives them locally and they never become
+graph notes. Codex ignores `PreCompact` stdout, so an authored checkpoint is
+requested by the post-compaction `SessionStart` instead of writing an extractive
+note on the spot. The Pi plugin package is not part of this port; the Claude
+Code package lives in `plugins/claude`.

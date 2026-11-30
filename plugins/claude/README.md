@@ -2,8 +2,10 @@
 
 A Claude Code plugin that connects the local `auto-memory-rs` MCP server and
 adds Claude-specific `SessionStart` / `PreCompact` hooks. It briefs each session
-from the configured knowledge graph and asks Claude to write an authored,
-immutable checkpoint after compaction.
+from the configured knowledge graph and writes an extractive checkpoint after
+compaction; the `am-checkpoint` skill writes an authored, immutable handoff on
+request. An optional `auto-memory` output style adds the search-before-recall,
+capture-decisions, and cite-permalinks reflexes.
 
 ## Install from this repository's marketplace
 
@@ -82,10 +84,17 @@ example:
 Keep secrets out of this file. An MCP server entry belongs in Claude Code's
 `mcpServers` configuration, not in the `autoMemory` mapping.
 
+To enable the capture reflexes, also set
+`"outputStyle": "auto-memory-rs:auto-memory"` in the same settings file (or
+select the `auto-memory` style via `/config`). The style is opt-in because it
+changes Claude's default behavior; `am-decide`, `am-checkpoint`, and
+`am-remember` work without it.
+
 The hook commands are fail-open: if the binary is unavailable or indexing is
 not configured, Claude Code continues without a briefing. Hook stdin and stdout
-follow Claude Code's native hook contract. `PreCompact` captures the event; the
-checkpoint request is delivered by the subsequent `SessionStart(trigger=compact)`.
+follow Claude Code's native hook contract. `PreCompact` captures the lifecycle
+event and writes the extractive `session` (or `coding_session`) checkpoint;
+Claude Code has no post-compaction authored-checkpoint request.
 
 ## Package contents
 
@@ -94,9 +103,11 @@ checkpoint request is delivered by the subsequent `SessionStart(trigger=compact)
 - `hooks/*.sh`: thin launchers into `auto-memory hook --harness claude`; they
   forward the plugin's `project` and `index` options and use `AUTO_MEMORY_BIN` or
   the plugin's `binary` option to select the executable.
-- `skills/`: Claude-specific orientation, checkpoint, decision, remember, share,
-  and writing workflows.
-- `schemas/`: frontmatter schema references.
+- `skills/`: Claude-specific setup, orientation, checkpoint, decision, remember,
+  share, status, and writing workflows.
+- `output-styles/auto-memory.md`: the optional capture-reflex output style.
+- `schemas/`: frontmatter schema references, including the opt-in `manpage`
+  seed.
 
 The skills and schemas are maintained as a host-specific copy of the shared
 Codex-compatible package. Run `sh scripts/check-claude-plugin.sh` after changing

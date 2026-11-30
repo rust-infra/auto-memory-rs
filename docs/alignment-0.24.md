@@ -226,3 +226,26 @@ tests beside `src/application/search_text.rs` (the two guidance branches) and
 The suite is now **55 test binaries / 670 tests** (318 lib unit tests, 53 integration
 binaries, and doc tests), and `./scripts/check-rust.sh` (format, clippy `-D warnings`, the full
 suite, the doc build and the DSH plugin check) is green.
+
+## 5. Skills and plugin assets
+
+The behavior baseline was already 0.24.1; the plugin **skill** surface caught up in the same
+window:
+
+- Every shipped package (`plugins/claude`, `plugins/agents`, `plugins/tact`,
+  `plugins/deepseek`, `dsh-plugin`) now carries the same eight `am-*` skills. Claude already
+  had `am-setup`; the Codex-family packages gained `am-setup` and all packages gained
+  `am-status`, which reports the resolved mapping, hook inbox/flush health, `doctor` checks,
+  recent checkpoints, active tasks, and open decisions.
+- The reference's harness-agnostic `skills/` library is ported as a local-first subset:
+  fifteen `memory-*` skills under `skills/`, covering tasks, schemas, capture, continue,
+  research, ingest, lifecycle, curate, defrag, reflect, notes, metadata search, OKF,
+  literary analysis, and onboarding. The cloud/CI-only skills (`memory-agents`,
+  `memory-quest`, `memory-comark`, `memory-ci-capture`) are intentionally absent.
+- The Claude plugin also gained the optional `auto-memory` output style and the opt-in
+  `manpage` schema seed from the reference plugin. The step-by-step installation of the
+  reference's Pi integration is not ported; the engine still supports `--harness pi`.
+
+`scripts/check-skills.sh` (wired into `scripts/check-rust.sh`) pins the generic library's
+structural contract: every directory has a `SKILL.md`, its frontmatter `name` matches the
+directory, and `skills/README.md` lists it.

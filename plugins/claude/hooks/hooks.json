@@ -1,5 +1,5 @@
 {
-  "description": "Brief Claude Code from Auto Memory at session start and request an authored checkpoint after compaction.",
+  "description": "Brief Claude Code from Auto Memory at session start and write an extractive checkpoint after compaction.",
   "hooks": {
     "SessionStart": [
       {

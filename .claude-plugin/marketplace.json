@@ -8,7 +8,7 @@
     {
       "name": "auto-memory-rs",
       "source": "./plugins/claude",
-      "description": "Brief Claude Code sessions from a local Auto Memory index and request an authored checkpoint after compaction."
+      "description": "Brief Claude Code sessions from a local Auto Memory index and write an extractive checkpoint after compaction."
     }
   ]
 }

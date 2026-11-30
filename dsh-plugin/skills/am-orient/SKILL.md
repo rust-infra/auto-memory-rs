@@ -73,8 +73,8 @@ incomplete. Merge and deduplicate the results, sort them newest first, and
 prefer the highest-signal checkpoint regardless of which producer wrote it.
 `coding_session` carries schema-required, queryable Git context;
 `deepseek_session` preserves general and legacy DeepSeek Harness checkpoints. Do not query
-lifecycle trace: this port does not yet ship the lifecycle envelope/inbox, so
-there is no trace to promote into the graph.
+lifecycle trace: `auto-memory hook flush` archives it locally and it never
+becomes a graph note.
 
 Shared/secondary projects are not shipped by this port — `secondaryProjects` is
 not read, so setting it changes nothing — and there is nothing to query across

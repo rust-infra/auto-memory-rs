@@ -1,8 +1,8 @@
 {
   "name": "auto-memory-rs",
   "displayName": "Auto Memory for Claude Code",
-  "version": "0.1.1",
-  "description": "Brief Claude Code sessions from a local auto-memory-rs index and request an authored checkpoint after compaction.",
+  "version": "0.1.4",
+  "description": "Brief Claude Code sessions from a local auto-memory-rs index and write an extractive checkpoint after compaction.",
   "author": {
     "name": "auto-memory-rs"
   },

@@ -55,6 +55,7 @@ for required in \
   plugins/claude/skills/am-checkpoint/SKILL.md \
   plugins/claude/skills/am-orient/SKILL.md \
   plugins/claude/skills/am-setup/SKILL.md \
+  plugins/claude/skills/am-status/SKILL.md \
   plugins/claude/schemas/coding-session.md \
   plugins/claude/schemas/session.md; do
   [ -f "$required" ] || { printf 'FAIL missing %s\n' "$required" >&2; exit 1; }

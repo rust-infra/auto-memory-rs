@@ -76,13 +76,22 @@ Do not tell the user to put this mapping in `.claude/settings.local.json` unless
 they specifically want local-only settings: the current hook loader reads
 `settings.json`, and supports `settings.local.json` as a project-level source.
 
-## 5. Verify the hooks
+## 5. Enable the capture reflexes (optional)
+
+Ask whether the user wants the `auto-memory` output style. It teaches Claude to
+search Auto Memory before recall questions, capture material decisions as typed
+`decision` notes, and cite permalinks. Enable it by setting
+`"outputStyle": "auto-memory-rs:auto-memory"` at the root of the same settings
+file (not inside `autoMemory`), or select the `auto-memory` style via `/config`.
+It is opt-in because it changes Claude's default behavior; the `am-*` skills work
+without it.
+
+## 6. Verify the hooks
 
 Start a new Claude Code session in the vault. The plugin's `SessionStart` hook
 should return a brief (or a first-run setup nudge if no project is selected).
-After a compaction, the resumed session should receive a deliberate checkpoint
-request. The `PreCompact` hook records the event, but Claude Code receives the
-checkpoint request from `SessionStart(trigger=compact)`.
+After a compaction, the resumed brief reflects the extractive checkpoint that
+`PreCompact` wrote; there is no separate post-compaction checkpoint request.
 
 If configuration is incomplete, do not invent a project or silently write a
 note. Ask the user to choose the target project.
