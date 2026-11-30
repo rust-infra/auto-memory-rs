@@ -321,11 +321,21 @@ fn run_mcp_session(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(home) = home {
-        command
-            .env("HOME", home)
-            .env("XDG_CONFIG_HOME", home.join(".config"));
-    }
+    // Isolate the user config even when a case does not supply its own home:
+    // otherwise a developer's real `default_project` can decide an unconstrained
+    // session's scope and name a project the fixture index never registered.
+    let fallback_home;
+    let home = match home {
+        Some(home) => home,
+        None => {
+            fallback_home = tempfile::tempdir().expect("home");
+            fallback_home.path()
+        }
+    };
+    command
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("AUTO_MEMORY_CONFIG_DIR", home.join(".config").join("auto-memory"));
     let mut child = command.spawn().expect("spawn auto-memory mcp");
     {
         let stdin = child.stdin.as_mut().expect("stdin");

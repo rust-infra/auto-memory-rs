@@ -35,10 +35,13 @@ Confirm the selected project with `auto-memory project list` and `auto-memory st
 
 The plugin asks for the binary, vault, index, and registered project when
 installed; Claude Code stores those values in plugin configuration and starts the
-bundled MCP server. Hook scripts also use the configured binary unless
+bundled MCP server. Claude Code also exposes the values to hook processes as
+`CLAUDE_PLUGIN_OPTION_*`; the launchers forward `project` and `index` so hooks
+use the same index as the server. Hook scripts use the configured binary unless
 `AUTO_MEMORY_BIN` overrides it. If the user installed the plugin before
-registering a vault, ask them to configure/reinstall it with the correct values.
-Verify with `claude mcp list`; the server should be running and its tools available.
+registering a vault, ask them to configure/reinstall it with the correct values
+(`claude plugin configure auto-memory-rs@auto-memory`). Verify with
+`claude mcp list`; the server should be running and its tools available.
 
 For manual testing without the plugin-provided server, add one with:
 
@@ -49,13 +52,15 @@ claude mcp add --scope user auto-memory-rs -- \
 
 Add `--index <absolute-index-path>` when the non-default index is needed.
 
-## 4. Pin the hook project (optional)
+## 4. Pin capture preferences (optional)
 
-The hook reads `autoMemory` from Claude Code's user settings and the current
-project's `.claude/settings.json`. If `default_project` is already set in the
-auto-memory user config, no mapping is needed. To pin this repository
-independently, ask before editing project `.claude/settings.json` or user
-`~/.claude/settings.json`, and merge this block without replacing existing settings:
+The hook resolves a project from the plugin's `project` option, a mapping in
+Claude Code settings, or `default_project` in the auto-memory user config — so a
+working plugin install needs no separate mapping. Add an `autoMemory` block when
+the user wants per-repository capture settings (folder, recall window, placement
+conventions) or routing keys for the `am-*` skills. Ask before editing project
+`.claude/settings.json` or user `~/.claude/settings.json`, and merge this block
+without replacing existing settings:
 
 ```json
 {

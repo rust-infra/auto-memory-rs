@@ -509,10 +509,47 @@ fn cli_hook_reads_the_index_and_project_from_the_user_config() {
     assert_eq!(code, 0, "{stderr}");
     assert!(stdout.contains("**Project:** oracle"), "{stdout}");
     assert!(stdout.contains("Auto Memory — session context"), "{stdout}");
+    assert!(
+        !stdout.contains("not configured"),
+        "a project named by the user config is configured: {stdout}"
+    );
 }
 
-/// An unusable config file must not break a session: the hook says so on stderr and
-/// carries on with the rest of the chain (fail-open — the CLI errors instead).
+/// The Claude plugin forwards its `project` and `index` options to the hook as
+/// flags. That pair must produce a complete brief without any `autoMemory`
+/// mapping; otherwise the install flow resolves a project and then tells the
+/// user the project is not set up.
+#[test]
+fn cli_explicit_project_is_a_complete_claude_configuration() {
+    let (scratch, index) = file_index("hook-claude-plugin-config");
+    let home = scratch.join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    let stdin = format!(
+        r#"{{"hook_event_name":"SessionStart","cwd":"{}","session_id":"s1","source":"startup"}}"#,
+        scratch.path().display()
+    );
+    let (code, stdout, stderr) = run_hook(
+        &[
+            "hook",
+            "session-start",
+            "--harness",
+            "claude",
+            "--index",
+            index.to_str().expect("utf8"),
+            "--project",
+            "oracle",
+        ],
+        &stdin,
+        &home,
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("**Project:** oracle"), "{stdout}");
+    assert!(
+        !stdout.contains("isn't set up for this project"),
+        "a resolved project must not get the first-run nudge: {stdout}"
+    );
+    assert!(stdout.contains("## Where to write"), "{stdout}");
+}
 #[test]
 fn cli_hook_survives_an_unusable_user_config() {
     let (scratch, index) = file_index("hook-broken-config");

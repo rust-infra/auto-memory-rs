@@ -22,7 +22,9 @@ claude plugin install auto-memory-rs@auto-memory \
 
 Restart Claude Code (or run `/reload-plugins` in an open session). Verify with
 `claude plugin list`; the skills appear as `/auto-memory-rs:am-orient`,
-`/auto-memory-rs:am-checkpoint`, and the other `am-*` commands.
+`/auto-memory-rs:am-checkpoint`, and the other `am-*` commands. Change the
+installation values later with `claude plugin configure auto-memory-rs@auto-memory`
+(the full `plugin@marketplace` id is required).
 
 To try it without installing:
 
@@ -34,32 +36,36 @@ The repository includes a native Claude Code marketplace at
 `.claude-plugin/marketplace.json`. The existing `.agents/plugins/marketplace.json`
 is for Codex-compatible hosts and is not Claude Code's marketplace catalog.
 
-## Configure the MCP server
+## Configure the MCP server and hooks
 
 The plugin asks for the auto-memory executable, vault, index, and project during
 installation. Set `binary` to `auto-memory` if it is on `PATH`, otherwise give its
-absolute path. The hooks use `AUTO_MEMORY_BIN`, then the plugin's configured `binary`, then
-`auto-memory` on `PATH`. If the vault is not registered yet, register it first:
+absolute path. The bundled MCP server runs with `--vault`, `--index`, and
+`--project`. Claude Code also exports those options to hook processes as
+`CLAUDE_PLUGIN_OPTION_*`; the launchers forward `project` and `index` to
+`auto-memory hook`, so briefs and checkpoints read the same index and project as
+the MCP server. The hooks use `AUTO_MEMORY_BIN`, then the plugin's `binary`, then
+`auto-memory` on `PATH`.
+
+If the vault is not registered yet, register it before installing (or reinstall /
+reconfigure the plugin afterwards):
 
 ```sh
-auto-memory project add --vault /absolute/path/to/vault --name my-project
+auto-memory project add my-project /absolute/path/to/vault --default
 ```
 
-Configure the default project if there is more than one:
-
-```sh
-auto-memory config set default_project my-project
-```
-
-The bundled MCP server uses those installation values and runs with
-`--vault`, `--index`, and `--project`. Check its status with `claude mcp list`.
-The plugin skills expect those MCP tools to be available.
+`--default` also writes `default_project`, so a hook invocation outside the
+plugin resolves the same project. Check the server with `claude mcp list`. The
+plugin skills expect those MCP tools to be available.
 
 ## Configuration and data
 
 Hook settings are read from `~/.claude/settings.json`,
 `<repo>/.claude/settings.json`, and `<repo>/.claude/settings.local.json` under an
-`autoMemory` object. For example:
+`autoMemory` object. The plugin's `project` option already supplies the project
+for the MCP server and hooks; add `autoMemory` to customize capture and to give
+the `am-*` skills routing keys such as `primaryProject` and `teamProjects`. For
+example:
 
 ```json
 {
@@ -85,7 +91,9 @@ checkpoint request is delivered by the subsequent `SessionStart(trigger=compact)
 
 - `.claude-plugin/plugin.json`: native Claude Code plugin metadata.
 - `hooks/hooks.json`: Claude Code session and compaction hooks.
-- `hooks/*.sh`: thin launchers into `auto-memory hook --harness claude` (use `AUTO_MEMORY_BIN` or the plugin's `binary` option to select the executable).
+- `hooks/*.sh`: thin launchers into `auto-memory hook --harness claude`; they
+  forward the plugin's `project` and `index` options and use `AUTO_MEMORY_BIN` or
+  the plugin's `binary` option to select the executable.
 - `skills/`: Claude-specific orientation, checkpoint, decision, remember, share,
   and writing workflows.
 - `schemas/`: frontmatter schema references.

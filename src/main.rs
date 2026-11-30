@@ -1904,6 +1904,12 @@ async fn run_hook(verb: &str, harness: Harness, args: &HookArgs) -> Result<(), S
         return Ok(());
     };
     let permalink = permalink.value;
+    // A project resolved by any tier *is* configuration: an explicit `--project`
+    // (the Claude plugin forwards its `project` option this way) and the user
+    // config's `default_project` are as valid as a harness mapping. Reusing the
+    // mapping-only flag here appended the first-run nudge to a brief that had
+    // just resolved and queried that project.
+    let configured = true;
     // An explicit `--project` overrides the mapping; reflect it in the brief so
     // the header and placement guidance name the project actually queried.
     settings.primary_project = Some(permalink.clone());

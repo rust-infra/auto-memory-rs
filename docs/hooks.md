@@ -436,7 +436,11 @@ host 配置说明；见各包 README。Claude Code 的 PreCompact hook 写 extra
 Codex/Tact/DSH 忽略 PreCompact stdout，因此 compact 后由 `SessionStart(trigger=compact)` 请求
 `am-checkpoint` 写 authored checkpoint（`codex_session`、`tact_session`、
 `deepseek_session` 或 `coding_session`）。Claude 的 hook 产出 `session`，使用
-`claude_session_id` 标识 extractive checkpoint。
+`claude_session_id` 标识 extractive checkpoint。Claude Code 会把插件的
+`userConfig` 值以 `CLAUDE_PLUGIN_OPTION_<KEY>` 注入钩子进程；`plugins/claude` 的两个
+launcher 会把其中的 `project` / `index` 转成 `--project` / `--index`，保证 hook 与插件启动的
+MCP server 读写同一个索引和项目（`CLAUDE_PLUGIN_OPTION_*` 是 Claude Code 的契约，
+`AUTO_MEMORY_BIN` 仍可覆盖可执行文件）。
 
 ⚠️ 每个 host 只安装自己的包，避免重复 skills 和错误的 harness 配置。
 
