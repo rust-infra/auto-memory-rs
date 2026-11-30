@@ -3077,6 +3077,12 @@ async fn doctor_command(args: DoctorArgs) -> ExitCode {
         suggested_project.as_deref(),
     ));
     checks.push(codex_hooks_check());
+    checks.push(claude_mcp_check(
+        &index,
+        vault.as_deref(),
+        suggested_project.as_deref(),
+    ));
+    checks.push(claude_hooks_check());
 
     // --- vault and project (only when named) -----------------------------------
     if let Some(vault) = vault {
@@ -3476,6 +3482,488 @@ fn codex_plugin_install_hint() -> String {
     format!(
         "`codex plugin marketplace add {root}`; then run `/plugins` in Codex and install `auto-memory-rs` from the `auto-memory` marketplace"
     )
+}
+
+// --- Claude Code integration checks ---
+
+/// One installed — or merely enabled — Claude Code copy of the Auto Memory plugin.
+struct ClaudeInstall {
+    id: String,
+    enabled: bool,
+    scope: Option<String>,
+    version: Option<String>,
+    path: Option<PathBuf>,
+}
+
+/// What Claude Code's settings and installed-plugin registry say about Auto Memory.
+struct ClaudeState {
+    settings_path: PathBuf,
+    installs: Vec<ClaudeInstall>,
+    plugin_configs: serde_json::Map<String, Value>,
+    auto_memory: serde_json::Map<String, Value>,
+}
+
+impl ClaudeState {
+    fn enabled(&self) -> impl Iterator<Item = &ClaudeInstall> {
+        self.installs.iter().filter(|install| install.enabled)
+    }
+
+    fn options(&self, id: &str) -> Option<&serde_json::Map<String, Value>> {
+        self.plugin_configs
+            .get(id)
+            .and_then(|config| config.get("options"))
+            .and_then(Value::as_object)
+    }
+}
+
+fn claude_config_dir() -> PathBuf {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".claude")))
+        .unwrap_or_else(|| PathBuf::from(".claude"))
+}
+
+fn is_auto_memory_plugin_id(id: &str) -> bool {
+    id.split('@').next() == Some("auto-memory-rs")
+}
+
+fn read_json_object(path: &Path) -> Option<serde_json::Map<String, Value>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    match serde_json::from_str::<Value>(&text).ok()? {
+        Value::Object(object) => Some(object),
+        _ => None,
+    }
+}
+
+fn claude_plugin_state() -> ClaudeState {
+    let config_dir = claude_config_dir();
+    let settings_path = config_dir.join("settings.json");
+    let mut enabled_plugins = serde_json::Map::new();
+    let mut plugin_configs = serde_json::Map::new();
+    let mut auto_memory = serde_json::Map::new();
+    let mut settings_sources = vec![settings_path.clone()];
+    settings_sources.extend(claude_project_settings_paths());
+    for path in settings_sources {
+        let Some(settings) = read_json_object(&path) else {
+            continue;
+        };
+        if let Some(plugins) = settings.get("enabledPlugins").and_then(Value::as_object) {
+            enabled_plugins.extend(plugins.clone());
+        }
+        if let Some(configs) = settings.get("pluginConfigs").and_then(Value::as_object) {
+            plugin_configs.extend(configs.clone());
+        }
+        if let Some(mapping) = settings.get("autoMemory").and_then(Value::as_object) {
+            auto_memory.extend(mapping.clone());
+        }
+    }
+
+    let mut installs = Vec::new();
+    let installed_path = config_dir.join("plugins").join("installed_plugins.json");
+    if let Some(plugins) = read_json_object(&installed_path)
+        .as_ref()
+        .and_then(|document| document.get("plugins"))
+        .and_then(Value::as_object)
+    {
+        for (id, entries) in plugins {
+            if !is_auto_memory_plugin_id(id) {
+                continue;
+            }
+            let entries = entries
+                .as_array()
+                .cloned()
+                .unwrap_or_else(|| vec![entries.clone()]);
+            for entry in entries {
+                let object = entry.as_object();
+                installs.push(ClaudeInstall {
+                    id: id.clone(),
+                    enabled: enabled_plugins
+                        .get(id)
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    scope: object
+                        .and_then(|object| object.get("scope"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    version: object
+                        .and_then(|object| object.get("version"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    path: object
+                        .and_then(|object| object.get("installPath"))
+                        .and_then(Value::as_str)
+                        .map(PathBuf::from),
+                });
+            }
+        }
+    }
+    // `enabledPlugins` can name a plugin whose install record is absent after a
+    // partial install; keep it visible so the report can call it incomplete.
+    for (id, enabled) in &enabled_plugins {
+        if is_auto_memory_plugin_id(id)
+            && enabled.as_bool().unwrap_or(false)
+            && !installs.iter().any(|install| &install.id == id)
+        {
+            installs.push(ClaudeInstall {
+                id: id.clone(),
+                enabled: true,
+                scope: None,
+                version: None,
+                path: None,
+            });
+        }
+    }
+
+    ClaudeState {
+        settings_path,
+        installs,
+        plugin_configs,
+        auto_memory,
+    }
+}
+
+/// The nearest project-level `.claude/settings.json` and `settings.local.json`.
+///
+/// Claude Code resolves project settings from the checkout; the user settings are
+/// merged first by [`claude_plugin_state`], and these override them.
+fn claude_project_settings_paths() -> Vec<PathBuf> {
+    let Ok(cwd) = std::env::current_dir() else {
+        return Vec::new();
+    };
+    let config_dir = claude_config_dir();
+    let user_settings = config_dir.join("settings.json");
+    let user_local = config_dir.join("settings.local.json");
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    for ancestor in cwd.ancestors() {
+        // `~/.claude` is user-level config, not a project mapping: it is already
+        // loaded first, and must not be re-read as a higher-precedence project.
+        if home.as_ref().is_some_and(|home| ancestor == home) {
+            break;
+        }
+        let settings = ancestor.join(".claude/settings.json");
+        let local = ancestor.join(".claude/settings.local.json");
+        if settings == user_settings || settings == user_local {
+            continue;
+        }
+        if settings.is_file() || local.is_file() {
+            return [settings, local]
+                .into_iter()
+                .filter(|path| path.is_file())
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+fn claude_mcp_check(index: &Path, vault: Option<&Path>, project: Option<&str>) -> Check {
+    let state = claude_plugin_state();
+    if let Some((server, path)) = claude_manual_mcp_server() {
+        return Check::ok(
+            "claude_mcp",
+            format!("MCP server `{server}` found in {}", path.display()),
+        );
+    }
+
+    let enabled = state.enabled().collect::<Vec<_>>();
+    let mut problems = Vec::new();
+    for install in &enabled {
+        match claude_plugin_mcp_problem(&state, install) {
+            Ok(detail) => return Check::ok("claude_mcp", detail),
+            Err(problem) => problems.push(problem),
+        }
+    }
+    if !problems.is_empty() {
+        return Check::warn("claude_mcp", problems.join("; "));
+    }
+
+    if !state.installs.is_empty() {
+        let ids = state
+            .installs
+            .iter()
+            .filter(|install| !install.enabled)
+            .map(|install| install.id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Check::warn(
+            "claude_mcp",
+            format!(
+                "Auto Memory Claude plugin is installed but disabled ({ids}); run `claude plugin enable <plugin@marketplace>` or enable it from `/plugin`"
+            ),
+        );
+    }
+
+    Check::warn(
+        "claude_mcp",
+        format!(
+            "Auto Memory MCP is not configured for Claude Code. {}",
+            claude_plugin_install_hint(index, vault, project)
+        ),
+    )
+}
+
+/// A fully usable enabled plugin, or the first thing that makes it unusable.
+fn claude_plugin_mcp_problem(
+    state: &ClaudeState,
+    install: &ClaudeInstall,
+) -> Result<String, String> {
+    let Some(path) = install.path.as_ref() else {
+        return Err(format!(
+            "{} is enabled but has no install path; run `claude plugin update {}` or reinstall it",
+            install.id, install.id
+        ));
+    };
+    if !path.is_dir() {
+        return Err(format!(
+            "{} is enabled but its install path {} does not exist; run `claude plugin update {}` or reinstall it",
+            install.id,
+            path.display(),
+            install.id
+        ));
+    }
+    let manifest_path = path.join(".claude-plugin").join("plugin.json");
+    let Some(manifest) = read_json_object(&manifest_path) else {
+        return Err(format!(
+            "{} has no readable {}; reinstall the plugin",
+            install.id,
+            manifest_path.display()
+        ));
+    };
+    if !manifest
+        .get("mcpServers")
+        .and_then(Value::as_object)
+        .is_some_and(|servers| !servers.is_empty())
+    {
+        return Err(format!(
+            "{} does not declare an MCP server in {}; update or reinstall it",
+            install.id,
+            manifest_path.display()
+        ));
+    }
+    let Some(options) = state.options(&install.id) else {
+        return Err(format!(
+            "{} has no plugin options configured; run `claude plugin configure {}`",
+            install.id, install.id
+        ));
+    };
+    let missing = ["binary", "vault", "index", "project"]
+        .into_iter()
+        .filter(|key| {
+            options
+                .get(*key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+        })
+        .collect::<Vec<_>>();
+    if !missing.is_empty() {
+        return Err(format!(
+            "{} has unset options: {}; run `claude plugin configure {}`",
+            install.id,
+            missing.join(", "),
+            install.id
+        ));
+    }
+    let binary = options
+        .get("binary")
+        .and_then(Value::as_str)
+        .unwrap_or("auto-memory")
+        .trim();
+    if let Some(problem) = claude_binary_problem(binary) {
+        return Err(format!("{}: {problem}", install.id));
+    }
+    let project = options
+        .get("project")
+        .and_then(Value::as_str)
+        .unwrap_or("(unset)");
+    let index_arg = options
+        .get("index")
+        .and_then(Value::as_str)
+        .unwrap_or("(unset)");
+    Ok(format!(
+        "plugin {} ({}, v{}) provides mcpServers.auto-memory; binary `{binary}`, project `{project}`, index {index_arg}",
+        install.id,
+        install.scope.as_deref().unwrap_or("unknown scope"),
+        install.version.as_deref().unwrap_or("unknown version"),
+    ))
+}
+
+fn claude_binary_problem(binary: &str) -> Option<String> {
+    let path = Path::new(binary);
+    if path.is_absolute() {
+        return (!path.is_file()).then(|| format!("configured binary `{binary}` does not exist"));
+    }
+    if path.components().count() > 1 {
+        return Some(format!(
+            "configured binary `{binary}` is not an absolute path"
+        ));
+    }
+    let found = std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|directory| directory.join(binary).is_file())
+    });
+    (!found).then(|| format!("configured binary `{binary}` is not on PATH"))
+}
+
+fn claude_manual_mcp_server() -> Option<(String, PathBuf)> {
+    let mut candidates = Vec::new();
+    if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(PathBuf::from(home).join(".claude.json"));
+    }
+    let cwd = std::env::current_dir().ok();
+    if let Some(cwd) = cwd.as_ref() {
+        for ancestor in cwd.ancestors() {
+            candidates.push(ancestor.join(".mcp.json"));
+        }
+    }
+    for path in candidates {
+        let Some(document) = read_json_object(&path) else {
+            continue;
+        };
+        if let Some(name) = auto_memory_mcp_server(document.get("mcpServers")) {
+            return Some((name, path));
+        }
+        let Some(projects) = document.get("projects").and_then(Value::as_object) else {
+            continue;
+        };
+        for (directory, config) in projects {
+            let matches = cwd.as_ref().is_some_and(|cwd| {
+                let directory = Path::new(directory);
+                cwd == directory || cwd.starts_with(directory)
+            });
+            if matches && let Some(name) = auto_memory_mcp_server(config.get("mcpServers")) {
+                return Some((name, path));
+            }
+        }
+    }
+    None
+}
+
+fn auto_memory_mcp_server(servers: Option<&Value>) -> Option<String> {
+    servers?.as_object()?.iter().find_map(|(name, spec)| {
+        (name.contains("auto-memory") || spec.to_string().contains("auto-memory"))
+            .then(|| name.clone())
+    })
+}
+
+fn claude_hooks_check() -> Check {
+    let state = claude_plugin_state();
+    let mut sources = Vec::new();
+    for path in claude_settings_paths(&state) {
+        if file_configures_auto_memory_hook(&path) {
+            sources.push(path);
+        }
+    }
+    let enabled = state.enabled().collect::<Vec<_>>();
+    for install in &enabled {
+        let Some(path) = install
+            .path
+            .as_ref()
+            .map(|path| path.join("hooks").join("hooks.json"))
+        else {
+            continue;
+        };
+        if claude_hooks_complete(&path) {
+            sources.push(path);
+        }
+    }
+    if !sources.is_empty() {
+        let paths = sources
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Check::ok(
+            "claude_hooks",
+            format!(
+                "Auto Memory hook definitions found: {paths}. {} SessionStart supplies the brief; PreCompact records the compaction event.",
+                claude_auto_memory_mapping(&state)
+            ),
+        );
+    }
+
+    if enabled.is_empty() && !state.installs.is_empty() {
+        let details = state
+            .installs
+            .iter()
+            .map(|install| match install.path.as_ref() {
+                Some(path) => format!("{} ({})", install.id, path.display()),
+                None => install.id.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Check::warn(
+            "claude_hooks",
+            format!(
+                "Auto Memory Claude plugin is installed but disabled ({details}); run `claude plugin enable <plugin@marketplace>` or enable it from `/plugin`"
+            ),
+        );
+    }
+    if !enabled.is_empty() {
+        let ids = enabled
+            .iter()
+            .map(|install| install.id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Check::warn(
+            "claude_hooks",
+            format!(
+                "Auto Memory Claude plugin is enabled ({ids}) but its install path has no hooks/hooks.json with SessionStart and PreCompact; run `claude plugin update <plugin@marketplace>` or reinstall it"
+            ),
+        );
+    }
+
+    Check::warn(
+        "claude_hooks",
+        "no Auto Memory hooks found in Claude Code settings or an installed plugin. Install the plugin with `claude plugin install auto-memory-rs@auto-memory` (see `plugins/claude/README.md`); SessionStart supplies the brief and PreCompact records compaction.",
+    )
+}
+
+fn claude_settings_paths(state: &ClaudeState) -> Vec<PathBuf> {
+    let mut paths = vec![state.settings_path.clone()];
+    paths.extend(claude_project_settings_paths());
+    paths
+}
+
+fn claude_hooks_complete(path: &Path) -> bool {
+    let Some(document) = read_json_object(path) else {
+        return false;
+    };
+    let Some(hooks) = document.get("hooks").and_then(Value::as_object) else {
+        return false;
+    };
+    ["SessionStart", "PreCompact"]
+        .iter()
+        .all(|event| hooks.contains_key(*event))
+}
+
+fn claude_auto_memory_mapping(state: &ClaudeState) -> String {
+    state
+        .auto_memory
+        .get("primaryProject")
+        .and_then(Value::as_str)
+        .map(|project| format!("autoMemory.primaryProject is `{project}`."))
+        .unwrap_or_else(|| {
+            "No autoMemory.primaryProject is mapped; the plugin project option or auto-memory default_project supplies it.".to_owned()
+        })
+}
+
+fn claude_plugin_install_hint(index: &Path, vault: Option<&Path>, project: Option<&str>) -> String {
+    let root = std::env::current_dir()
+        .ok()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| ".".to_owned());
+    let mut install = format!(
+        "`claude plugin marketplace add {root}`, then `claude plugin install auto-memory-rs@auto-memory --config binary=auto-memory --config index={}`",
+        index.display()
+    );
+    if let Some(vault) = vault {
+        install.push_str(&format!(" --config vault={}", vault.display()));
+    }
+    if let Some(project) = project {
+        install.push_str(&format!(" --config project={project}"));
+    }
+    install.push('`');
+    install
 }
 
 fn file_configures_auto_memory_hook(path: &Path) -> bool {

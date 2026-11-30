@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use common::{Scratch, copy_dir, fixtures_vault};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// A `HOME` that stays empty for the whole test binary.
 ///
@@ -34,6 +34,7 @@ fn run_json(args: &[&str]) -> (Value, bool) {
         .args(args)
         .env("HOME", isolated_home())
         .env("XDG_CONFIG_HOME", isolated_home().join(".config"))
+        .env("CLAUDE_CONFIG_DIR", isolated_home().join(".claude"))
         .output()
         .expect("run auto-memory");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -47,6 +48,7 @@ fn run(args: &[&str]) -> (String, bool) {
         .args(args)
         .env("HOME", isolated_home())
         .env("XDG_CONFIG_HOME", isolated_home().join(".config"))
+        .env("CLAUDE_CONFIG_DIR", isolated_home().join(".claude"))
         .output()
         .expect("run auto-memory");
     (
@@ -467,6 +469,8 @@ fn doctor_succeeds_with_an_index_and_no_named_vault() {
             "projects",
             "codex_mcp",
             "codex_hooks",
+            "claude_mcp",
+            "claude_hooks",
             "onnx_runtime",
             "model_cache",
             "reranker_model"
@@ -560,13 +564,184 @@ fn doctor_gives_a_copyable_codex_mcp_command_when_unregistered() {
     assert!(detail.contains("--project oracle"));
 }
 
+/// Write a user-scope Claude Code plugin install into `home`, including the
+/// cached manifest, hooks, enablement record, and plugin options.
+fn install_claude_plugin(home: &Path) -> PathBuf {
+    let claude = home.join(".claude");
+    let install = claude.join("plugins/cache/auto-memory/auto-memory-rs/0.1.0");
+    std::fs::create_dir_all(install.join(".claude-plugin")).expect("manifest dir");
+    std::fs::create_dir_all(install.join("hooks")).expect("hooks dir");
+    std::fs::write(
+        install.join(".claude-plugin/plugin.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "auto-memory-rs",
+            "mcpServers": {
+                "auto-memory": {
+                    "command": "${user_config.binary}",
+                    "args": ["mcp", "--project", "${user_config.project}"]
+                }
+            }
+        }))
+        .expect("manifest"),
+    )
+    .expect("write manifest");
+    std::fs::write(
+        install.join("hooks/hooks.json"),
+        serde_json::to_string_pretty(&json!({
+            "hooks": {
+                "SessionStart": [{"hooks": [{"type": "command", "command": "sh"}]}],
+                "PreCompact": [{"hooks": [{"type": "command", "command": "sh"}]}]
+            }
+        }))
+        .expect("hooks"),
+    )
+    .expect("write hooks");
+    std::fs::write(
+        claude.join("settings.json"),
+        serde_json::to_string_pretty(&json!({
+            "enabledPlugins": {"auto-memory-rs@auto-memory": true},
+            "pluginConfigs": {
+                "auto-memory-rs@auto-memory": {
+                    "options": {
+                        "binary": env!("CARGO_BIN_EXE_auto-memory"),
+                        "vault": "/tmp/auto-memory-vault",
+                        "index": "/tmp/auto-memory-index.db",
+                        "project": "oracle"
+                    }
+                }
+            }
+        }))
+        .expect("settings"),
+    )
+    .expect("write settings");
+    std::fs::write(
+        claude.join("plugins/installed_plugins.json"),
+        serde_json::to_string_pretty(&json!({
+            "version": 2,
+            "plugins": {
+                "auto-memory-rs@auto-memory": [{
+                    "scope": "user",
+                    "installPath": install.to_string_lossy(),
+                    "version": "0.1.0"
+                }]
+            }
+        }))
+        .expect("installed"),
+    )
+    .expect("write installed");
+    install
+}
+
+fn doctor_check<'a>(payload: &'a Value, name: &str) -> &'a Value {
+    payload["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|check| check["name"] == name)
+        .unwrap_or_else(|| panic!("missing {name} check: {payload}"))
+}
+
+#[test]
+fn doctor_reports_an_installed_claude_plugin() {
+    let home = tempfile::tempdir().expect("home");
+    let install = install_claude_plugin(home.path());
+
+    let (_dir, _vault, index) = scratch();
+    let (payload, ok) = run_json_with_home(&["doctor", "--index", &index, "--json"], home.path());
+    assert!(ok, "doctor reported a failure: {payload}");
+
+    let mcp = doctor_check(&payload, "claude_mcp");
+    assert_eq!(mcp["status"], "ok", "{mcp}");
+    let detail = mcp["detail"].as_str().expect("detail");
+    assert!(detail.contains("mcpServers.auto-memory"), "{mcp}");
+    assert!(detail.contains("auto-memory-rs@auto-memory"), "{mcp}");
+    assert!(detail.contains("project `oracle`"), "{mcp}");
+
+    let hooks = doctor_check(&payload, "claude_hooks");
+    assert_eq!(hooks["status"], "ok", "{hooks}");
+    assert!(
+        hooks["detail"]
+            .as_str()
+            .expect("detail")
+            .contains(&install.display().to_string()),
+        "{hooks}"
+    );
+}
+
+#[test]
+fn doctor_warns_when_the_claude_plugin_is_absent() {
+    let home = tempfile::tempdir().expect("home");
+    let (_dir, _vault, index) = scratch();
+    let (payload, ok) = run_json_with_home(&["doctor", "--index", &index, "--json"], home.path());
+    assert!(ok, "doctor reported a failure: {payload}");
+
+    let mcp = doctor_check(&payload, "claude_mcp");
+    assert_eq!(mcp["status"], "warn", "{mcp}");
+    assert!(
+        mcp["detail"]
+            .as_str()
+            .expect("detail")
+            .contains("claude plugin install auto-memory-rs@auto-memory"),
+        "{mcp}"
+    );
+
+    let hooks = doctor_check(&payload, "claude_hooks");
+    assert_eq!(hooks["status"], "warn", "{hooks}");
+    assert!(
+        hooks["detail"]
+            .as_str()
+            .expect("detail")
+            .contains("plugins/claude/README.md"),
+        "{hooks}"
+    );
+}
+
+#[test]
+fn doctor_reports_a_disabled_claude_plugin() {
+    let home = tempfile::tempdir().expect("home");
+    let install = install_claude_plugin(home.path());
+    let settings = home.path().join(".claude/settings.json");
+    std::fs::write(
+        &settings,
+        serde_json::to_string_pretty(&json!({
+            "enabledPlugins": {"auto-memory-rs@auto-memory": false}
+        }))
+        .expect("settings"),
+    )
+    .expect("rewrite settings");
+
+    let (_dir, _vault, index) = scratch();
+    let (payload, ok) = run_json_with_home(&["doctor", "--index", &index, "--json"], home.path());
+    assert!(ok, "doctor reported a failure: {payload}");
+    let mcp = doctor_check(&payload, "claude_mcp");
+    assert_eq!(mcp["status"], "warn", "{mcp}");
+    assert!(
+        mcp["detail"]
+            .as_str()
+            .expect("detail")
+            .contains("installed but disabled"),
+        "{mcp}"
+    );
+    let hooks = doctor_check(&payload, "claude_hooks");
+    assert_eq!(hooks["status"], "warn", "{hooks}");
+    assert!(
+        hooks["detail"]
+            .as_str()
+            .expect("detail")
+            .contains(&install.display().to_string()),
+        "the report should name the disabled install: {hooks}"
+    );
+}
+
 /// Run the binary against a `HOME` of the caller's choosing, so a test can place a user
 /// config file without touching the shared one.
 fn run_json_with_home(args: &[&str], home: &Path) -> (Value, bool) {
     let output = Command::new(env!("CARGO_BIN_EXE_auto-memory"))
         .args(args)
+        .current_dir(home)
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
         .output()
         .expect("run auto-memory");
     let stdout = String::from_utf8_lossy(&output.stdout);

@@ -174,6 +174,16 @@ not mean it is installed or enabled. Finding hook definitions does not prove tha
 trusted them. The Auto Memory package declares `SessionStart` for briefing and the
 post-compaction checkpoint prompt, plus `PreCompact` (Codex ignores its stdout).
 
+`claude_mcp` and `claude_hooks` report the same integration for Claude Code. They read
+`enabledPlugins` / `pluginConfigs` from `~/.claude/settings.json` (or
+`$CLAUDE_CONFIG_DIR/settings.json`) and the install records in
+`~/.claude/plugins/installed_plugins.json`, then verify that the cached plugin manifest
+declares an MCP server, that `hooks/hooks.json` defines `SessionStart` and `PreCompact`, and
+that the configured binary and options are usable. Direct MCP entries in `~/.claude.json` or
+a project `.mcp.json`, and direct hooks in `.claude/settings.json` /
+`.claude/settings.local.json`, are detected too. A missing, disabled, or incomplete plugin is
+a warning with an install/update/configure hint; `doctor` never edits Claude configuration.
+
 To install the Codex plugin from this checkout, add the repository marketplace and install the
 plugin from Codex's plugin browser:
 

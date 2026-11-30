@@ -106,10 +106,11 @@ Project specs and plans are stored outside the user-documentation tree in `../sp
     `auto-memory project add|remove` now exist. `project add` registers *and* indexes,
     `project list` reports counts, `project remove` drops the derived rows (including the FTS
     rows, which have no foreign key to cascade them) and leaves the vault untouched.
-  - **`auto-memory doctor`** reports the index, schema version, projects, vault, and the two
-    optional semantic-search pieces (ONNX Runtime, model cache), printing either the path it
-    chose or the locations it searched; `--json` plus a meaningful exit code. It is read-only:
-    a missing index is a warning, and the command never creates the file it is inspecting.
+  - **`auto-memory doctor`** reports the index, schema version, projects, vault, the two
+    optional semantic-search pieces (ONNX Runtime, model cache), and the Codex / Claude Code
+    MCP and hook registration, printing either the path it chose or the locations it
+    searched; `--json` plus a meaningful exit code. It is read-only: a missing index is a
+    warning, and the command never creates the file it is inspecting.
   - **The ONNX Runtime search was rebuilt.** It used to hardcode one interpreter
     (`.../basic-memory/lib/python3.14/...`) and one machine-specific directory, so it silently
     stopped finding the library. It now globs the installed interpreters and searches beside

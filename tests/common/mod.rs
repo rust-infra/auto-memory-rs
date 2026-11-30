@@ -335,7 +335,10 @@ fn run_mcp_session(
     command
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("AUTO_MEMORY_CONFIG_DIR", home.join(".config").join("auto-memory"));
+        .env(
+            "AUTO_MEMORY_CONFIG_DIR",
+            home.join(".config").join("auto-memory"),
+        );
     let mut child = command.spawn().expect("spawn auto-memory mcp");
     {
         let stdin = child.stdin.as_mut().expect("stdin");
