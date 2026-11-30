@@ -3875,7 +3875,7 @@ fn claude_hooks_check() -> Check {
         return Check::ok(
             "claude_hooks",
             format!(
-                "Auto Memory hook definitions found: {paths}. {} SessionStart supplies the brief; PreCompact records the compaction event.",
+                "Auto Memory hook definitions found: {paths}. {} SessionStart supplies the brief; PreCompact records the event and writes the extractive checkpoint.",
                 claude_auto_memory_mapping(&state)
             ),
         );
