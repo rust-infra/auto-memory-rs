@@ -187,6 +187,11 @@ The server provides the `write_note`, `search`, `fetch`, and `build_context`
 tools the skills call. (For Codex, add the same entry under `mcpServers` in
 `~/.codex/config.toml`.)
 
+For Codex, prefer `--project-dir "."` over a fixed `--project`: Codex starts a
+stdio MCP server in the session working directory, so the server resolves the
+nearest `.codex/auto-memory.json` exactly like the `SessionStart` hook. A fixed
+`--project` remains useful for clients whose MCP cwd is not the repository.
+
 ## Hook surface
 
 The package uses the full `auto-memory hook` front end: `session-start`,

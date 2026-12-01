@@ -388,10 +388,15 @@ type = "stdio"
 command = "/home/me/Projects/auto-memory-rs/target/release/auto-memory"
 args = ["mcp", "--vault", "/home/me/vault",
         "--index", "/home/me/.local/share/auto-memory/memory.db",
-        "--project", "oracle"]
+        "--project-dir", "."]
 ```
 
-也有 CLI：`codex mcp add auto-memory-rs -- /path/to/auto-memory mcp --vault ... --index ... --project ...`
+`--project-dir "."` 让 MCP 从 Codex 会话的工作目录向上查找
+`.codex/auto-memory.json`，读取其中的 `primaryProject`；这和 SessionStart hook
+使用同一套解析，所以多仓库不需要把项目写死在用户级 MCP 参数里。若要固定到一个
+项目，继续用 `--project oracle`，显式项目优先于映射。
+
+也有 CLI：`codex mcp add auto-memory-rs -- /path/to/auto-memory mcp --vault ... --index ... --project-dir .`
 （`codex mcp list` / `get` / `remove` 对应增删查）。
 
 > 与参考实现的 Python 版并存：参考版靠 `BASIC_MEMORY_CONFIG_DIR` 发现配置，

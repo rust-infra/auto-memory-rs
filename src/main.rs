@@ -952,6 +952,10 @@ struct McpArgs {
     /// Project name (defaults to `default_project`, else the vault directory name).
     #[arg(long, value_name = "NAME")]
     project: Option<String>,
+    /// Directory whose nearest `.codex/auto-memory.json` supplies `primaryProject`
+    /// when `--project` is omitted.
+    #[arg(long, value_name = "DIR")]
+    project_dir: Option<PathBuf>,
     /// Serve the Streamable HTTP transport instead of stdio.
     #[arg(long)]
     http: bool,
@@ -4194,6 +4198,7 @@ async fn mcp_command(args: McpArgs) -> ExitCode {
         vault,
         index,
         project,
+        project_dir,
         http,
         transport,
         host,
@@ -4217,9 +4222,18 @@ async fn mcp_command(args: McpArgs) -> ExitCode {
         None if http => McpTransport::Http,
         None => McpTransport::Stdio,
     };
-    // Reference single-project mode is exactly an explicit `--project`; without it the
-    // session may route each call to another registered project.
-    let constrained = project.is_some();
+    // A Codex session starts its MCP server in the session cwd, so the same
+    // `.codex/auto-memory.json` mapping that briefs the hook can also pin the
+    // server without repeating the project in static MCP argv.
+    let mapped_project = if project.is_none() {
+        project_from_codex_mapping(project_dir.as_deref())
+    } else {
+        None
+    };
+    // An explicit `--project` and a repository mapping are equally deliberate
+    // single-project scopes.
+    let constrained = project.is_some() || mapped_project.is_some();
+    let project = project.or(mapped_project);
     let Some((index, user)) = cli_index(index) else {
         return ExitCode::FAILURE;
     };
@@ -4396,6 +4410,15 @@ async fn mcp_command(args: McpArgs) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Resolve the project a Codex MCP session should serve when no `--project` was
+/// passed: the nearest `.codex/auto-memory.json` `primaryProject` at or above
+/// `project_dir`. The hook uses the same loader, so the brief and the tools cannot
+/// disagree about which project a repository maps to.
+fn project_from_codex_mapping(project_dir: Option<&Path>) -> Option<String> {
+    let (settings, _) = load_harness_settings(Harness::Codex, project_dir?);
+    settings.primary_project
 }
 
 /// Resolve on Ctrl-C or SIGTERM.

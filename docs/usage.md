@@ -200,6 +200,10 @@ Then run `/plugins` in Codex, choose the `auto-memory` marketplace, and install
 enabled = true
 ```
 
+Register the MCP server with `--project-dir .` so it follows the nearest
+`.codex/auto-memory.json` from the Codex session cwd, matching the `SessionStart`
+hook. An explicit `--project` still pins the server to one project.
+
 ## 4. Keep it current while Obsidian is open
 
 ```bash
