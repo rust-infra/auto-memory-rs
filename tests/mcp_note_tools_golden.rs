@@ -166,13 +166,13 @@ fn mcp_note_tools_replay_the_reference_session() {
                     );
                     let key = |name: &str| serde_yaml_ng::Value::String(name.to_owned());
                     assert_eq!(
-                        actual_fm.get(&key("permalink")),
-                        expected_fm.get(&key("permalink")),
+                        actual_fm.get(key("permalink")),
+                        expected_fm.get(key("permalink")),
                         "{relative}: permalink differs"
                     );
                     assert!(
-                        actual_fm.get(&key("title")).is_none()
-                            && actual_fm.get(&key("type")).is_none(),
+                        actual_fm.get(key("title")).is_none()
+                            && actual_fm.get(key("type")).is_none(),
                         "{relative}: 0.24.1 must not inject title/type on move: {actual}"
                     );
                     continue;

@@ -904,103 +904,97 @@ impl<'a> McpServer<'a> {
         // the object a handler reads is the one this call built.
         Ok(match tool {
             ToolName::ReadNote => {
-                self.read_note(&ReadNoteParams::from_arguments(&arguments))
+                self.read_note(&ReadNoteParams::from_arguments(arguments))
                     .await?
             }
             ToolName::WriteNote => {
-                self.write_note(&WriteNoteParams::from_arguments(&arguments))
+                self.write_note(&WriteNoteParams::from_arguments(arguments))
                     .await?
             }
             ToolName::EditNote => {
-                self.edit_note(&EditNoteParams::from_arguments(&arguments))
+                self.edit_note(&EditNoteParams::from_arguments(arguments))
                     .await?
             }
             ToolName::MoveNote => {
-                self.move_note(&MoveNoteParams::from_arguments(&arguments))
+                self.move_note(&MoveNoteParams::from_arguments(arguments))
                     .await?
             }
             ToolName::DeleteNote => {
-                self.delete_note(&DeleteNoteParams::from_arguments(&arguments))
+                self.delete_note(&DeleteNoteParams::from_arguments(arguments))
                     .await?
             }
             ToolName::SearchNotes => {
-                self.search_notes(&SearchNotesParams::from_arguments(&arguments))
+                self.search_notes(&SearchNotesParams::from_arguments(arguments))
                     .await?
             }
             ToolName::Search => {
-                self.chatgpt_search(&ChatgptSearchParams::from_arguments(&arguments))
+                self.chatgpt_search(&ChatgptSearchParams::from_arguments(arguments))
                     .await?
             }
             ToolName::Fetch => {
-                self.chatgpt_fetch(&ChatgptFetchParams::from_arguments(&arguments))
+                self.chatgpt_fetch(&ChatgptFetchParams::from_arguments(arguments))
                     .await?
             }
             ToolName::BuildContext => {
-                self.build_context(&BuildContextParams::from_arguments(&arguments))
+                self.build_context(&BuildContextParams::from_arguments(arguments))
                     .await?
             }
             ToolName::ListDirectory => {
-                self.list_directory(&ListDirectoryParams::from_arguments(&arguments))
+                self.list_directory(&ListDirectoryParams::from_arguments(arguments))
                     .await?
             }
             ToolName::ReadContent => {
-                self.read_content(&ReadContentParams::from_arguments(&arguments))
+                self.read_content(&ReadContentParams::from_arguments(arguments))
                     .await?
             }
             ToolName::ViewNote => {
-                self.view_note(&ViewNoteParams::from_arguments(&arguments))
+                self.view_note(&ViewNoteParams::from_arguments(arguments))
                     .await?
             }
             ToolName::RecentActivity => {
-                self.recent_activity(&RecentActivityParams::from_arguments(&arguments))
+                self.recent_activity(&RecentActivityParams::from_arguments(arguments))
                     .await?
             }
             ToolName::ListMemoryProjects => {
-                self.list_memory_projects(&ListMemoryProjectsParams::from_arguments(&arguments))
+                self.list_memory_projects(&ListMemoryProjectsParams::from_arguments(arguments))
                     .await?
             }
             ToolName::CreateMemoryProject => {
-                self.create_memory_project(&CreateMemoryProjectParams::from_arguments(&arguments))
+                self.create_memory_project(&CreateMemoryProjectParams::from_arguments(arguments))
                     .await?
             }
             ToolName::DeleteProject => {
-                self.delete_project(&DeleteProjectParams::from_arguments(&arguments))
+                self.delete_project(&DeleteProjectParams::from_arguments(arguments))
                     .await?
             }
             ToolName::SchemaValidate => {
-                self.schema_validate(&SchemaValidateParams::from_arguments(&arguments))
+                self.schema_validate(&SchemaValidateParams::from_arguments(arguments))
                     .await?
             }
             ToolName::SchemaInfer => {
-                self.schema_infer(&SchemaInferParams::from_arguments(&arguments))
+                self.schema_infer(&SchemaInferParams::from_arguments(arguments))
                     .await?
             }
             ToolName::SchemaDiff => {
-                self.schema_diff(&SchemaDiffParams::from_arguments(&arguments))
+                self.schema_diff(&SchemaDiffParams::from_arguments(arguments))
                     .await?
             }
             ToolName::AutoMemoryDiagnostics => self.diagnostics().await?,
-            ToolName::Cat => {
-                self.cat_tool(&CatParams::from_arguments(&arguments))
-                    .await?
-            }
+            ToolName::Cat => self.cat_tool(&CatParams::from_arguments(arguments)).await?,
             ToolName::Grep => {
-                self.grep_tool(&GrepParams::from_arguments(&arguments))
+                self.grep_tool(&GrepParams::from_arguments(arguments))
                     .await?
             }
-            ToolName::Ls => self.ls_tool(&LsParams::from_arguments(&arguments)).await?,
+            ToolName::Ls => self.ls_tool(&LsParams::from_arguments(arguments)).await?,
             ToolName::Find => {
-                self.find_tool(&FindParams::from_arguments(&arguments))
+                self.find_tool(&FindParams::from_arguments(arguments))
                     .await?
             }
             ToolName::Tail => {
-                self.tail_tool(&TailParams::from_arguments(&arguments))
+                self.tail_tool(&TailParams::from_arguments(arguments))
                     .await?
             }
-            ToolName::Man => {
-                self.man_tool(&ManParams::from_arguments(&arguments))
-                    .await?
-            }
+            ToolName::Man => self.man_tool(&ManParams::from_arguments(arguments)).await?,
         })
     }
 
@@ -3353,7 +3347,7 @@ impl<'a> McpServer<'a> {
                     }
                 }
                 if let Some(pattern) = params.name.as_deref() {
-                    let name = note.file_path.rsplit('/').next().unwrap_or(&note.file_path);
+                    let name = note.file_path.rsplit('/').next().unwrap_or(note.file_path);
                     if !crate::indexing::watcher::glob_match(pattern, name) {
                         return false;
                     }

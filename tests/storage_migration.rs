@@ -160,7 +160,7 @@ async fn migrating_twice_is_a_no_op() {
 async fn a_v3_vector_table_is_repartitioned() {
     let dir = Scratch::new("vec-scope-migration");
     let path = dir.join("memory.db");
-    let mut project_id = 0;
+    let project_id;
     {
         let store = Store::open(&path).await.expect("open");
         project_id = store

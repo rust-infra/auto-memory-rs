@@ -100,7 +100,10 @@ fn a_case_only_edit_preserves_the_original_body() {
     );
     assert!(written.contains("EXTRA"), "{written}");
     assert!(
-        !vault.join("Notes/My Note.md").exists(),
+        fs::read_dir(&vault)
+            .expect("vault")
+            .flatten()
+            .all(|entry| entry.file_name() != "Notes"),
         "no duplicate path"
     );
     let _ = payload(frame);
@@ -162,7 +165,7 @@ fn a_formatted_write_returns_the_formatted_checksum() {
                     "arguments": {"title": "Formatted", "content": "# Formatted\n",
                                   "output_format": "json"}})],
     );
-    let output = Session::new(&vault, &dir.join("memory.db"))
+    let output = Session::new(&vault, dir.join("memory.db"))
         .with_home(&home)
         .run(&requests);
     let frame = frame_of(&output.frames, 2);

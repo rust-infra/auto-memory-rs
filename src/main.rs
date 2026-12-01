@@ -5233,7 +5233,7 @@ async fn find_command(args: FindArgs) -> ExitCode {
                 }
             }
             if let Some(pattern) = name.as_deref() {
-                let file_name = note.file_path.rsplit('/').next().unwrap_or(&note.file_path);
+                let file_name = note.file_path.rsplit('/').next().unwrap_or(note.file_path);
                 if !auto_memory::indexing::watcher::glob_match(pattern, file_name) {
                     return false;
                 }

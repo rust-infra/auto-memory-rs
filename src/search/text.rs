@@ -250,6 +250,9 @@ fn run_query(
 /// `match_column` names the column the `MATCH` predicate targets; `None` keeps the
 /// historical word-index shape. Everything else — filters, ordering, pagination, the
 /// content-length fields — is shared, so the two legs cannot drift.
+// The MATCH target is a separate axis from paging; folding it into `options` would
+// make the two legs harder to compare, which is the property this helper protects.
+#[allow(clippy::too_many_arguments)]
 fn run_query_with_match(
     conn: &Connection,
     project_id: i64,
