@@ -65,6 +65,24 @@ async fn created_modified_and_deleted_files_follow_the_watch_window() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_directory_named_like_a_note_does_not_abort_the_batch() {
+    // `record` filters by extension, and a directory can end in `.md`. Reading it as a
+    // note returned `IsADirectory`, which propagated out of `poll` and ended `watch_vault`.
+    let (_dir, vault, mut store, project_id) = fixture("basic");
+    let service = IndexService::new(&mut store, project_id, &vault, IndexOptions::new("oracle"));
+    let mut watcher = VaultWatcher::new(service, &vault).with_window(Duration::from_millis(20));
+
+    fs::create_dir_all(vault.join("notes/folder.md")).expect("directory");
+    let start = Instant::now();
+    watcher.record_at("notes/folder.md", ChangeKind::Created, start);
+    let report = watcher
+        .poll(start + Duration::from_millis(30))
+        .await
+        .expect("a directory is skipped, not fatal");
+    assert_eq!(report.skipped, 1, "{report:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn rename_is_paired_into_a_move() {
     let (_dir, vault, mut store, project_id) = fixture("move");
     let mut service =

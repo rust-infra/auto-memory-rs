@@ -424,7 +424,8 @@ pub fn aggregate_vector_matches(matches: Vec<VectorMatchRow>) -> Vec<RowMatch> {
 
 /// Candidate chunk window for a page (`semantic_vector_k` with ten times the page).
 fn candidate_limit(limit: u32, offset: u32) -> u32 {
-    (limit + offset)
+    limit
+        .saturating_add(offset)
         .saturating_mul(10)
         .max(DEFAULT_VECTOR_CANDIDATES as u32)
 }
@@ -612,8 +613,10 @@ pub async fn search_vector(
 ) -> Result<SearchPage> {
     let page = options.page.max(1);
     let page_size = options.page_size.max(1);
-    let offset = (page - 1) * page_size;
-    let limit = page_size + 1;
+    // Both values are caller-controlled `u32`s. Saturate so a page far past the end is an
+    // empty page rather than a panic or a wrapped offset.
+    let offset = (page - 1).saturating_mul(page_size);
+    let limit = page_size.saturating_add(1);
 
     // A reranker needs the whole candidate pool hydrated: it rescores the fixed prefix
     // and every row it returns has to exist, so the page cannot be sliced before it.
@@ -688,8 +691,10 @@ pub async fn search_hybrid(
 ) -> Result<SearchPage> {
     let page = options.page.max(1);
     let page_size = options.page_size.max(1);
-    let offset = (page - 1) * page_size;
-    let limit = page_size + 1;
+    // Both values are caller-controlled `u32`s. Saturate so a page far past the end is an
+    // empty page rather than a panic or a wrapped offset.
+    let offset = (page - 1).saturating_mul(page_size);
+    let limit = page_size.saturating_add(1);
     // With a reranker the fusion window is already sized for the pool plus its tail
     // headroom; without one the vector leg expands its own chunk pool.
     let candidate_window = match rerank {

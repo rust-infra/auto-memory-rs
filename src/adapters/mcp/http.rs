@@ -734,17 +734,20 @@ impl HostGuard {
         if host == self.bound || self.allowed_hosts.iter().any(|allowed| allowed == host) {
             return true;
         }
-        // A port-less `Host` names the same listener on the default port.
-        match host.rsplit_once(':') {
-            Some((name, _)) => {
-                let bare = self
-                    .bound
-                    .rsplit_once(':')
-                    .map_or(self.bound.as_str(), |(h, _)| h);
-                name == bare && self.allowed_hosts.is_empty()
-            }
-            None => false,
+        // A port-less `Host` names the default port. Accept it when it names the bound
+        // host or an allowed host, because neither is attacker-controlled. A different
+        // explicit port is a different listener and stays refused.
+        let (host_name, host_port) = split_host_port(host);
+        if host_port.is_some() {
+            return false;
         }
+        let (bound_name, _) = split_host_port(&self.bound);
+        if host_name.eq_ignore_ascii_case(bound_name) {
+            return true;
+        }
+        self.allowed_hosts
+            .iter()
+            .any(|allowed| split_host_port(allowed).0.eq_ignore_ascii_case(host_name))
     }
 
     fn origin_matches(&self, origin: &str) -> bool {
@@ -764,6 +767,27 @@ impl HostGuard {
         };
         rest.to_ascii_lowercase() == self.bound
             || self.allowed_hosts.iter().any(|host| host == rest)
+    }
+}
+
+/// Split `host:port` into its host name and optional port.
+///
+/// Bracketed IPv6 keeps its colons, so `[::1]:8765` splits into `("::1", Some("8765"))`
+/// and `[::1]` into `("::1", None)`. A non-IPv6 value without a port returns `None` for
+/// the port rather than guessing.
+fn split_host_port(host: &str) -> (&str, Option<&str>) {
+    if let Some(rest) = host.strip_prefix('[') {
+        if let Some((name, after)) = rest.split_once(']') {
+            return (
+                name,
+                after.strip_prefix(':').filter(|port| !port.is_empty()),
+            );
+        }
+        return (host, None);
+    }
+    match host.rsplit_once(':') {
+        Some((name, port)) if !name.contains(':') && !port.is_empty() => (name, Some(port)),
+        _ => (host, None),
     }
 }
 
@@ -971,6 +995,24 @@ mod tests {
         // The bound address keeps working alongside the allowlist.
         assert!(guard.permits(&headers(&[("host", "127.0.0.1:8765")])));
         assert!(!guard.permits(&headers(&[("host", "other.internal")])));
+    }
+
+    #[test]
+    fn host_guard_accepts_a_portless_host_for_the_bound_address() {
+        // Browsers omit the port on the default port; the host part still names the
+        // listener this guard was built from.
+        assert!(HostGuard::new("127.0.0.1:80").permits(&headers(&[("host", "127.0.0.1")])));
+        assert!(HostGuard::new("[::1]:80").permits(&headers(&[("host", "[::1]")])));
+        // A different explicit port is a different listener.
+        assert!(!HostGuard::new("127.0.0.1:80").permits(&headers(&[("host", "127.0.0.1:81")])));
+    }
+
+    #[test]
+    fn host_guard_accepts_a_portless_spelling_of_an_allowed_host() {
+        let guard = HostGuard::new("127.0.0.1:8765")
+            .with_allowed_hosts(vec!["proxy.example.com:443".to_owned()]);
+        assert!(guard.permits(&headers(&[("host", "proxy.example.com")])));
+        assert!(!guard.permits(&headers(&[("host", "evil.example.com")])));
     }
 
     #[test]

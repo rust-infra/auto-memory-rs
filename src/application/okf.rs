@@ -34,8 +34,9 @@ pub struct Concept {
     pub title: String,
     /// Note type.
     pub note_type: String,
-    /// Frontmatter as ordered pairs, preserved verbatim.
-    pub frontmatter: Vec<(String, String)>,
+    /// Frontmatter as ordered typed pairs, so a value keeps its JSON type and the
+    /// serializer can quote it correctly.
+    pub frontmatter: Vec<(String, serde_yaml_ng::Value)>,
     /// Observations, grouped by category in first-appearance order.
     pub observations: BTreeMap<String, Vec<String>>,
     /// Relations, as `(type, target title)`.
@@ -58,25 +59,65 @@ pub struct BundleFile {
 /// Render one concept as a bundle file.
 #[must_use]
 pub fn render_concept(concept: &Concept) -> BundleFile {
-    let mut out = String::from("---\n");
-    out.push_str(&format!("title: \"{}\"\n", concept.title));
-    out.push_str(&format!("type: {}\n", concept.note_type));
-    out.push_str(&format!("okf_version: \"{OKF_VERSION}\"\n"));
+    use serde_yaml_ng::Value as YamlValue;
+
+    // The frontmatter is serialized, not interpolated. A value like `Hello: world`, a
+    // newline, or a leading quote is only portable when YAML itself quotes it.
+    let mut frontmatter = serde_yaml_ng::Mapping::new();
+    frontmatter.insert(
+        YamlValue::String("title".to_owned()),
+        YamlValue::String(concept.title.clone()),
+    );
+    frontmatter.insert(
+        YamlValue::String("type".to_owned()),
+        YamlValue::String(concept.note_type.clone()),
+    );
+    frontmatter.insert(
+        YamlValue::String("okf_version".to_owned()),
+        YamlValue::String(OKF_VERSION.to_owned()),
+    );
     // The original frontmatter is kept as authored, except the keys the format owns.
     for (key, value) in &concept.frontmatter {
         if matches!(key.as_str(), "title" | "type") {
             continue;
         }
-        out.push_str(&format!("{key}: {value}\n"));
+        frontmatter.insert(YamlValue::String(key.clone()), value.clone());
     }
     // The relation types the Markdown links cannot carry.
     if !concept.relations.is_empty() {
-        out.push_str("bm.okf_export:\n  relations:\n");
-        for (relation_type, target) in &concept.relations {
-            out.push_str(&format!(
-                "    - type: {relation_type}\n      target: \"{target}\"\n"
-            ));
-        }
+        let relations: Vec<YamlValue> = concept
+            .relations
+            .iter()
+            .map(|(relation_type, target)| {
+                let mut relation = serde_yaml_ng::Mapping::new();
+                relation.insert(
+                    YamlValue::String("type".to_owned()),
+                    YamlValue::String(relation_type.clone()),
+                );
+                relation.insert(
+                    YamlValue::String("target".to_owned()),
+                    YamlValue::String(target.clone()),
+                );
+                YamlValue::Mapping(relation)
+            })
+            .collect();
+        let mut export = serde_yaml_ng::Mapping::new();
+        export.insert(
+            YamlValue::String("relations".to_owned()),
+            YamlValue::Sequence(relations),
+        );
+        frontmatter.insert(
+            YamlValue::String("bm.okf_export".to_owned()),
+            YamlValue::Mapping(export),
+        );
+    }
+    // The canonical YAML serializer handles nested mappings and every scalar shape,
+    // including a sequence of relation mappings.
+    let yaml = serde_yaml_ng::to_string(&frontmatter).unwrap_or_default();
+    let mut out = String::from("---\n");
+    out.push_str(&yaml);
+    if !out.ends_with('\n') {
+        out.push('\n');
     }
     out.push_str("---\n\n");
 
@@ -429,14 +470,31 @@ mod tests {
             title: "Simple".to_owned(),
             note_type: "note".to_owned(),
             frontmatter: vec![
-                ("title".to_owned(), "Simple".to_owned()),
-                ("tags".to_owned(), "[rust]".to_owned()),
+                (
+                    "title".to_owned(),
+                    serde_yaml_ng::Value::String("Simple".to_owned()),
+                ),
+                (
+                    "tags".to_owned(),
+                    serde_yaml_ng::Value::Sequence(vec![serde_yaml_ng::Value::String(
+                        "rust".to_owned(),
+                    )]),
+                ),
             ],
             observations,
             relations: vec![("relates_to".to_owned(), "Other".to_owned())],
             body: "See [[Other]] for details.\n".to_owned(),
             assets: Vec::new(),
         }
+    }
+
+    fn frontmatter_of(content: &str) -> serde_yaml_ng::Mapping {
+        let yaml = content
+            .strip_prefix("---\n")
+            .and_then(|rest| rest.split_once("\n---\n"))
+            .map(|(yaml, _)| yaml)
+            .expect("frontmatter block");
+        serde_yaml_ng::from_str(yaml).expect("valid YAML")
     }
 
     #[test]
@@ -452,9 +510,42 @@ mod tests {
             "{}",
             file.content
         );
-        assert!(
-            file.content.contains("okf_version: \"0.2\""),
+        let frontmatter = frontmatter_of(&file.content);
+        assert_eq!(
+            frontmatter
+                .get(serde_yaml_ng::Value::String("okf_version".to_owned()))
+                .and_then(serde_yaml_ng::Value::as_str),
+            Some(OKF_VERSION),
             "a concept declares the bundle version it targets"
+        );
+    }
+
+    #[test]
+    fn frontmatter_values_that_need_quoting_round_trip() {
+        // Raw interpolation emitted `description: Hello: world`, which does not parse as
+        // the string the note holds. The serializer quotes it instead.
+        let mut concept = concept();
+        concept.frontmatter.push((
+            "description".to_owned(),
+            serde_yaml_ng::Value::String("Hello: world".to_owned()),
+        ));
+        concept.frontmatter.push((
+            "title_quote".to_owned(),
+            serde_yaml_ng::Value::String("He said \"hi\"".to_owned()),
+        ));
+        let file = render_concept(&concept);
+        let frontmatter = frontmatter_of(&file.content);
+        assert_eq!(
+            frontmatter
+                .get(serde_yaml_ng::Value::String("description".to_owned()))
+                .and_then(serde_yaml_ng::Value::as_str),
+            Some("Hello: world")
+        );
+        assert_eq!(
+            frontmatter
+                .get(serde_yaml_ng::Value::String("title_quote".to_owned()))
+                .and_then(serde_yaml_ng::Value::as_str),
+            Some("He said \"hi\"")
         );
     }
 

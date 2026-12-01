@@ -177,8 +177,14 @@ pub(crate) struct ReadNoteParams {
 
 impl ReadNoteParams {
     /// `page` wins over `page_number`; the default is the first page.
+    ///
+    /// Clamp rather than truncate: `as u32` turned `2^32` into page 0 and silently served
+    /// page 1 instead of the empty page the caller asked for.
     pub(crate) fn page(&self) -> u32 {
-        self.page.or(self.page_number).unwrap_or(1) as u32
+        self.page
+            .or(self.page_number)
+            .unwrap_or(1)
+            .min(u64::from(u32::MAX)) as u32
     }
 
     /// `page_size` wins over `limit`, which wins over `per_page`; the reference pages
@@ -187,7 +193,8 @@ impl ReadNoteParams {
         self.page_size
             .or(self.limit)
             .or(self.per_page)
-            .unwrap_or(10) as u32
+            .unwrap_or(10)
+            .min(u64::from(u32::MAX)) as u32
     }
 
     pub(crate) fn output_format(&self) -> OutputFormat {
@@ -633,7 +640,8 @@ impl ListDirectoryParams {
         self.page_size
             .or(self.limit)
             .or(self.per_page)
-            .unwrap_or(DEFAULT_DIRECTORY_PAGE_SIZE as u64) as u32
+            .unwrap_or(DEFAULT_DIRECTORY_PAGE_SIZE as u64)
+            .min(u64::from(u32::MAX)) as u32
     }
 
     pub(crate) fn output_format(&self) -> OutputFormat {
@@ -729,7 +737,10 @@ impl RecentActivityParams {
 
     /// `page` wins over `page_number`; the default is the first page.
     pub(crate) fn page(&self) -> u32 {
-        self.page.or(self.page_number).unwrap_or(1) as u32
+        self.page
+            .or(self.page_number)
+            .unwrap_or(1)
+            .min(u64::from(u32::MAX)) as u32
     }
 
     /// The first of `timeframe`/`since`/`time_range`/`lookback`; `7d` by default.

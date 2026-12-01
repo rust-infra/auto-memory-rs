@@ -130,7 +130,7 @@ CREATE TABLE IF NOT EXISTS observation (
     time_kind   TEXT,
     -- Start of the valid-time interval (inclusive); NULL when the qualifier gives none.
     valid_start TEXT,
-    -- Half-open: `valid_end` is exclusive. An instant stores the same value in both, so a
+    -- Half-open: `valid_end` is exclusive. An instant stores the next day here, so a
     -- range test needs no special case.
     valid_end   TEXT
 );

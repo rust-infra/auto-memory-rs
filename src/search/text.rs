@@ -285,7 +285,10 @@ fn run_query_with_match(
         "search_index.updated_at DESC"
     };
 
-    let offset = i64::from(page.saturating_sub(1)) * i64::from(page_size);
+    // `page` and `page_size` arrive from an MCP caller as `u32`, and their product can
+    // exceed `i64::MAX`. Saturate rather than panic: an offset that large serves an empty
+    // page, which is what the reference's unbounded integer paging does.
+    let offset = i64::from(page.saturating_sub(1)).saturating_mul(i64::from(page_size));
     let sql = format!(
         "SELECT search_index.id, search_index.title, search_index.type, search_index.permalink,
                 search_index.file_path, search_index.content_snippet, search_index.metadata,

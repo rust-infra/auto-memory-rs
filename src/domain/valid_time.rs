@@ -70,7 +70,7 @@ pub struct ValidTime {
     pub kind: TimeKind,
     /// Inclusive start of the range, `YYYY-MM-DD`.
     pub start: String,
-    /// Exclusive end of the range; equal to `start` for an instant.
+    /// Exclusive end of the range; for an instant, the following day.
     pub end: String,
 }
 
@@ -86,12 +86,6 @@ impl ValidTime {
     #[must_use]
     pub fn overlaps(&self, other: &Self) -> bool {
         self.start < other.end && other.start < self.end
-    }
-
-    /// Whether the range is a single instant rather than a span.
-    #[must_use]
-    pub fn is_instant(&self) -> bool {
-        self.start == self.end
     }
 }
 
@@ -172,13 +166,18 @@ pub fn parse_qualifier(body: &str) -> ParsedQualifier {
         let Some(date) = normalize_date(value) else {
             return unchanged(body);
         };
+        let Some(end) = next_day(&date) else {
+            // The last representable day has no following day, so it cannot be an
+            // instant. Leaving the qualifier as text is what a malformed one does.
+            return unchanged(body);
+        };
         return ParsedQualifier {
             // An instant covers the whole day it names, so its half-open range ends at the
             // next day. Storing `end == start` would make `start <= x < end` false for
             // every `x`, including the day itself.
             time: Some(ValidTime {
                 kind,
-                end: next_day(&date),
+                end,
                 start: date,
             }),
             body: tail.trim_start().to_owned(),
@@ -212,27 +211,35 @@ pub fn normalize_date(value: &str) -> Option<String> {
 
 /// The day after `date` (`YYYY-MM-DD`), used to close a single-day range.
 ///
-/// Only the day needs arithmetic: month and year rollover follow from it.
-fn next_day(date: &str) -> String {
+/// `None` when the day is `9999-12-31`: the format has no following four-digit year.
+fn next_day(date: &str) -> Option<String> {
     let (year, month, day) = (
-        date[0..4].parse::<i32>().unwrap_or(1970),
-        date[5..7].parse::<u32>().unwrap_or(1),
-        date[8..10].parse::<u32>().unwrap_or(1),
+        date[0..4].parse::<i32>().ok()?,
+        date[5..7].parse::<u32>().ok()?,
+        date[8..10].parse::<u32>().ok()?,
     );
-    let days_in_month = match month {
+    let days_in_month = days_in_month(year, month);
+    if day < days_in_month {
+        return Some(format!("{year:04}-{month:02}-{:02}", day + 1));
+    }
+    if month < 12 {
+        return Some(format!("{year:04}-{:02}-01", month + 1));
+    }
+    if year >= 9999 {
+        return None;
+    }
+    Some(format!("{:04}-01-01", year + 1))
+}
+
+/// Days in `month` of `year`, including the leap-year rule.
+fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
         2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
         2 => 28,
         _ => 31,
-    };
-    if day < days_in_month {
-        return format!("{year:04}-{month:02}-{:02}", day + 1);
     }
-    if month < 12 {
-        return format!("{year:04}-{:02}-01", month + 1);
-    }
-    format!("{:04}-01-01", year + 1)
 }
 
 /// Validate an ISO date and return it in canonical form.
@@ -252,8 +259,11 @@ fn parse_iso(value: &str) -> Option<String> {
     {
         return None;
     }
+    let year: i32 = year.parse().ok()?;
     let (month, day) = (month.parse::<u32>().ok()?, day.parse::<u32>().ok()?);
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    // A calendar date, not a shape: `2026-02-30` and `2026-04-31` do not exist, and the
+    // reference's date parser rejects them rather than rolling them forward.
+    if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
         return None;
     }
     Some(value.to_owned())
@@ -288,7 +298,7 @@ fn parse_month_name(value: &str) -> Option<String> {
         + 1;
     let day: u32 = day_word.parse().ok()?;
     let year: u32 = year_word.parse().ok()?;
-    if !(1..=31).contains(&day) || !(1000..=9999).contains(&year) {
+    if !(1000..=9999).contains(&year) || day < 1 || day > days_in_month(year as i32, month) {
         return None;
     }
     Some(format!("{year:04}-{month:02}-{day:02}"))
@@ -462,5 +472,41 @@ mod tests {
         let parsed = parse_qualifier("@due:2026-07-01 Ship the migration.");
         assert_eq!(parsed.time.expect("qualifier").start, "2026-07-01");
         assert_eq!(parsed.body, "Ship the migration.");
+    }
+
+    #[test]
+    fn impossible_calendar_dates_do_not_parse() {
+        // The shape was checked without the calendar, so February 30 and April 31 were
+        // accepted and then rolled into the next month by `next_day`. The reference's
+        // date parser rejects them, which leaves the qualifier in the observation text.
+        assert_eq!(normalize_date("2026-02-30"), None);
+        assert_eq!(normalize_date("2026-04-31"), None);
+        assert_eq!(
+            normalize_date("2023-02-29"),
+            None,
+            "2023 is not a leap year"
+        );
+        assert_eq!(
+            normalize_date("2024-02-29").as_deref(),
+            Some("2024-02-29"),
+            "a leap day is a real date"
+        );
+        assert_eq!(normalize_date("February 30, 2026"), None);
+
+        let parsed = parse_qualifier("@valid:2026-02-30 The claim.");
+        assert!(
+            parsed.time.is_none(),
+            "an impossible date is not a qualifier"
+        );
+        assert_eq!(parsed.body, "@valid:2026-02-30 The claim.");
+    }
+
+    #[test]
+    fn the_last_representable_day_cannot_be_an_instant() {
+        // `next_day("9999-12-31")` has no four-digit year to move to. Formatting it as
+        // `10000-01-01` made the exclusive end sort before the start.
+        let parsed = parse_qualifier("@valid:9999-12-31 The claim.");
+        assert!(parsed.time.is_none());
+        assert_eq!(parsed.body, "@valid:9999-12-31 The claim.");
     }
 }

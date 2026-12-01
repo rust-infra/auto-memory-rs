@@ -5632,7 +5632,7 @@ async fn inspect_query_command(args: InspectQueryArgs) -> ExitCode {
         "query": { "text": query, "retrieval_mode": mode },
         "window": {
             "limit": page_size,
-            "offset": (page - 1) * page_size,
+            "offset": (page - 1).saturating_mul(page_size),
             "candidate_limit": page_size,
             "rerank_pool": 0,
         },
@@ -6492,10 +6492,10 @@ async fn okf_export_command(args: OkfExportArgs) -> ExitCode {
                 .metadata
                 .iter()
                 .map(|(key, value)| {
-                    let rendered = match value {
-                        serde_json::Value::String(text) => text.clone(),
-                        other => other.to_string(),
-                    };
+                    // Keep the JSON type. The renderer serializes this value, so a colon,
+                    // quote, or newline is quoted instead of breaking the bundle's YAML.
+                    let rendered = serde_yaml_ng::to_value(value)
+                        .unwrap_or_else(|_| serde_yaml_ng::Value::String(value.to_string()));
                     (key.clone(), rendered)
                 })
                 .collect(),

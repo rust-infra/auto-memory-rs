@@ -247,7 +247,9 @@ pub async fn build_context(
 
     let normalized = normalize_memory_url(url)?;
     let path = memory_url_path(&normalized).to_owned();
-    let offset = (options.page - 1) * options.page_size;
+    // `page` is caller-controlled; validate bounds it below one, not above. Saturate so a
+    // page far past the end is empty rather than a wrapped offset.
+    let offset = (options.page - 1).saturating_mul(options.page_size);
 
     // The reference resolves the requested path through the link resolver first and
     // then loads `search(permalink, limit=page_size+1, offset=offset)`; an unresolved

@@ -396,7 +396,13 @@ impl<'a> VaultWatcher<'a> {
             .iter()
             .filter(|event| event.kind != ChangeKind::Removed)
         {
-            if missing.contains(&event.path) || !self.root.join(&event.path).exists() {
+            if missing.contains(&event.path) {
+                continue;
+            }
+            // A directory (or any non-file) whose name ends in `.md` is not a note. Reading
+            // it would fail the whole batch and stop the watch loop, so skip it.
+            if !self.root.join(&event.path).is_file() {
+                report.skipped += 1;
                 continue;
             }
             let checksum = self.service.file_checksum(&event.path)?;
@@ -428,6 +434,12 @@ impl<'a> VaultWatcher<'a> {
                 self.service.remove_file(&path).await?;
                 report.removed += 1;
             }
+        }
+        if report.removed > 0 {
+            // The relation table's `ON DELETE SET NULL` leaves inbound links unresolved,
+            // but their FTS rows are denormalized. Rebuild them once for the batch so
+            // search stops naming a note that no longer exists.
+            self.service.refresh_relation_search_rows().await?;
         }
         Ok(report)
     }

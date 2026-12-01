@@ -245,7 +245,7 @@ fn outcome_for(
     match existing.get(&file_path) {
         None => PageOutcome::Create { page },
         Some(current) if current == &page.content => PageOutcome::Unchanged { file_path },
-        Some(current) if current.contains(GENERATED_MARKER) => PageOutcome::Update { page },
+        Some(current) if page_is_generated(current) => PageOutcome::Update { page },
         Some(_) => PageOutcome::Conflict {
             file_path,
             reason: "a hand-written page occupies this path; the projector never overwrites \
@@ -255,6 +255,53 @@ fn outcome_for(
     }
 }
 
+/// Whether a page carries the projector's frontmatter marker.
+///
+/// The marker has to be read from the frontmatter. A substring search over the whole file
+/// treats a hand-written page that quotes `generated: wiki` in prose as projector-owned,
+/// and the next rebuild overwrites it.
+fn page_is_generated(content: &str) -> bool {
+    crate::markdown::frontmatter::parse(content, "index")
+        .ok()
+        .is_some_and(|parsed| {
+            parsed
+                .frontmatter
+                .metadata
+                .get("generated")
+                .and_then(serde_json::Value::as_str)
+                == Some("wiki")
+        })
+}
+
+/// Render the frontmatter block for one projected page.
+fn page_frontmatter(title: &str, note_type: &str, graph_silent: bool) -> String {
+    use serde_yaml_ng::Value as YamlValue;
+
+    let mut mapping = serde_yaml_ng::Mapping::new();
+    mapping.insert(
+        YamlValue::String("title".to_owned()),
+        YamlValue::String(title.to_owned()),
+    );
+    mapping.insert(
+        YamlValue::String("type".to_owned()),
+        YamlValue::String(note_type.to_owned()),
+    );
+    mapping.insert(
+        YamlValue::String("generated".to_owned()),
+        YamlValue::String("wiki".to_owned()),
+    );
+    if graph_silent {
+        mapping.insert(
+            YamlValue::String("bm_parse_semantics".to_owned()),
+            YamlValue::Bool(false),
+        );
+    }
+    format!(
+        "---\n{}---\n\n",
+        crate::markdown::serialize::dump_yaml(&mapping)
+    )
+}
+
 /// Build a folder's `index.md`.
 fn build_index(folder: &str, notes: &[&NoteSummary], children: &[String]) -> String {
     let title = if folder.is_empty() {
@@ -262,11 +309,7 @@ fn build_index(folder: &str, notes: &[&NoteSummary], children: &[String]) -> Str
     } else {
         format!("{folder} index")
     };
-    let mut out = String::from("---\n");
-    out.push_str(&format!("title: \"{title}\"\n"));
-    out.push_str("type: wiki_index\n");
-    out.push_str(&format!("{GENERATED_MARKER}\n"));
-    out.push_str("---\n\n");
+    let mut out = page_frontmatter(&title, "wiki_index", false);
     out.push_str(&format!("# {title}\n\n"));
 
     if !children.is_empty() {
@@ -298,14 +341,7 @@ fn build_log(folder: &str, changes: &[&ChangeEntry]) -> String {
     } else {
         format!("{folder} log")
     };
-    let mut out = String::from("---\n");
-    out.push_str(&format!("title: \"{title}\"\n"));
-    out.push_str("type: wiki_log\n");
-    out.push_str(&format!("{GENERATED_MARKER}\n"));
-    // A log's entries are prose, not knowledge: nothing in it should mint observations or
-    // relations from the generated text.
-    out.push_str("bm_parse_semantics: false\n");
-    out.push_str("---\n\n");
+    let mut out = page_frontmatter(&title, "wiki_log", true);
     out.push_str(&format!("# {title}\n\n"));
     if changes.is_empty() {
         out.push_str("*No changes recorded yet.*\n");
@@ -488,6 +524,27 @@ mod tests {
         assert!(
             matches!(index, PageOutcome::Conflict { .. }),
             "a hand-written index must not be overwritten: {index:?}"
+        );
+    }
+
+    #[test]
+    fn prose_that_mentions_the_marker_does_not_make_a_page_generated() {
+        // The marker is a frontmatter key. A substring search over the whole file used to
+        // classify a hand-written page that quotes it in prose as projector-owned.
+        let notes = vec![note("a.md", "A")];
+        let mut existing = BTreeMap::new();
+        existing.insert(
+            "index.md".to_owned(),
+            format!("---\ntitle: My index\n---\n\nThis paragraph mentions {GENERATED_MARKER}.\n"),
+        );
+        let outcomes = plan(&notes, &[], &existing);
+        let index = outcomes
+            .iter()
+            .find(|outcome| outcome.file_path() == "index.md")
+            .expect("index");
+        assert!(
+            matches!(index, PageOutcome::Conflict { .. }),
+            "a prose mention is not the marker: {index:?}"
         );
     }
 

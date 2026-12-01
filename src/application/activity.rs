@@ -97,7 +97,12 @@ pub async fn recent_context(
     // The reference asks for `limit + 1` rows at `offset` so it can detect a further
     // page without a second query. Our search takes a page index rather than an
     // offset, so fetch one page that covers `offset + limit + 1` and slice.
-    let fetch = (offset + options.page_size as usize + 1) as u32;
+    let fetch = u32::try_from(
+        offset
+            .saturating_add(options.page_size as usize)
+            .saturating_add(1),
+    )
+    .unwrap_or(u32::MAX);
     let page = store
         .search_text(
             project_id,
@@ -450,7 +455,7 @@ pub fn render_activity_text(
         lines.push(format!(
             "\n**Activity Summary:** Showing {total} items (page {}). Use page={} to see more.",
             activity.page,
-            activity.page + 1
+            activity.page.saturating_add(1)
         ));
     } else {
         lines.push(format!("\n**Activity Summary:** {total} items found."));

@@ -2562,10 +2562,12 @@ impl<'a> McpServer<'a> {
         // default; `output_format="text"` opts into the markdown artifact.
         let output_format = params.output_format();
         let options = ContextOptions {
-            depth: params.depth.unwrap_or(1) as u32,
-            max_related: params.max_related.unwrap_or(10) as u32,
-            page: params.page.unwrap_or(1) as u32,
-            page_size: params.page_size.unwrap_or(10) as u32,
+            // Clamp rather than truncate, so a value above `u32::MAX` still fails the
+            // range validation instead of wrapping into an accepted one.
+            depth: params.depth.unwrap_or(1).min(u64::from(u32::MAX)) as u32,
+            max_related: params.max_related.unwrap_or(10).min(u64::from(u32::MAX)) as u32,
+            page: params.page.unwrap_or(1).min(u64::from(u32::MAX)) as u32,
+            page_size: params.page_size.unwrap_or(10).min(u64::from(u32::MAX)) as u32,
             since: Some(timeframe::parse_timeframe(timeframe)?),
         };
         let graph = build_context(self.store, self.project_id, &url, &options).await?;
@@ -2592,10 +2594,10 @@ impl<'a> McpServer<'a> {
             .transpose()?;
         let options = DirectoryOptions {
             dir_name: dir_name.clone(),
-            depth: params.depth.unwrap_or(1) as u32,
+            depth: params.depth.unwrap_or(1).min(u64::from(u32::MAX)) as u32,
             file_name_glob: params.file_name_glob().map(str::to_owned),
             sort,
-            page: params.page.unwrap_or(1) as u32,
+            page: params.page.unwrap_or(1).min(u64::from(u32::MAX)) as u32,
             page_size,
         };
         let listing = list_directory(self.store, self.project_id, &options).await?;
@@ -3564,7 +3566,7 @@ impl<'a> McpServer<'a> {
             } else {
                 vec![SearchItemType::Entity]
             },
-            depth: params.depth.unwrap_or(1) as u32,
+            depth: params.depth.unwrap_or(1).min(u64::from(u32::MAX)) as u32,
             page: params.page(),
             page_size: page_size as u32,
             max_related: 10,

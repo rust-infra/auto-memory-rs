@@ -195,8 +195,22 @@ fn an_exported_concept_keeps_its_observations_and_relation_types() {
     let (ok, _stdout, stderr) = run(&index, &["okf", "export", &destination.to_string_lossy()]);
     assert!(ok, "{stderr}");
     let concept = fs::read_to_string(destination.join("simple.md")).expect("concept");
-    // The authored title, not the filename.
-    assert!(concept.contains("title: \"Simple\""), "{concept}");
+    // The authored title, not the filename. The bundle serializes its frontmatter, so
+    // assert the value rather than one quoting style.
+    let yaml = concept
+        .strip_prefix("---\n")
+        .and_then(|rest| rest.split_once("\n---\n"))
+        .map(|(yaml, _)| yaml)
+        .expect("frontmatter block");
+    let frontmatter =
+        serde_yaml_ng::from_str::<serde_yaml_ng::Mapping>(yaml).expect("valid bundle YAML");
+    assert_eq!(
+        frontmatter
+            .get(serde_yaml_ng::Value::String("title".to_owned()))
+            .and_then(serde_yaml_ng::Value::as_str),
+        Some("Simple"),
+        "{concept}"
+    );
     // The categorized observation, once.
     assert!(concept.contains("## decision"), "{concept}");
     assert_eq!(

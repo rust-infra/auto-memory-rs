@@ -288,6 +288,18 @@ impl<'a> IndexService<'a> {
         Ok(true)
     }
 
+    /// Rebuild relation-level search rows for the project.
+    ///
+    /// A delete leaves inbound relations in the relation table unresolved, because
+    /// `relation.to_id` is `ON DELETE SET NULL`. `search_index` is a denormalized FTS
+    /// table with no foreign key, so its relation rows keep the deleted target's id and
+    /// title until they are rebuilt. Call this after a batch that removed entities.
+    pub async fn refresh_relation_search_rows(&mut self) -> Result<()> {
+        self.store
+            .refresh_relation_search_rows(self.project_id)
+            .await
+    }
+
     /// Re-key an indexed document from `from` to `to` and re-index its contents.
     ///
     /// Assumes the file has already been renamed on disk; this only fixes up the index.
