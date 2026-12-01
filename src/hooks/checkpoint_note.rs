@@ -2,10 +2,9 @@
 //!
 //! Ported from `basic_memory.cli.commands.hook._checkpoint_note` and
 //! `_transcript_turns`. Claude Code and Pi deliver `PreCompact` stdout to the
-//! model; Codex ignores that stdout but still runs the hook before compaction.
-//! All three can therefore write an extractive note before the transcript is
-//! summarized. No model call is made: the opening request and the last few user
-//! turns are lifted verbatim.
+//! model, so a session with a mapped project gets an extractive note before the
+//! transcript is summarized. No model call is made: the opening request and the
+//! last few user turns are lifted verbatim.
 
 use std::path::Path;
 use std::process::Command;
@@ -601,9 +600,9 @@ mod tests {
     }
 
     #[test]
-    fn codex_keeps_the_prompt_path_as_a_fallback() {
-        // Codex writes an extractive note from PreCompact, but it still keeps
-        // the post-compaction request as the fallback when that write fails.
+    fn codex_prompt_is_not_an_auto_capture_profile() {
+        // Guard the split: only harnesses with `checkpoint_after_compaction`
+        // false write notes here; Codex keeps the prompt path.
         assert!(CODEX_CHECKPOINT_PROMPT.starts_with("Auto Memory checkpoint required"));
         assert!(Harness::Codex.checkpoint_after_compaction());
         assert!(!Harness::Claude.checkpoint_after_compaction());

@@ -1,9 +1,8 @@
 # Auto Memory for Codex (`plugins/agents`)
 
 A Codex plugin package that wires a local `auto-memory-rs` index into the agent
-lifecycle: **brief** a session from the knowledge graph on start, write an
-**extractive checkpoint** before compaction, and keep an **authored checkpoint**
-request as the fallback when the transcript is unusable.
+lifecycle: **brief** a session from the knowledge graph on start, and request an
+**authored checkpoint** after compaction so a later thread can resume.
 
 The package lives in `plugins/agents` because it installs into the shared
 **`~/.agents`** agent home (the same root Tact reads as its Codex-compatibility
@@ -86,14 +85,15 @@ configuration: the shims hardcode `--harness codex` and the skills read
 | Event | Verb | Effect |
 |---|---|---|
 | `SessionStart` (`startup`/`resume`) | `hook session-start` | Prints a brief: pinned project, active tasks, open decisions, recent checkpoints. |
-| `SessionStart` (`compact`) | `hook session-start` | Same brief; prefixes the authored-checkpoint request when `checkpointOnCompact` is on and `PreCompact` did not write an extractive note. |
-| `PreCompact` | `hook pre-compact` | Captures a lifecycle envelope when `captureEvents` is on. Writes an extractive checkpoint from the transcript when `checkpointOnCompact` is on; Codex ignores the stdout, so the authored request stays as a fallback from the post-compaction `SessionStart`. |
+| `SessionStart` (`compact`) | `hook session-start` | Same brief, prefixed with the checkpoint request when `checkpointOnCompact` is on. |
+| `PreCompact` | `hook pre-compact` | Captures a lifecycle envelope when `captureEvents` is on. Codex ignores PreCompact stdout, so the authored checkpoint is requested by the post-compaction `SessionStart`. |
 
-**The checkpoint flow**: `PreCompact` writes one **extractive** `codex_session`
-(or `coding_session`) note from the transcript. If the transcript is unusable,
-the *post-compaction* `SessionStart` asks the resumed agent to run the
-[`am-checkpoint`](skills/am-checkpoint/SKILL.md) skill instead; that authored
-note is immutable and links to its predecessor with `continues [[…]]`.
+**The checkpoint flow** (ported from the reference): Codex ignores `PreCompact`
+stdout, so the request is delivered by the *post-compaction* `SessionStart`. That
+prompt tells the resumed agent to run the [`am-checkpoint`](skills/am-checkpoint/SKILL.md)
+skill, which writes one **immutable** `codex_session` (or `coding_session`) note
+through the MCP `write_note` tool and links it to its predecessor with
+`continues [[…]]`.
 
 Both hooks are **fail-open**: `auto-memory` exits 0 on every error path (missing
 index, malformed stdin, unknown project), so a hook can never break a session.
@@ -198,7 +198,7 @@ The package uses the full `auto-memory hook` front end: `session-start`,
 `pre-compact`, `stop`, `flush`, `status`, `install`, and `remove`. When
 `captureEvents` is on (the default), both lifecycle events are written to the
 SPEC-55 envelope inbox; `hook flush` archives them locally and they never become
-graph notes. Codex ignores `PreCompact` stdout, but the hook writes an extractive
-checkpoint as a side effect; the post-compaction `SessionStart` only asks for an
-authored checkpoint when that write could not happen. The Pi plugin package is
-not part of this port; the Claude Code package lives in `plugins/claude`.
+graph notes. Codex ignores `PreCompact` stdout, so an authored checkpoint is
+requested by the post-compaction `SessionStart` instead of writing an extractive
+note on the spot. The Pi plugin package is not part of this port; the Claude
+Code package lives in `plugins/claude`.

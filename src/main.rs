@@ -36,8 +36,7 @@ use auto_memory::domain::search::SearchItemType;
 use auto_memory::domain::timeframe;
 use auto_memory::hooks::{
     Harness, HookEvent, build_session_brief, capture, checkpoint_note, checkpoint_prompt,
-    has_extractive_checkpoint, install as hook_install, load_harness_settings, mapping_dir,
-    normalize,
+    install as hook_install, load_harness_settings, mapping_dir, normalize,
 };
 use auto_memory::indexing::{
     DEFAULT_WATCH_WINDOW, IndexOptions, IndexService, RebuildOptions, VaultWatcher, rebuild_vault,
@@ -1863,15 +1862,11 @@ async fn run_hook(verb: &str, harness: Harness, args: &HookArgs) -> Result<(), S
     };
     capture::capture(&event, &settings, &mapping, capture_folder);
 
-    // Claude and Pi take the extractive checkpoint path because their harness
-    // delivers PreCompact stdout to the model. Codex ignores that stdout but
-    // still runs the hook before the transcript is summarized, so it can write
-    // the same extractive note as a side effect; `checkpointOnCompact` is the
-    // opt-out. Tact and the DeepSeek Harness keep the post-compact request path.
+    // Codex, Tact, and the DeepSeek Harness ignore PreCompact stdout and ask for
+    // the checkpoint from the post-compaction SessionStart instead, so there is
+    // nothing to print here. Claude and Pi take the extractive checkpoint path.
     if matches!(hook_event, HookEvent::CompactionImminent) {
-        let auto_checkpoint_enabled = !harness.checkpoint_after_compaction()
-            || (harness == Harness::Codex && settings.checkpoint_on_compact);
-        if auto_checkpoint_enabled {
+        if !harness.checkpoint_after_compaction() {
             if let Err(message) = auto_checkpoint(harness, args, &event, &settings, &mapping).await
             {
                 tracing::warn!("hook pre-compact checkpoint failed: {message}");
@@ -1937,14 +1932,9 @@ async fn run_hook(verb: &str, harness: Harness, args: &HookArgs) -> Result<(), S
 
     // Codex, Tact, and DeepSeek deliver the checkpoint request from the
     // post-compaction SessionStart; Claude and Pi have no checkpoint path.
-    // Codex already wrote an extractive note in PreCompact, so the request is
-    // only a fallback for a compaction whose transcript was unusable.
-    let extractive_exists = harness == Harness::Codex
-        && has_extractive_checkpoint(&store, project.id, &event.session_id).await;
     let checkpoint = if harness.checkpoint_after_compaction()
         && event.trigger.as_deref() == Some("compact")
         && settings.checkpoint_on_compact
-        && !extractive_exists
     {
         Some(checkpoint_prompt(&event))
     } else {
@@ -1967,27 +1957,27 @@ async fn run_hook(verb: &str, harness: Harness, args: &HookArgs) -> Result<(), S
     Ok(())
 }
 
-/// Write the extractive checkpoint for a harness whose `PreCompact` can supply
-/// a transcript (Claude Code, Pi, and Codex).
+/// Write the extractive checkpoint for a harness whose `PreCompact` output is
+/// delivered to the model (Claude Code and Pi).
 async fn auto_checkpoint(
     harness: Harness,
     args: &HookArgs,
     event: &auto_memory::hooks::event::NormalizedHookEvent,
     settings: &auto_memory::hooks::settings::Settings,
     mapping: &Path,
-) -> Result<bool, String> {
+) -> Result<(), String> {
     let Some(permalink) = args
         .project
         .clone()
         .or_else(|| settings.primary_project.clone())
     else {
         // A checkpoint must land somewhere intentional; never the default graph.
-        return Ok(false);
+        return Ok(());
     };
 
     let conversation = checkpoint_note::transcript_turns(&event.transcript_path, harness);
     if conversation.is_empty() || !conversation.iter().any(|(role, _)| role == "user") {
-        return Ok(false);
+        return Ok(());
     }
 
     let working_directory = if event.cwd.is_empty() {
@@ -2016,9 +2006,7 @@ async fn auto_checkpoint(
     else {
         return Err(format!("project not found: {permalink}"));
     };
-    checkpoint_note::write_checkpoint(&mut store, &project, &draft)
-        .await
-        .map(|()| true)
+    checkpoint_note::write_checkpoint(&mut store, &project, &draft).await
 }
 
 /// Read the harness hook payload from stdin; junk or an interactive shell

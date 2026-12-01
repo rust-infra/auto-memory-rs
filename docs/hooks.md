@@ -8,7 +8,7 @@
 |---|---|---|---|
 | 文件系统 | `watch` 守护进程（notify + 1000 ms 去抖） | Obsidian/编辑器一改文件就更新索引 | 已经内建，无需配置 |
 | git | `post-commit` / `post-merge` / `post-checkout` | "提交即索引"，兜住 watch 没跑的场景 | 一行 shell，本地即用 |
-| agent 会话 | 内建 `auto-memory hook` + `plugins/agents`（Codex）/ `plugins/claude`（Claude Code）/ `plugins/tact` / `plugins/deepseek` 的 command hook | SessionStart briefing；compact 时按 host 做 checkpoint | 插件目录；引擎已内建。Claude Code 与 Pi 的 PreCompact 直接写 extractive checkpoint；Codex 也在 PreCompact 写 extractive（`checkpointOnCompact` 可关），transcript 不可用时由 compact 后的 SessionStart 请求 authored checkpoint；Tact/DSH 仍只走请求路径。Tact 的 `SessionStart` 会采纳 `additionalContext`（§1）。DSH 仍没有命令 hook 宿主，见 §4b |
+| agent 会话 | 内建 `auto-memory hook` + `plugins/agents`（Codex）/ `plugins/claude`（Claude Code）/ `plugins/tact` / `plugins/deepseek` 的 command hook | SessionStart briefing；compact 后按 host 做 checkpoint | 插件目录；引擎已内建。Claude Code 的 PreCompact 直接写 extractive checkpoint；Codex/Tact/DSH 在 compact 后 SessionStart 请求 authored checkpoint。Tact 的 `SessionStart` 会采纳 `additionalContext`（§1）。DSH 仍没有命令 hook 宿主，见 §4b |
 | agent 进程内 | Tact 的 `Hook` trait（Rust） | 同上，但同进程直调，无子进程 | 要改 Tact 代码；要共享句柄得自己捕获 `Arc<Mutex<Store>>`（§6） |
 
 三层可以并存：它们最终都只是"读 vault、写同一个 SQLite 索引"。索引的写由 SQLite
@@ -401,7 +401,7 @@ auto-memory hook <session-start|pre-compact|stop|flush|status|install|remove> \
 | `src/hooks/envelope.rs` | SPEC-55 envelope：UUIDv7 id、分钟级幂等键、严格反序列化 |
 | `src/hooks/inbox.rs` | append-only 本地 WAL：原子写、`processed/` 归档、保留期、非阻塞 flush 锁 |
 | `src/hooks/archive.rs` | `flush` 的分类与归档；损坏/未来版本的 envelope 留在原地 |
-| `src/hooks/checkpoint_note.rs` | JSONL transcript 抽取与 Claude/Pi/Codex 的 extractive checkpoint 笔记 |
+| `src/hooks/checkpoint_note.rs` | JSONL transcript 抽取与 Claude/Pi 的 extractive checkpoint 笔记 |
 | `src/hooks/install.rs` | `install`/`remove`/`status`：按命令形状识别自己的 hook，原子改 harness 配置 |
 
 **`tact` 和 `deepseek` 是 port 自己加的 harness**（参考实现没有）：两者的 hook 契约都和
@@ -434,10 +434,9 @@ echo '{"hook_event_name":"SessionStart","cwd":"/abs/repo","source":"startup"}' \
 `plugins/claude`（Claude Code）、`plugins/tact`（Tact）、`plugins/deepseek`（DeepSeek Harness）。
 各包共享工作流技能，但分别维护 manifest、hook shim、Claude-specific session schema 和
 host 配置说明；见各包 README。Claude Code 的 PreCompact hook 写 extractive checkpoint；
-Codex 忽略 PreCompact stdout，但 hook 仍在压缩前运行，因此会在 PreCompact 写一条 extractive
-checkpoint（`codex_session` 或 `coding_session`）；只有 transcript 不可用时，才由 compact 后的
-`SessionStart(trigger=compact)` 请求 `am-checkpoint` 写 authored checkpoint。Tact/DSH 仍只走
-这条请求路径（`tact_session`、`deepseek_session` 或 `coding_session`）。Claude 的 hook 产出 `session`，用
+Codex/Tact/DSH 忽略 PreCompact stdout，因此 compact 后由 `SessionStart(trigger=compact)` 请求
+`am-checkpoint` 写 authored checkpoint（`codex_session`、`tact_session`、
+`deepseek_session` 或 `coding_session`）。Claude 的 hook 产出 `session`，用
 `agent: claude-code` 加 `session_id` 标识 extractive checkpoint；旧的
 `claude_session_id` 只作为兼容字段供查询。Claude Code 会把插件的
 `userConfig` 值以 `CLAUDE_PLUGIN_OPTION_<KEY>` 注入钩子进程；`plugins/claude` 的两个
