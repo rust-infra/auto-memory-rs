@@ -8,7 +8,8 @@ The short version: every local-first feature 0.24.x introduced is implemented, e
 tests, but a source-level 0.24.1 audit (2026-11-29) found further behavioral gaps. The
 ranked list, evidence and **remediation status** are in
 [parity-audit-2026-11-29.md](parity-audit-2026-11-29.md); the write-time vector refresh
-gap below is still open. The cloud/workspace/Web surface stays out of scope, as it has
+gap recorded there was closed by H5 in the remediation pass. The cloud/workspace/Web
+surface stays out of scope, as it has
 been since the project's first spec.
 
 ## 1. How the baseline works now
@@ -157,7 +158,13 @@ Each of these is a deliberate difference, not a gap:
   `bm cloud *`, `bm workspace`, and `ci` are not implemented, by the project's original
   scope decision.
 
-### Known gap: vector refresh is not write-triggered
+### Resolved gap: vector refresh is write-triggered when a runtime is attached
+
+> **Status, 2026-11-29 remediation:** H5 closed this gap. An accepted MCP
+> write/edit/move embeds immediately when a runtime is attached; `watch` and a
+> full rebuild embed when a runtime is attached; a CLI pass with no runtime stays
+> text-only until `reindex --embeddings`. The pre-remediation analysis below is
+> kept as the audit record.
 
 In 0.24.1 a new or edited note is embedded without an operator command:
 
@@ -181,9 +188,9 @@ update text rows only (`src/storage/store.rs:479`). Consequences:
 - relations/moves that change chunk text leave stale chunks inert until that pass, because
   hydration drops `row_key`s that no longer exist in `search_index`.
 
-The write path stayed text-only because the embedder is an optional ONNX dependency. Matching
-0.24.1 means attaching a provider to the write/watch paths and embedding the accepted entity
-after its text rows commit; until then this is a known behavioral gap, not a parity claim.
+The write path stayed text-only because the embedder is an optional ONNX dependency. H5
+attached the provider to the write and watch paths and now embeds the accepted entity after
+its text rows commit. A pass with no attached runtime remains text-only by design.
 
 Further confirmed gaps — non-Markdown indexing, ignore-rule application, frontmatter merge on
 overwrite, permalink collisions, filtered vector recall, valid-time in semantic search, prompt /

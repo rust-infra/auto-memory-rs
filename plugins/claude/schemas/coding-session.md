@@ -14,11 +14,15 @@ schema:
 settings:
   validation: warn
   frontmatter:
+    project: string, the Auto Memory project this session belongs to
+    started: string, when the session began or checkpoint was created
     repository: string, stable repository identifier (for example owner/name)
     repo_root: string, absolute checkout path
     cwd: string, working directory at checkpoint time
     branch: string, current Git branch
     git_sha: string, current commit SHA
+    ended?: string, when the session was checkpointed
+    status?(enum, lifecycle of the checkpoint): [open, resumed, closed]
     pull_request_number?: string, pull request number when one exists
     pull_request_title?: string, pull request title
     pull_request_url?: string, canonical pull request URL
@@ -47,3 +51,7 @@ use text similarity as a substitute for that identity.
 Before continuing, compare the recorded repository, branch, SHA, pull request,
 and changed files with live repository evidence. Report drift rather than
 assuming the checkpoint still describes the checkout.
+
+Multiple checkpoints from one agent chat share the `agent` and `session_id`
+pair; a session ID alone is not cross-agent identity. Each new checkpoint can
+link to its verified predecessor with `continues [[Previous checkpoint title]]`.

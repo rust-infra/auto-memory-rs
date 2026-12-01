@@ -204,14 +204,18 @@ pub fn build_checkpoint(
         working_directory.to_owned()
     };
     metadata.push(("cwd".to_owned(), Value::String(cwd)));
+    metadata.push(("agent".to_owned(), Value::String(profile.source.to_owned())));
     if !event.session_id.is_empty() {
         metadata.push((
-            profile.session_id_key.to_owned(),
+            "session_id".to_owned(),
             Value::String(event.session_id.clone()),
         ));
     }
-    if let Some(turn_id) = event.turn_id.as_deref().filter(|value| !value.is_empty()) {
-        metadata.push(("turn_id".to_owned(), Value::String(turn_id.to_owned())));
+    if let (Some(turn_id), Some(key)) = (
+        event.turn_id.as_deref().filter(|value| !value.is_empty()),
+        profile.turn_id_key,
+    ) {
+        metadata.push((key.to_owned(), Value::String(turn_id.to_owned())));
     }
     if let Some(trigger) = event.trigger.as_deref().filter(|value| !value.is_empty()) {
         metadata.push(("trigger".to_owned(), Value::String(trigger.to_owned())));
@@ -554,15 +558,45 @@ mod tests {
             .iter()
             .map(|(key, value)| (key.as_str(), value.clone()))
             .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(metadata["session_id"], YamlValue::String("s1".to_owned()));
         assert_eq!(
-            metadata["claude_session_id"],
-            YamlValue::String("s1".to_owned())
+            metadata["agent"],
+            YamlValue::String("claude-code".to_owned())
         );
+        assert!(!metadata.contains_key("claude_session_id"));
         assert_eq!(
             metadata["capture"],
             YamlValue::String("extractive".to_owned())
         );
         assert_eq!(metadata["project"], YamlValue::String("oracle".to_owned()));
+    }
+
+    #[test]
+    fn extractive_checkpoint_uses_the_harness_turn_key() {
+        let event = normalize(
+            Harness::Pi,
+            HookEvent::CompactionImminent,
+            &json!({"session_id": "p1", "cwd": "/tmp/repo", "turn_id": "b7"}),
+        );
+        let draft = build_checkpoint(
+            Harness::Pi.profile(),
+            &event,
+            &[("user".to_owned(), "Implement the hook WAL".to_owned())],
+            "oracle",
+            "/tmp/repo",
+            &settings(),
+        )
+        .expect("draft");
+        let metadata = draft
+            .metadata
+            .as_pairs()
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.clone()))
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(metadata["agent"], YamlValue::String("pi".to_owned()));
+        assert_eq!(metadata["session_id"], YamlValue::String("p1".to_owned()));
+        assert_eq!(metadata["pi_branch_id"], YamlValue::String("b7".to_owned()));
+        assert!(!metadata.contains_key("turn_id"));
     }
 
     #[test]

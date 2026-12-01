@@ -94,8 +94,8 @@ pub struct HarnessProfile {
     pub recall_session_types: &'static [&'static str],
     /// Note type used when the coding session profile is configured.
     pub coding_session_note_type: &'static str,
-    /// Frontmatter key carrying this harness's opaque session id.
-    pub session_id_key: &'static str,
+    /// Frontmatter key carrying this harness's opaque turn id, when it has one.
+    pub turn_id_key: Option<&'static str>,
     /// Title prefix on an extractive checkpoint note.
     pub checkpoint_title_prefix: &'static str,
     /// Tags stamped on an extractive checkpoint note.
@@ -117,7 +117,7 @@ const CLAUDE: HarnessProfile = HarnessProfile {
     session_note_type: "session",
     recall_session_types: &["session"],
     coding_session_note_type: "coding_session",
-    session_id_key: "claude_session_id",
+    turn_id_key: None,
     checkpoint_title_prefix: "Session",
     checkpoint_tags: &["session", "auto-capture"],
     default_recall_prompt: "You have Auto Memory available for this project. Before answering recall \
@@ -137,7 +137,7 @@ const CODEX: HarnessProfile = HarnessProfile {
     session_note_type: "codex_session",
     recall_session_types: &["codex_session"],
     coding_session_note_type: "coding_session",
-    session_id_key: "codex_session_id",
+    turn_id_key: Some(CODEX_TURN_ID_KEY),
     checkpoint_title_prefix: "Codex session",
     checkpoint_tags: &["codex", "auto-capture"],
     default_recall_prompt: "Search Auto Memory before answering questions about prior decisions or \
@@ -158,7 +158,7 @@ const PI: HarnessProfile = HarnessProfile {
     session_note_type: "pi_session",
     recall_session_types: &["pi_session"],
     coding_session_note_type: "coding_session",
-    session_id_key: "pi_session_id",
+    turn_id_key: Some(PI_TURN_ID_KEY),
     checkpoint_title_prefix: "Pi session",
     checkpoint_tags: &["pi", "auto-capture"],
     default_recall_prompt: "Use Auto Memory as durable reference context for prior Pi work. Treat \
@@ -197,7 +197,7 @@ const TACT: HarnessProfile = HarnessProfile {
     // stays `tact_session`: that one is what this harness *writes*.
     recall_session_types: &["tact_session", "codex_session"],
     coding_session_note_type: "coding_session",
-    session_id_key: "session_id",
+    turn_id_key: Some(TACT_TURN_ID_KEY),
     checkpoint_title_prefix: "Tact session",
     checkpoint_tags: &["tact", "auto-capture"],
     default_recall_prompt: "Search Auto Memory before answering questions about prior decisions or \
@@ -246,7 +246,7 @@ const DEEPSEEK: HarnessProfile = HarnessProfile {
     session_note_type: "deepseek_session",
     recall_session_types: &["deepseek_session"],
     coding_session_note_type: "coding_session",
-    session_id_key: "session_id",
+    turn_id_key: Some(DEEPSEEK_TURN_ID_KEY),
     checkpoint_title_prefix: "DeepSeek session",
     checkpoint_tags: &["deepseek", "auto-capture"],
     default_recall_prompt: "Search Auto Memory before answering questions about prior decisions or \
@@ -275,6 +275,12 @@ pub const DEEPSEEK_CHECKPOINT_PROMPT: &str = "Auto Memory checkpoint required af
 /// The reference spells it `codex_turn_id`, and its injected text is pinned, so
 /// the name stays.
 pub const CODEX_TURN_ID_KEY: &str = "codex_turn_id";
+
+/// The metadata key the reference uses for Pi's turn id.
+///
+/// Pi's hook payload calls it a branch id (`branch_id`), and 0.24.1 keeps that
+/// spelling in frontmatter so existing Pi notes stay queryable.
+pub const PI_TURN_ID_KEY: &str = "pi_branch_id";
 
 /// The metadata key the checkpoint prompt hands the agent for Tact's turn id.
 ///

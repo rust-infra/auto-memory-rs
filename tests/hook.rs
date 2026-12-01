@@ -682,7 +682,9 @@ fn cli_pre_compact_claude_writes_an_extractive_checkpoint() {
     assert_eq!(notes.len(), 1, "{notes:?}");
     let note = std::fs::read_to_string(&notes[0]).expect("read note");
     assert!(note.contains("type: session"), "{note}");
-    assert!(note.contains("claude_session_id: claude-wal"), "{note}");
+    assert!(note.contains("agent: claude-code"), "{note}");
+    assert!(note.contains("session_id: claude-wal"), "{note}");
+    assert!(!note.contains("claude_session_id:"), "{note}");
     assert!(note.contains("capture: extractive"), "{note}");
     assert!(
         note.contains("Opening request: Implement the hook WAL"),

@@ -49,9 +49,10 @@ Gather repo evidence:
 Use direct, read-only evidence for repository and pull-request state. Do not
 claim a test passed unless you ran it or the user supplied the result.
 Treat host-provided session metadata as opaque identity data. Preserve exact
-non-empty values; never infer or rewrite them. Use `agent: claude-code` when a
-host-provided session id is recorded. The hook engine's extractive checkpoint uses
-`claude_session_id`; do not invent `session_id` when the host did not supply it.
+non-empty values; never infer or rewrite them. Record a host-provided
+`session_id` together with `agent: claude-code`, and never invent an id the host
+did not supply. Legacy `claude_session_id` is read compatibility for existing
+notes; do not write it on new checkpoints.
 
 ## Write
 
@@ -122,11 +123,14 @@ the required coding fields cannot be proven.
 
 ### Link Checkpoints From The Same Chat
 
-When `claude_session_id` is available on an extractive checkpoint, search
+When a host-provided session id is available on an extractive checkpoint, search
 `session` and `coding_session` notes in `primaryProject` with
-`metadata_filters={"claude_session_id": "<exact hook-provided id>"}`. Page through
-results, deduplicate, and select the newest earlier checkpoint by its valid
-`started` timestamp. Do not infer lineage from a similar title, branch, or topic.
+`metadata_filters={"agent": "claude-code", "session_id": "<exact hook-provided id>"}`.
+Also search legacy notes with
+`metadata_filters={"claude_session_id": "<exact hook-provided id>"}`. Page
+through both searches, deduplicate, and select the newest earlier checkpoint by
+its valid `started` timestamp. Do not infer lineage from a similar title,
+branch, or topic.
 The authored checkpoint below has no host-provided session id of its own, so do
 not add a lineage relation unless a future Claude Code hook input provides an
 exact identifier. When a verified previous checkpoint is available, add

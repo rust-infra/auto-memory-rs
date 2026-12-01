@@ -21,8 +21,8 @@ settings:
     cwd?: string, working directory for the session
     username?: string, operating-system user that created the checkpoint
     hostname?: string, host that created the checkpoint
-    claude_session_id?: string, exact Claude Code hook session identifier on extractive checkpoints
-    session_id?: string, exact host-provided identifier on authored checkpoints
+    claude_session_id?: string, legacy Claude Code session identifier (read compatibility only)
+    session_id?: string, exact host-provided session identifier (pair with agent)
     agent?: string, Claude Code harness identifier (claude-code)
     trigger?: string, compaction trigger or deliberate checkpoint source
     model?: string, active Claude model slug when known
@@ -35,6 +35,7 @@ A Claude Code session note is a resumable checkpoint. It captures the thread
 cursor: what changed, what was verified, what decisions matter, and what the next
 Claude Code session should do first.
 
-The hook engine writes `claude_session_id` on extractive hook checkpoints. An
-authored checkpoint can include a host-provided `session_id` with
-`agent: claude-code`. These identifiers are distinct; never infer that they match.
+Both extractive and authored checkpoints record the host-provided `session_id`
+and pair it with `agent: claude-code`. Legacy `claude_session_id` remains
+accepted for existing notes; do not rewrite old checkpoints or infer missing
+session ids.
