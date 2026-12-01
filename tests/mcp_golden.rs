@@ -577,6 +577,12 @@ fn canonical_payload(value: &Value, vault: &Path) -> Value {
         ),
         Value::String(text) => {
             let normalized = canonicalize_uuids(text);
+            // `project add` canonicalizes the vault path, so on macOS this port reports
+            // `/private/var/...` while the test's temp path is `/var/...`. Replace the
+            // canonical form first, then the raw form, so neither leaves a prefix behind.
+            let canonical = vault.canonicalize().unwrap_or_else(|_| vault.to_path_buf());
+            let normalized =
+                normalized.replace(&canonical.to_string_lossy().into_owned(), "<work>/vault");
             let normalized =
                 normalized.replace(&vault.to_string_lossy().into_owned(), "<work>/vault");
             Value::String(normalized)

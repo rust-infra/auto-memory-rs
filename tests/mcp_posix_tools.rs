@@ -11,6 +11,8 @@
 
 mod common;
 
+use std::fs;
+
 use common::{Scratch, Session, copy_dir, fixtures_vault, frame_of};
 use serde_json::{Value, json};
 
@@ -258,11 +260,19 @@ fn find_refuses_a_malformed_predicate() {
 
 #[test]
 fn tail_lists_recently_changed_notes() {
-    let out = call(
-        "posix-tail",
-        "tail",
-        json!({ "timeframe": "7d", "lines": 2 }),
-    );
+    let (dir, vault, mut requests) = session("posix-tail");
+    // `fs::copy` preserves source mtimes on macOS, so a fresh checkout's notes can all
+    // predate `tail`'s 7-day window. Touch one note so there is a recent change to list.
+    let recent = vault.join("notes/simple.md");
+    fs::write(&recent, fs::read(&recent).expect("read note")).expect("touch note");
+    requests.push(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "tail", "arguments": {"timeframe": "7d", "lines": 2}}
+    }));
+    let output = Session::new(&vault, dir.join("memory.db")).run(&requests);
+    let frame = frame_of(&output.frames, 2);
+    assert!(frame.get("error").is_none(), "tail failed: {frame}");
+    let out = text(frame);
     assert!(out.contains("file_path"), "{out}");
     assert!(out.contains("updated_at"), "{out}");
     assert!(!out.contains("==>"), "{out}");

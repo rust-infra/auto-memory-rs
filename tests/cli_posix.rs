@@ -156,8 +156,40 @@ fn find_refuses_a_malformed_predicate() {
 
 #[test]
 fn tail_lists_recently_changed_notes() {
-    let (ok, stdout, stderr) = run("cli-tail", &["tail", "--lines", "2"]);
-    assert!(ok, "tail failed: {stderr}");
+    let dir = Scratch::new("cli-tail");
+    let vault = dir.join("vault");
+    copy_dir(&fixtures_vault(), &vault);
+    // `fs::copy` preserves source mtimes on macOS, so a fresh checkout's notes can all
+    // predate `tail`'s 7-day window. Touch one note so there is a recent change to list.
+    let recent = vault.join("notes/simple.md");
+    fs::write(&recent, fs::read(&recent).expect("read note")).expect("touch note");
+    let index = dir.join("memory.db");
+    let add = Command::new(env!("CARGO_BIN_EXE_auto-memory"))
+        .args(["project", "add", "oracle"])
+        .arg(&vault)
+        .arg("--index")
+        .arg(&index)
+        .output()
+        .expect("project add");
+    assert!(
+        add.status.success(),
+        "project add failed: {}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_auto-memory"))
+        .args(["tail", "--lines", "2"])
+        .arg("--index")
+        .arg(&index)
+        .arg("--project")
+        .arg("oracle")
+        .output()
+        .expect("tail");
+    assert!(
+        output.status.success(),
+        "tail failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
     let rows: Vec<&str> = stdout.lines().filter(|line| line.contains('\t')).collect();
     assert!(!rows.is_empty(), "expected recent rows: {stdout}");
     assert!(rows.len() <= 2, "{stdout}");
