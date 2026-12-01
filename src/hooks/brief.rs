@@ -12,6 +12,7 @@
 
 use crate::domain::dateparser;
 use crate::domain::search::SearchResult;
+use crate::search::filters::{FieldFilter, FilterOp};
 use crate::search::text::TextSearchOptions;
 use crate::storage::Store;
 
@@ -264,6 +265,41 @@ async fn query(
         .await
         .ok()
         .map(|page| page.results)
+}
+
+/// Whether this session already has an extractive checkpoint.
+///
+/// Codex writes one from `PreCompact` so a compaction always leaves a durable
+/// note. The post-compaction `SessionStart` uses this check to avoid asking the
+/// resumed agent to author a second checkpoint for the same compaction.
+pub async fn has_extractive_checkpoint(store: &Store, project_id: i64, session_id: &str) -> bool {
+    if session_id.is_empty() {
+        return false;
+    }
+    let options = TextSearchOptions {
+        note_types: vec!["codex_session".to_owned(), "coding_session".to_owned()],
+        metadata_filters: vec![
+            FieldFilter {
+                key: "session_id".to_owned(),
+                ops: vec![FilterOp::Eq(serde_json::Value::String(
+                    session_id.to_owned(),
+                ))],
+            },
+            FieldFilter {
+                key: "capture".to_owned(),
+                ops: vec![FilterOp::Eq(serde_json::Value::String(
+                    "extractive".to_owned(),
+                ))],
+            },
+        ],
+        page_size: 1,
+        ..TextSearchOptions::default()
+    };
+    store
+        .search_text(project_id, &options)
+        .await
+        .map(|page| !page.results.is_empty())
+        .unwrap_or(false)
 }
 
 /// Merge ordered recall queries, de-duplicating and capping the result.

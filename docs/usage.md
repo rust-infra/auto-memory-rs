@@ -172,7 +172,8 @@ user and current-project `hooks.json` / `config.toml` for direct hook configurat
 Marketplace source files under `.agents/plugins` only make a plugin discoverable; they do
 not mean it is installed or enabled. Finding hook definitions does not prove that Codex has
 trusted them. The Auto Memory package declares `SessionStart` for briefing and the
-post-compaction checkpoint prompt, plus `PreCompact` (Codex ignores its stdout).
+post-compaction checkpoint prompt, plus `PreCompact` (Codex ignores its stdout but
+still writes an extractive checkpoint from the transcript).
 
 `claude_mcp` and `claude_hooks` report the same integration for Claude Code. They read
 `enabledPlugins` / `pluginConfigs` from `~/.claude/settings.json` (or

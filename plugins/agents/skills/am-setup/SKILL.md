@@ -41,9 +41,10 @@ repository, the default project, the current directory, or previous local state.
 - **Remember folder:** default `codex/remember`.
 - **Placement conventions:** a short note about where decisions, tasks, and
   research notes go. Default decisions to `codex/decisions`.
-- **Checkpoint on compact:** whether the post-compaction `SessionStart` asks
-  Codex to run `am-checkpoint`. Default `true`; an explicit JSON boolean `false`
-  opts out.
+- **Checkpoint on compact:** whether `PreCompact` writes an extractive
+  checkpoint and, when the transcript is unusable, the post-compaction
+  `SessionStart` asks Codex to run `am-checkpoint`. Default `true`; an explicit
+  JSON boolean `false` opts out.
 - **Capture events:** whether lifecycle envelopes go to the local hook inbox.
   Default `true`; an explicit JSON boolean `false` opts out. Envelopes stay in
   the local inbox until `auto-memory hook flush` archives them; they never become

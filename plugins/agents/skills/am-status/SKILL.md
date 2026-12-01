@@ -92,9 +92,10 @@ Auto Memory for Codex
 - Open decisions: <n>
 ```
 
-If there are no checkpoints yet, say "none yet" and remind the user that the
-post-compaction `SessionStart` asks for an authored `am-checkpoint`; that request
-needs a pinned project and `checkpointOnCompact` on. Warn when event capture is
+If there are no checkpoints yet, say "none yet" and remind the user that
+`PreCompact` writes an extractive checkpoint, with the post-compaction
+`SessionStart` request as the fallback; both need a pinned project and
+`checkpointOnCompact` on. Warn when event capture is
 enabled and pending envelopes are accumulating or the last flush is `never`,
 while noting that another harness may contribute to the shared counts. Do not
 warn about an empty inbox when capture is disabled.

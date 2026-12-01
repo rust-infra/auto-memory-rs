@@ -42,6 +42,6 @@ pub use event::{HookEvent, NormalizedHookEvent};
 pub use profiles::{Harness, HarnessProfile};
 pub use settings::{Settings, load_harness_settings, mapping_dir};
 
-pub use brief::build_session_brief;
+pub use brief::{build_session_brief, has_extractive_checkpoint};
 pub use checkpoint::checkpoint_prompt;
 pub use event::normalize;

@@ -696,6 +696,157 @@ fn cli_pre_compact_claude_writes_an_extractive_checkpoint() {
     );
 }
 
+/// Codex ignores `PreCompact` stdout, but the hook still runs before the
+/// transcript is summarized. Writing the extractive note as a side effect gives
+/// every compaction a durable checkpoint even if the resumed agent never acts
+/// on the post-compaction request.
+#[test]
+fn cli_pre_compact_codex_writes_an_extractive_checkpoint() {
+    let (scratch, index) = file_index("hook-codex-checkpoint");
+    let home = scratch.join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    let transcript = scratch.join("transcript.jsonl");
+    std::fs::write(
+        &transcript,
+        [
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Implement the hook WAL"}]}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"working on it"}]}}"#,
+        ]
+        .join("\n"),
+    )
+    .expect("transcript");
+    let stdin = format!(
+        r#"{{"hook_event_name":"PreCompact","cwd":"{}","session_id":"codex-wal","trigger":"auto","transcript_path":"{}"}}"#,
+        scratch.path().display(),
+        transcript.display()
+    );
+    let (code, stdout, stderr) = run_hook(
+        &[
+            "hook",
+            "pre-compact",
+            "--harness",
+            "codex",
+            "--index",
+            index.to_str().expect("utf8"),
+            "--project",
+            "oracle",
+        ],
+        &stdin,
+        &home,
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.is_empty(), "PreCompact prints nothing: {stdout}");
+
+    let notes: Vec<PathBuf> = walkdir::WalkDir::new(scratch.join("vault/codex"))
+        .into_iter()
+        .filter_map(Result::ok)
+        .map(|entry| entry.into_path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "md"))
+        .collect();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let note = std::fs::read_to_string(&notes[0]).expect("read note");
+    assert!(note.contains("type: codex_session"), "{note}");
+    assert!(note.contains("agent: codex"), "{note}");
+    assert!(note.contains("session_id: codex-wal"), "{note}");
+    assert!(note.contains("capture: extractive"), "{note}");
+    assert!(
+        note.contains("Opening request: Implement the hook WAL"),
+        "{note}"
+    );
+}
+
+/// The post-compaction request is a fallback: when `PreCompact` already wrote
+/// the extractive note, the resumed agent is not asked to write a second one.
+#[test]
+fn cli_session_start_skips_the_prompt_after_a_codex_checkpoint() {
+    let (scratch, index) = file_index("hook-codex-no-duplicate");
+    let home = scratch.join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    let transcript = scratch.join("transcript.jsonl");
+    std::fs::write(
+        &transcript,
+        r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Implement the hook WAL"}]}}"#,
+    )
+    .expect("transcript");
+    let pre_compact = format!(
+        r#"{{"hook_event_name":"PreCompact","cwd":"{}","session_id":"codex-wal","trigger":"auto","transcript_path":"{}"}}"#,
+        scratch.path().display(),
+        transcript.display()
+    );
+    let (code, _stdout, stderr) = run_hook(
+        &[
+            "hook",
+            "pre-compact",
+            "--harness",
+            "codex",
+            "--index",
+            index.to_str().expect("utf8"),
+            "--project",
+            "oracle",
+        ],
+        &pre_compact,
+        &home,
+    );
+    assert_eq!(code, 0, "{stderr}");
+
+    let session_start = format!(
+        r#"{{"hook_event_name":"SessionStart","cwd":"{}","session_id":"codex-wal","source":"compact"}}"#,
+        scratch.path().display()
+    );
+    let (code, stdout, stderr) = run_hook(
+        &[
+            "hook",
+            "session-start",
+            "--harness",
+            "codex",
+            "--index",
+            index.to_str().expect("utf8"),
+            "--project",
+            "oracle",
+        ],
+        &session_start,
+        &home,
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        !stdout.contains("checkpoint required"),
+        "an existing extractive checkpoint must not trigger a second one: {stdout}"
+    );
+    assert!(stdout.contains("**Project:** oracle"), "{stdout}");
+}
+
+/// Without a usable transcript, `PreCompact` writes nothing, so the
+/// post-compaction `SessionStart` still asks for the authored checkpoint.
+#[test]
+fn cli_session_start_prompts_when_no_codex_checkpoint_was_written() {
+    let (scratch, index) = file_index("hook-codex-fallback");
+    let home = scratch.join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    let session_start = format!(
+        r#"{{"hook_event_name":"SessionStart","cwd":"{}","session_id":"codex-wal","source":"compact"}}"#,
+        scratch.path().display()
+    );
+    let (code, stdout, stderr) = run_hook(
+        &[
+            "hook",
+            "session-start",
+            "--harness",
+            "codex",
+            "--index",
+            index.to_str().expect("utf8"),
+            "--project",
+            "oracle",
+        ],
+        &session_start,
+        &home,
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stdout.contains("Auto Memory checkpoint required after compaction"),
+        "a missing extractive checkpoint must keep the fallback request: {stdout}"
+    );
+}
+
 /// Flush archives valid envelopes once, leaves corrupt trace visible, and
 /// records the last flush time.
 #[test]

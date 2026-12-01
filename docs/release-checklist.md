@@ -219,7 +219,7 @@ outputs.
 | `mcp` | yes | stdio, Streamable HTTP, and the legacy SSE transport (`--transport sse`: `GET /sse`, `POST /messages/`). |
 | `project` | partial | Port: `add`, `list`, `remove`, `default`, `index`, `ls`, `info`, `move`. The cloud pair `set-cloud`/`set-local` is out of scope. |
 | `schema` | yes | `validate`, `infer`, `diff` — all three. |
-| `hook` | yes | `session-start`, `pre-compact`, `stop`, `flush`, `status`, `install`, `remove`; SPEC-55 envelope/inbox WAL and Claude/Pi extractive checkpoints included. `install`/`remove` wire the user-level Claude and Codex configs; see `docs/hooks.md` §8. |
+| `hook` | yes | `session-start`, `pre-compact`, `stop`, `flush`, `status`, `install`, `remove`; SPEC-55 envelope/inbox WAL and Claude/Pi/Codex extractive checkpoints included. `install`/`remove` wire the user-level Claude and Codex configs; see `docs/hooks.md` §8. |
 | `doctor` | different | Same name, different check. The port reports what is usable on this machine (index, model cache, ONNX Runtime); the reference checks file↔database consistency. |
 | `inspect` | different | `chunks` and `query` are ported with reference-shaped JSON. Local freshness evidence is the stored fingerprint/readiness view rather than the reference's full file-lineage detail. |
 | `orphans` | yes | Entities with no incoming or outgoing relation, as JSON (`GraphNode` fields) or text. |
