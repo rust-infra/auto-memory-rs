@@ -227,10 +227,9 @@ pub fn status(harness: Harness, mapping_dir: &Path) -> String {
 
 /// The installed hooks' command prefix.
 fn hook_launcher() -> String {
-    for binary in ["auto-memory"] {
-        if which(binary).is_some() && supports_hook(binary) {
-            return binary.to_owned();
-        }
+    let binary = "auto-memory";
+    if which(binary).is_some() && supports_hook(binary) {
+        return binary.to_owned();
     }
     std::env::current_exe()
         .map(|path| path.to_string_lossy().into_owned())
