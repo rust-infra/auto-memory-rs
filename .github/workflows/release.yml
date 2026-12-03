@@ -88,6 +88,13 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
+          # `sqlite-vec` 0.1.9 declares its fixed-width types from the BSD
+          # `u_int*_t` names (`typedef u_int8_t uint8_t`). glibc exposes those
+          # through `<sys/types.h>`; musl does not, so the C build fails there.
+          # Mapping each name onto the standard type it aliases turns those
+          # typedefs into same-type redeclarations, which C11 permits.
+          CFLAGS_x86_64_unknown_linux_musl: -Du_int8_t=uint8_t -Du_int16_t=uint16_t -Du_int64_t=uint64_t
+          CFLAGS_aarch64_unknown_linux_musl: -Du_int8_t=uint8_t -Du_int16_t=uint16_t -Du_int64_t=uint64_t
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Package (unix)
