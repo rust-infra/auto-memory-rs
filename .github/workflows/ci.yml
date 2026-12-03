@@ -118,7 +118,7 @@ jobs:
             const skills = join(dirname(manifest), "skills");
             const names = fs.readdirSync(skills).sort();
             console.log(skills, names.join(","));
-            const want = ["am-checkpoint","am-decide","am-orient","am-remember","am-share","am-writing"];
+            const want = ["am-checkpoint","am-decide","am-orient","am-remember","am-setup","am-share","am-status","am-writing"];
             if (JSON.stringify(names) !== JSON.stringify(want)) {
               console.error("unexpected skills:", names.join(","));
               process.exit(1);

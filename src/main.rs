@@ -2100,7 +2100,7 @@ fn config_show_command(args: ConfigShowArgs) -> ExitCode {
             "default_project": config.default_project,
             "default_search_type": config.default_search_type,
         });
-        print_json(&payload);
+        let _ = print_json(&payload);
         return ExitCode::SUCCESS;
     }
     match &loaded {
@@ -2424,7 +2424,7 @@ async fn project_info_command(args: ProjectInfoArgs) -> ExitCode {
         }
     };
     if json {
-        print_json(&json!({
+        let _ = print_json(&json!({
             "name": project.name,
             "permalink": project.permalink,
             "path": project.path,
@@ -2646,7 +2646,7 @@ async fn project_default_command(args: ProjectDefaultArgs) -> ExitCode {
         };
         let Some(current) = current else {
             if json {
-                print_json(&json!({ "default_project": null }));
+                let _ = print_json(&json!({ "default_project": null }));
             } else {
                 println!("no default project set");
                 println!("set one with: auto-memory project default <permalink>");
@@ -2666,7 +2666,7 @@ async fn project_default_command(args: ProjectDefaultArgs) -> ExitCode {
             None => false,
         };
         if json {
-            print_json(&json!({
+            let _ = print_json(&json!({
                 "default_project": current,
                 "registered": registered,
             }));
@@ -2709,7 +2709,7 @@ async fn project_default_command(args: ProjectDefaultArgs) -> ExitCode {
     match set_default_project(&permalink) {
         Ok(path) => {
             if json {
-                print_json(&json!({
+                let _ = print_json(&json!({
                     "default_project": permalink,
                     "config": path.to_string_lossy(),
                 }));
@@ -4686,7 +4686,7 @@ async fn status_command(args: StatusArgs) -> ExitCode {
         "relations": counts.relations,
     });
     if json {
-        print_json(&report);
+        let _ = print_json(&report);
         return ExitCode::SUCCESS;
     }
     println!("project:   {}", project.name);
@@ -5438,7 +5438,7 @@ async fn orphans_command(args: OrphansArgs) -> ExitCode {
                 })
             })
             .collect();
-        print_json(&Value::Array(payload));
+        let _ = print_json(&Value::Array(payload));
         return ExitCode::SUCCESS;
     }
     if rows.is_empty() {
@@ -5692,7 +5692,7 @@ async fn inspect_query_command(args: InspectQueryArgs) -> ExitCode {
         "rejections": [],
     });
     if json {
-        print_json(&trace);
+        let _ = print_json(&trace);
         return ExitCode::SUCCESS;
     }
     println!("Retrieval query: {query} ({mode})");
@@ -5846,7 +5846,7 @@ async fn tool_call(name: &str, arguments: Value, json: bool, posix: PosixArgs) -
             .as_object()
             .filter(|object| object.len() == 1 && object.contains_key("result"))
             .map_or(payload.clone(), |object| object["result"].clone());
-        print_json(&payload);
+        let _ = print_json(&payload);
     } else if let Some(content) = result["content"].as_array() {
         for item in content {
             if let Some(text) = item["text"].as_str() {
@@ -5854,7 +5854,7 @@ async fn tool_call(name: &str, arguments: Value, json: bool, posix: PosixArgs) -
             }
         }
     } else {
-        print_json(result);
+        let _ = print_json(result);
     }
     if is_error {
         ExitCode::FAILURE
