@@ -11,8 +11,8 @@ stay personal.
 
 ## Steps
 
-1. Read `~/.codex/basic-memory.json`, then the nearest project
-   `.codex/basic-memory.json`; project keys override user keys. Resolve:
+1. Read `~/.codex/auto-memory.json`, then the nearest project
+   `.codex/auto-memory.json`; project keys override user keys. Resolve:
    - `primaryProject`
    - `teamProjects`, a map of project ref to settings
 

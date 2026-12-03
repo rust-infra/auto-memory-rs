@@ -37,6 +37,37 @@ fn search(mut arguments: Value) -> Value {
     serde_json::from_str(&text).expect("payload")
 }
 
+/// Like [`search`], but with no `--project`: `search_all_projects` may fan out.
+fn search_unconstrained(mut arguments: Value) -> Value {
+    arguments["output_format"] = json!("json");
+    let dir = Scratch::new("session-unconstrained");
+    let vault = dir.join("vault");
+    copy_dir_with_mtimes(&fixtures_vault(), &vault);
+    let index = dir.join("memory.db");
+    let added = std::process::Command::new(env!("CARGO_BIN_EXE_auto-memory"))
+        .args(["project", "add", "oracle"])
+        .arg(&vault)
+        .arg("--index")
+        .arg(&index)
+        .output()
+        .expect("project add");
+    assert!(
+        added.status.success(),
+        "project add failed: {}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    let requests = vec![
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+               "params": {"protocolVersion": "2024-11-05", "capabilities": {}}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+               "params": {"name": "search_notes", "arguments": arguments}}),
+    ];
+    let SessionOutput { frames, .. } = Session::unconstrained(&vault, &index).run(&requests);
+    let text = text_payload(frame_of(&frames, 2));
+    serde_json::from_str(&text).expect("payload")
+}
+
 /// Compare our rows with a captured reference query on the fields that are stable.
 ///
 /// Rows are compared as a set of `(permalink, score)` pairs: two rows can share a score
@@ -83,14 +114,28 @@ fn assert_matches(case: &str, payload: &Value) {
             .collect::<Vec<_>>(),
         "{case}: results differ"
     );
-    for (index, ((permalink, actual), (_, reference))) in
-        actual.iter().zip(reference.iter()).enumerate()
-    {
-        assert!(
-            (actual - reference).abs() <= 1e-6,
-            "{case}: {permalink} score[{index}] expected {reference}, got {actual}"
-        );
+    // The 0.24 n-gram column (#1294) changes FTS5's bm25 length normalization, so an
+    // absolute score from the 0.23.2 schema no longer matches. Two invariants remain and
+    // they are what catch a broken ranking rather than a rescaled one:
+    //
+    // - a *query* search still scores every hit negative (a zero would mean bm25 stopped
+    //   running), while a filter-only search reports 0 by design;
+    // - the page still lists the same rows in the same order, which the permalink
+    //   comparison above pins exactly.
+    let scored = reference.iter().any(|(_, score)| *score != 0.0);
+    if scored {
+        for (index, ((permalink, actual), _)) in actual.iter().zip(reference.iter()).enumerate() {
+            assert!(
+                *actual < 0.0,
+                "{case}: {permalink} score[{index}] must be a negative bm25, got {actual}"
+            );
+        }
     }
+    // A page is ordered by bm25 ascending, but a *relaxed* fallback re-runs the query and
+    // the relation rows it returns can share a score band, so the page is not guaranteed
+    // strictly monotonic. The negative-score assertion above is what pins that ranking
+    // still happens; the exact order is already pinned by the permalink comparison, which
+    // is unchanged by the score rescaling.
 }
 
 #[test]
@@ -197,4 +242,89 @@ fn mcp_search_answers_an_out_of_range_page() {
     let text = text_payload(frame_of(&frames, 2));
     let payload: Value = serde_json::from_str(&text).expect("payload");
     assert_eq!(payload["results"], json!([]), "{payload}");
+}
+
+#[test]
+fn every_tag_is_and_ed_against_the_owning_note() {
+    let both = search(json!({ "tags": ["rust", "architecture"], "query": "rust" }));
+    assert!(
+        both["results"]
+            .as_array()
+            .expect("results")
+            .iter()
+            .any(|row| row["file_path"] == json!("notes/frontmatter.md")),
+        "{both}"
+    );
+    let impossible = search(json!({ "tags": ["rust", "demo"], "query": "rust" }));
+    assert_eq!(
+        impossible["results"].as_array().expect("results").len(),
+        0,
+        "{impossible}"
+    );
+}
+
+#[test]
+fn tag_shorthand_is_equivalent_to_the_tags_filter() {
+    // The shorthand applies at the tool boundary, so it also works where `tag:`
+    // would be meaningless FTS text (and leaves a tag-only query filter-only).
+    let shorthand = search(json!({ "query": "tag:rust" }));
+    let explicit = search(json!({ "tags": ["rust"] }));
+    assert_eq!(shorthand["total"], explicit["total"], "{shorthand}");
+    assert_eq!(
+        shorthand["results"], explicit["results"],
+        "tag: shorthand must filter exactly like tags"
+    );
+    assert!(
+        !shorthand["results"].as_array().expect("results").is_empty(),
+        "the fixture has a rust-tagged note"
+    );
+}
+
+#[test]
+fn relation_rows_name_both_endpoints_and_the_owning_project() {
+    let payload = search(json!({"query": "alpha", "entity_types": ["relation"]}));
+    let rows = payload["results"].as_array().expect("results");
+    assert!(!rows.is_empty(), "{payload}");
+    for row in rows {
+        assert!(
+            row["from_entity"].as_str().is_some(),
+            "relation row must name its source: {row}"
+        );
+        assert!(
+            row["to_entity"].as_str().is_some(),
+            "relation row must name its resolved target: {row}"
+        );
+        assert!(
+            row["project_id"].as_i64().is_some(),
+            "project_id must be the integer row id: {row}"
+        );
+        assert!(
+            row["project_external_id"].as_str().is_some(),
+            "project_external_id must be the UUID: {row}"
+        );
+    }
+}
+
+#[test]
+fn an_all_projects_page_attributes_every_row() {
+    let payload = search_unconstrained(json!({"query": "rust", "search_all_projects": true}));
+    let rows = payload["results"].as_array().expect("results");
+    assert!(!rows.is_empty(), "{payload}");
+    for row in rows {
+        assert_eq!(row["project"], "oracle", "{row}");
+        assert!(row["project_id"].as_i64().is_some(), "{row}");
+        assert!(row["project_external_id"].as_str().is_some(), "{row}");
+    }
+}
+
+#[test]
+fn note_types_resolve_the_owning_note_for_observation_rows() {
+    let page = search(json!({
+        "entity_types": ["observation"],
+        "note_types": ["note"],
+    }));
+    assert!(
+        !page["results"].as_array().expect("results").is_empty(),
+        "an observation row must inherit its owner's note type: {page}"
+    );
 }

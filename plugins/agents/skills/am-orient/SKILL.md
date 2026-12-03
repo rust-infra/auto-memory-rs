@@ -11,8 +11,8 @@ permalink, or topic after `$am-orient`.
 
 ## Resolve Configuration
 
-Read `~/.codex/basic-memory.json`, then the nearest project
-`.codex/basic-memory.json`; project keys override user keys. Use
+Read `~/.codex/auto-memory.json`, then the nearest project
+`.codex/auto-memory.json`; project keys override user keys. Use
 `primaryProject`, `secondaryProjects`, `recallTimeframe`, `sessionProfile`,
 `repository`, and `placementConventions`. If the file is missing, continue
 against the default Auto Memory project and mention that setup has not been
@@ -73,8 +73,8 @@ incomplete. Merge and deduplicate the results, sort them newest first, and
 prefer the highest-signal checkpoint regardless of which producer wrote it.
 `coding_session` carries schema-required, queryable Git context;
 `codex_session` preserves general and legacy Codex checkpoints. Do not query
-lifecycle trace: this port does not yet ship the lifecycle envelope/inbox, so
-there is no trace to promote into the graph.
+lifecycle trace: `auto-memory hook flush` archives it locally and it never
+becomes a graph note.
 
 Shared/secondary projects are not shipped by this port — `secondaryProjects` is
 not read, so setting it changes nothing — and there is nothing to query across

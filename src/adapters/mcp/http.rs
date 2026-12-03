@@ -21,16 +21,26 @@
 //! CPU-heavy ONNX work can still move to the blocking pool on the multi-thread runtime
 //! built by [`crate::runtime::executor`], which is what `main` uses.
 
+use std::collections::HashMap;
+use std::convert::Infallible;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{Query, Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
 use rmcp::ServerHandler;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, Implementation, InitializeRequestParams,
-    InitializeResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities,
-    Tool,
+    CallToolRequestParams, CallToolResult, GetPromptRequestParams, GetPromptResult, Implementation,
+    InitializeRequestParams, InitializeResult, ListPromptsResult, ListResourceTemplatesResult,
+    ListResourcesResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
+    ReadResourceRequestParams, ReadResourceResult, ServerCapabilities, Tool,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::{
@@ -39,8 +49,11 @@ use rmcp::transport::streamable_http_server::{
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::mpsc;
+use tokio_stream::StreamExt;
+use tokio_stream::wrappers::UnboundedReceiverStream;
 
-use super::server::{ClientInfo, McpServer, SERVER_NAME, advertised_tools};
+use super::server::{ClientInfo, McpServer, SERVER_INSTRUCTIONS, SERVER_NAME, advertised_tools};
 use crate::error::{Error, Result};
 use crate::runtime::rerank::{
     DEFAULT_RERANKER_CANDIDATES, DEFAULT_RERANKER_MAX_DOCUMENT_CHARS, RerankProvider,
@@ -77,6 +90,7 @@ pub struct HttpServer {
     permalink: String,
     vault: PathBuf,
     read_only: bool,
+    constrained: bool,
     provider: Option<Arc<dyn EmbeddingProvider + Send + Sync>>,
     reranker: Option<Arc<dyn RerankProvider + Send + Sync>>,
     reranker_candidates: usize,
@@ -101,6 +115,7 @@ impl HttpServer {
             permalink: permalink.into(),
             vault: vault.into(),
             read_only: false,
+            constrained: true,
             provider: None,
             reranker: None,
             reranker_candidates: DEFAULT_RERANKER_CANDIDATES,
@@ -108,11 +123,42 @@ impl HttpServer {
         }
     }
 
+    /// Build the shared `McpServer` over one locked store.
+    fn session_server<'a>(&self, store: &'a mut Store) -> McpServer<'a> {
+        let mut server = McpServer::new(
+            store,
+            self.project_id,
+            &self.project_name,
+            &self.project_external_id,
+            &self.permalink,
+            &self.vault,
+        )
+        .with_read_only(self.read_only)
+        .with_constrained(self.constrained);
+        if let Some(provider) = &self.provider {
+            server = server.with_provider(Arc::clone(provider));
+        }
+        if let Some(reranker) = &self.reranker {
+            server = server
+                .with_reranker(Arc::clone(reranker))
+                .with_reranker_candidates(self.reranker_candidates)
+                .with_reranker_max_document_chars(self.reranker_max_document_chars);
+        }
+        server
+    }
+
     /// Serve a read-only session: the mutating tools are hidden from `tools/list` and
     /// refused by `tools/call`.
     #[must_use]
     pub fn with_read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
+        self
+    }
+
+    /// Whether per-call `project`/`project_id` arguments are honored.
+    #[must_use]
+    pub fn with_constrained(mut self, constrained: bool) -> Self {
+        self.constrained = constrained;
         self
     }
 
@@ -180,25 +226,9 @@ impl HttpServer {
         // Recovery, not propagation: a poisoned mutex only means one earlier request
         // panicked, and refusing every later call would turn that into an outage.
         let mut store = self.store.lock().await;
-        let mut server = McpServer::new(
-            &mut store,
-            self.project_id,
-            &self.project_name,
-            &self.project_external_id,
-            &self.permalink,
-            &self.vault,
-        )
-        .with_read_only(self.read_only)
-        .with_client_info(client_info);
-        if let Some(provider) = &self.provider {
-            server = server.with_provider(Arc::clone(provider));
-        }
-        if let Some(reranker) = &self.reranker {
-            server = server
-                .with_reranker(Arc::clone(reranker))
-                .with_reranker_candidates(self.reranker_candidates)
-                .with_reranker_max_document_chars(self.reranker_max_document_chars);
-        }
+        let mut server = self
+            .session_server(&mut store)
+            .with_client_info(client_info);
         let name = params["name"].as_str().unwrap_or_default();
         let result = server.call_tool(params).await.map_err(|error| {
             tracing::warn!(%error, tool = name, "mcp http: tool call failed");
@@ -211,6 +241,12 @@ impl HttpServer {
                 None,
             )
         })
+    }
+
+    /// Handle one raw JSON-RPC frame for the legacy SSE transport.
+    async fn handle_jsonrpc(&self, request: &Value) -> Option<Value> {
+        let mut store = self.store.lock().await;
+        self.session_server(&mut store).handle(request).await
     }
 }
 
@@ -247,13 +283,17 @@ impl ServerHandler for HttpSession {
             // Pinned to the stdio transport's `MCP_PROTOCOL_VERSION` so a client sees
             // the same `initialize` result whichever transport it connected over.
             protocol_version: ProtocolVersion::V_2024_11_05,
-            capabilities: ServerCapabilities::builder().enable_tools().build(),
+            capabilities: ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .enable_prompts()
+                .build(),
             server_info: Implementation {
                 name: SERVER_NAME.to_owned(),
                 version: env!("CARGO_PKG_VERSION").to_owned(),
                 ..Default::default()
             },
-            instructions: None,
+            instructions: Some(SERVER_INSTRUCTIONS.to_owned()),
         }
     }
 
@@ -306,6 +346,73 @@ impl ServerHandler for HttpSession {
             .dispatch_tool(&params, client_info)
             .await
     }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ListResourcesResult, rmcp::ErrorData> {
+        let mut store = self.backend.store.lock().await;
+        let server = self.backend.session_server(&mut store);
+        serde_json::from_value(server.resource_list_payload())
+            .map_err(|error| rmcp::ErrorData::internal_error(error.to_string(), None))
+    }
+
+    async fn list_resource_templates(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ListResourceTemplatesResult, rmcp::ErrorData> {
+        let mut store = self.backend.store.lock().await;
+        let server = self.backend.session_server(&mut store);
+        serde_json::from_value(server.resource_template_payload())
+            .map_err(|error| rmcp::ErrorData::internal_error(error.to_string(), None))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ReadResourceResult, rmcp::ErrorData> {
+        let mut store = self.backend.store.lock().await;
+        let mut server = self.backend.session_server(&mut store);
+        let payload = server
+            .resource_read_payload(&request.uri)
+            .await
+            .map_err(|error| rmcp::ErrorData::internal_error(error.to_string(), None))?;
+        serde_json::from_value(payload)
+            .map_err(|error| rmcp::ErrorData::internal_error(error.to_string(), None))
+    }
+
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ListPromptsResult, rmcp::ErrorData> {
+        let mut store = self.backend.store.lock().await;
+        let server = self.backend.session_server(&mut store);
+        serde_json::from_value(server.prompt_list_payload())
+            .map_err(|error| rmcp::ErrorData::internal_error(error.to_string(), None))
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<GetPromptResult, rmcp::ErrorData> {
+        let mut store = self.backend.store.lock().await;
+        let mut server = self.backend.session_server(&mut store);
+        let arguments = request
+            .arguments
+            .map(Value::Object)
+            .unwrap_or(Value::Object(Default::default()));
+        let payload = server
+            .prompt_get_payload(&request.name, arguments)
+            .await
+            .map_err(|error| rmcp::ErrorData::internal_error(error.to_string(), None))?;
+        serde_json::from_value(payload)
+            .map_err(|error| rmcp::ErrorData::internal_error(error.to_string(), None))
+    }
 }
 
 /// Resolve `host:port` and bind the listener.
@@ -335,14 +442,167 @@ pub async fn serve_on(
     path: &str,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
+    serve_on_guarded(server, listener, path, HostAllowlist::default(), shutdown).await
+}
+
+struct SseState {
+    backend: Arc<HttpServer>,
+    sessions: StdMutex<HashMap<String, mpsc::UnboundedSender<Value>>>,
+}
+
+async fn sse_connect(
+    State(state): State<Arc<SseState>>,
+) -> Sse<impl tokio_stream::Stream<Item = std::result::Result<Event, Infallible>>> {
+    let id = uuid::Uuid::now_v7().to_string();
+    let (sender, receiver) = mpsc::unbounded_channel();
+    {
+        let mut sessions = state
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        sessions.insert(id.clone(), sender);
+    }
+    let endpoint = Event::default()
+        .event("endpoint")
+        .data(format!("/messages/?session_id={id}"));
+    let messages = UnboundedReceiverStream::new(receiver).map(|value| {
+        Ok::<_, Infallible>(
+            Event::default()
+                .event("message")
+                .data(serde_json::to_string(&value).unwrap_or_default()),
+        )
+    });
+    Sse::new(tokio_stream::iter([Ok(endpoint)]).chain(messages))
+}
+
+async fn sse_messages(
+    State(state): State<Arc<SseState>>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let Some(id) = query.get("session_id") else {
+        return (StatusCode::BAD_REQUEST, "missing session_id").into_response();
+    };
+    let Ok(request) = serde_json::from_slice::<Value>(&body) else {
+        return (StatusCode::BAD_REQUEST, "invalid JSON-RPC").into_response();
+    };
+    let sender = state
+        .sessions
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(id)
+        .cloned();
+    let Some(sender) = sender else {
+        return (StatusCode::NOT_FOUND, "unknown session").into_response();
+    };
+    let Some(response) = state.backend.handle_jsonrpc(&request).await else {
+        return StatusCode::ACCEPTED.into_response();
+    };
+    if sender.send(response).is_err() {
+        state
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id);
+        return (StatusCode::GONE, "session closed").into_response();
+    }
+    StatusCode::ACCEPTED.into_response()
+}
+
+/// Serve the legacy SSE transport (`GET /sse`, `POST /messages/`).
+///
+/// The endpoint event names the message URL; JSON-RPC responses are delivered on
+/// the SSE stream, matching the MCP SSE transport older clients expect.
+pub async fn serve_sse_on_guarded(
+    server: HttpServer,
+    listener: TcpListener,
+    allow: HostAllowlist,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<()> {
+    let addr = listener.local_addr()?;
+    let loopback = addr.ip().is_loopback();
+    tracing::info!(%addr, loopback, "mcp sse transport listening");
+    if !loopback {
+        tracing::warn!(
+            %addr,
+            "mcp sse is bound beyond loopback without authentication; anyone who can \
+             reach this address can call every tool"
+        );
+    }
+    let state = Arc::new(SseState {
+        backend: Arc::new(server),
+        sessions: StdMutex::new(HashMap::new()),
+    });
+    let mut router = Router::new()
+        .route("/sse", get(sse_connect))
+        .route("/messages", post(sse_messages))
+        .route("/messages/", post(sse_messages))
+        .with_state(state);
+    let guard = (loopback || !allow.is_empty()).then(|| {
+        HostGuard::new(addr.to_string())
+            .with_allowed_hosts(allow.hosts)
+            .with_allowed_origins(allow.origins)
+    });
+    if let Some(guard) = guard {
+        router = router.layer(middleware::from_fn(move |request: Request, next: Next| {
+            let guard = guard.clone();
+            async move { enforce_host_guard(guard, request, next).await }
+        }));
+    }
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown)
+        .await?;
+    Ok(())
+}
+
+/// Extra `Host`/`Origin` values a reverse proxy needs, beyond the bound address.
+#[derive(Clone, Debug, Default)]
+pub struct HostAllowlist {
+    /// Accepted `Host` header values.
+    pub hosts: Vec<String>,
+    /// Accepted `Origin` values.
+    pub origins: Vec<String>,
+}
+
+impl HostAllowlist {
+    /// Whether the operator asked for anything beyond the bound address.
+    fn is_empty(&self) -> bool {
+        self.hosts.is_empty() && self.origins.is_empty()
+    }
+}
+
+/// Serve the Streamable HTTP transport with an explicit DNS-rebinding guard.
+///
+/// The guard is always built from the listener's own address, so the accepted `Host`
+/// is the one clients actually dialed. `allow` widens it for a reverse proxy. Exposed
+/// separately from [`serve_on`] so the tests can drive both the refused and the
+/// accepted paths without reaching into private state.
+pub async fn serve_on_guarded(
+    server: HttpServer,
+    listener: TcpListener,
+    path: &str,
+    allow: HostAllowlist,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<()> {
     let path = normalize_path(path)?;
     let addr = listener.local_addr()?;
+    let loopback = addr.ip().is_loopback();
     tracing::info!(
         %addr,
         path = %path,
         read_only = server.read_only,
+        loopback,
         "mcp streamable http transport listening"
     );
+    if !loopback {
+        // The upstream v0.24.0 breaking change: binding beyond loopback is an explicit
+        // opt-in, and the operator should hear about it every time.
+        tracing::warn!(
+            %addr,
+            "mcp http is bound beyond loopback without authentication; anyone who can \
+             reach this address can call every tool"
+        );
+    }
     let config = StreamableHttpServerConfig::default();
     // Cloned before the config is moved into the service; cancelling it terminates
     // the SSE streams the service hands out, which is what lets graceful shutdown
@@ -354,7 +614,21 @@ pub async fn serve_on(
         Arc::new(LocalSessionManager::default()),
         config,
     );
-    let router = Router::new().nest_service(&path, service);
+    let mut router = Router::new().nest_service(&path, service);
+    // Only a loopback bind gets the guard by default: a non-loopback bind is already
+    // an explicit decision to expose the endpoint, and an allowlist there would break
+    // reverse proxies unless the operator names them.
+    let guard = (loopback || !allow.is_empty()).then(|| {
+        HostGuard::new(addr.to_string())
+            .with_allowed_hosts(allow.hosts)
+            .with_allowed_origins(allow.origins)
+    });
+    if let Some(guard) = guard {
+        router = router.layer(middleware::from_fn(move |request: Request, next: Next| {
+            let guard = guard.clone();
+            async move { enforce_host_guard(guard, request, next).await }
+        }));
+    }
     axum::serve(listener, router)
         .with_graceful_shutdown(async move {
             shutdown.await;
@@ -374,6 +648,162 @@ pub async fn serve(
 ) -> Result<()> {
     let listener = bind(host, port).await?;
     serve_on(server, listener, path, shutdown).await
+}
+
+/// DNS-rebinding guard for the unauthenticated HTTP transports.
+///
+/// A browser on the machine can resolve an attacker's hostname to `127.0.0.1` and
+/// then speak to this server with the browser's own credentials-free `fetch`, calling
+/// every MCP tool including the mutating ones. Binding to loopback does not stop that,
+/// so a loopback bind additionally requires the request's `Host` to name the bound
+/// listener and its `Origin` (when present) to be same-origin with that host. This
+/// mirrors upstream's GHSA-4gfv-c2mm-mvj2 fix and FastMCP's `Host`/`Origin` guard.
+///
+/// A non-loopback bind is an explicit opt-in to network exposure (the container image
+/// passes `--host 0.0.0.0`), so the guard is not installed there: the operator already
+/// decided the endpoint is reachable, and an allowlist would break reverse proxies.
+#[derive(Clone, Debug)]
+pub struct HostGuard {
+    /// `host:port` the listener is bound to, lowercased.
+    bound: String,
+    /// Extra `Host` values accepted verbatim, from `--allow-host`.
+    allowed_hosts: Vec<String>,
+    /// Extra `Origin` values accepted verbatim, from `--allow-origin`.
+    allowed_origins: Vec<String>,
+}
+
+impl HostGuard {
+    /// Build a guard for a listener bound to `bound` (`host:port`).
+    pub fn new(bound: impl Into<String>) -> Self {
+        Self {
+            bound: bound.into().to_ascii_lowercase(),
+            allowed_hosts: Vec::new(),
+            allowed_origins: Vec::new(),
+        }
+    }
+
+    /// Accept these additional `Host` header values (a reverse proxy's public name).
+    #[must_use]
+    pub fn with_allowed_hosts(mut self, hosts: impl IntoIterator<Item = String>) -> Self {
+        self.allowed_hosts = hosts
+            .into_iter()
+            .map(|host| host.trim().to_ascii_lowercase())
+            .filter(|host| !host.is_empty())
+            .collect();
+        self
+    }
+
+    /// Accept these additional `Origin` values.
+    #[must_use]
+    pub fn with_allowed_origins(mut self, origins: impl IntoIterator<Item = String>) -> Self {
+        self.allowed_origins = origins
+            .into_iter()
+            .map(|origin| origin.trim().trim_end_matches('/').to_ascii_lowercase())
+            .filter(|origin| !origin.is_empty())
+            .collect();
+        self
+    }
+
+    /// Whether a request may proceed.
+    ///
+    /// A missing `Host` is accepted: HTTP/1.0 clients and some test harnesses omit it,
+    /// and the rebinding attack needs a *present* attacker-controlled `Host`.
+    pub fn permits(&self, headers: &HeaderMap) -> bool {
+        let host = headers
+            .get(header::HOST)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.trim().to_ascii_lowercase());
+        if let Some(host) = &host
+            && !self.host_matches(host)
+        {
+            return false;
+        }
+
+        // `Origin` is only sent by browsers, so its presence is exactly the case the
+        // guard exists for. A non-browser client omits it and stays unaffected.
+        match headers
+            .get(header::ORIGIN)
+            .and_then(|value| value.to_str().ok())
+        {
+            None => true,
+            Some(origin) => self.origin_matches(origin.trim().trim_end_matches('/')),
+        }
+    }
+
+    fn host_matches(&self, host: &str) -> bool {
+        if host == self.bound || self.allowed_hosts.iter().any(|allowed| allowed == host) {
+            return true;
+        }
+        // A port-less `Host` names the default port. Accept it when it names the bound
+        // host or an allowed host, because neither is attacker-controlled. A different
+        // explicit port is a different listener and stays refused.
+        let (host_name, host_port) = split_host_port(host);
+        if host_port.is_some() {
+            return false;
+        }
+        let (bound_name, _) = split_host_port(&self.bound);
+        if host_name.eq_ignore_ascii_case(bound_name) {
+            return true;
+        }
+        self.allowed_hosts
+            .iter()
+            .any(|allowed| split_host_port(allowed).0.eq_ignore_ascii_case(host_name))
+    }
+
+    fn origin_matches(&self, origin: &str) -> bool {
+        if self
+            .allowed_origins
+            .iter()
+            .any(|allowed| allowed == &origin.to_ascii_lowercase())
+        {
+            return true;
+        }
+        let Some(rest) = origin
+            .strip_prefix("http://")
+            .or_else(|| origin.strip_prefix("https://"))
+        else {
+            // `Origin: null` (sandboxed iframe, file://) never comes from this origin.
+            return false;
+        };
+        rest.to_ascii_lowercase() == self.bound
+            || self.allowed_hosts.iter().any(|host| host == rest)
+    }
+}
+
+/// Split `host:port` into its host name and optional port.
+///
+/// Bracketed IPv6 keeps its colons, so `[::1]:8765` splits into `("::1", Some("8765"))`
+/// and `[::1]` into `("::1", None)`. A non-IPv6 value without a port returns `None` for
+/// the port rather than guessing.
+fn split_host_port(host: &str) -> (&str, Option<&str>) {
+    if let Some(rest) = host.strip_prefix('[') {
+        if let Some((name, after)) = rest.split_once(']') {
+            return (
+                name,
+                after.strip_prefix(':').filter(|port| !port.is_empty()),
+            );
+        }
+        return (host, None);
+    }
+    match host.rsplit_once(':') {
+        Some((name, port)) if !name.contains(':') && !port.is_empty() => (name, Some(port)),
+        _ => (host, None),
+    }
+}
+
+/// Reject a request the [`HostGuard`] refuses.
+///
+/// The response body is deliberately terse: a probing page learns only that it was
+/// refused, not which value would have been accepted.
+async fn enforce_host_guard(guard: HostGuard, request: Request, next: Next) -> Response {
+    if guard.permits(request.headers()) {
+        return next.run(request).await;
+    }
+    (
+        StatusCode::FORBIDDEN,
+        "Forbidden: foreign Host or Origin header (DNS-rebinding protection)",
+    )
+        .into_response()
 }
 
 /// Validate and normalize the mount path.
@@ -506,6 +936,83 @@ mod tests {
             "arguments": { "title": "x", "content": "y" },
         });
         assert!(server.dispatch_tool(&params, None).await.is_err());
+    }
+
+    /// A `HeaderMap` carrying the headers a browser would send.
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.insert(
+                axum::http::HeaderName::from_bytes(name.as_bytes()).expect("header name"),
+                value.parse().expect("header value"),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn host_guard_accepts_the_bound_loopback_address() {
+        let guard = HostGuard::new("127.0.0.1:8765");
+        assert!(guard.permits(&headers(&[("host", "127.0.0.1:8765")])));
+        // A browser posting from a page served by the same origin.
+        assert!(guard.permits(&headers(&[
+            ("host", "127.0.0.1:8765"),
+            ("origin", "http://127.0.0.1:8765"),
+        ])));
+        // No `Host` at all: an HTTP/1.0 client, not the rebinding attack.
+        assert!(guard.permits(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn host_guard_refuses_a_foreign_host() {
+        let guard = HostGuard::new("127.0.0.1:8765");
+        // The attack: a page on evil.example resolves to 127.0.0.1 and the browser
+        // sends its own hostname in `Host`.
+        assert!(!guard.permits(&headers(&[("host", "evil.example")])));
+        assert!(!guard.permits(&headers(&[("host", "evil.example:8765")])));
+    }
+
+    #[test]
+    fn host_guard_refuses_a_foreign_origin_even_with_a_matching_host() {
+        let guard = HostGuard::new("127.0.0.1:8765");
+        assert!(!guard.permits(&headers(&[
+            ("host", "127.0.0.1:8765"),
+            ("origin", "http://evil.example"),
+        ])));
+        // A sandboxed iframe's opaque origin never comes from this listener.
+        assert!(!guard.permits(&headers(&[("host", "127.0.0.1:8765"), ("origin", "null"),])));
+    }
+
+    #[test]
+    fn host_guard_allowlist_widens_the_accepted_values() {
+        let guard = HostGuard::new("127.0.0.1:8765")
+            .with_allowed_hosts(vec!["memory.internal".to_owned()])
+            .with_allowed_origins(vec!["https://memory.internal".to_owned()]);
+        assert!(guard.permits(&headers(&[
+            ("host", "memory.internal"),
+            ("origin", "https://memory.internal"),
+        ])));
+        // The bound address keeps working alongside the allowlist.
+        assert!(guard.permits(&headers(&[("host", "127.0.0.1:8765")])));
+        assert!(!guard.permits(&headers(&[("host", "other.internal")])));
+    }
+
+    #[test]
+    fn host_guard_accepts_a_portless_host_for_the_bound_address() {
+        // Browsers omit the port on the default port; the host part still names the
+        // listener this guard was built from.
+        assert!(HostGuard::new("127.0.0.1:80").permits(&headers(&[("host", "127.0.0.1")])));
+        assert!(HostGuard::new("[::1]:80").permits(&headers(&[("host", "[::1]")])));
+        // A different explicit port is a different listener.
+        assert!(!HostGuard::new("127.0.0.1:80").permits(&headers(&[("host", "127.0.0.1:81")])));
+    }
+
+    #[test]
+    fn host_guard_accepts_a_portless_spelling_of_an_allowed_host() {
+        let guard = HostGuard::new("127.0.0.1:8765")
+            .with_allowed_hosts(vec!["proxy.example.com:443".to_owned()]);
+        assert!(guard.permits(&headers(&[("host", "proxy.example.com")])));
+        assert!(!guard.permits(&headers(&[("host", "evil.example.com")])));
     }
 
     #[test]

@@ -88,10 +88,20 @@ pub fn load_indexed_document(
         return Ok(LoadOutcome::Missing);
     };
     let document = parse_document(relative_path, &content)?;
-    if document.frontmatter_error {
-        return Ok(LoadOutcome::MalformedFrontmatter);
-    }
-    let permalink = policy.for_document(&document, relative_path);
+    // Upstream 0.24.0 (#1451): a leading `---` block that is not a YAML mapping (a
+    // letterhead between horizontal rules) is indexed as plain markdown. The parser
+    // already treats such a block as body; the indexer used to drop the file entirely,
+    // which made a vault of letterheads look empty while readiness reported idle.
+    //
+    // The guard that stands: the file is never rewritten. `frontmatter_error` still
+    // records the condition, and the write path refuses to add a permalink to it.
+    let permalink = if document.frontmatter_error {
+        // No generated permalink: writing one would mean editing the malformed block,
+        // which the guard refuses. An empty permalink is how the store records "none".
+        String::new()
+    } else {
+        policy.for_document(&document, relative_path)
+    };
     let timestamps = DocumentTimestamps::for_document(&document, file_times.0, file_times.1);
     Ok(LoadOutcome::Loaded(Box::new(IndexedDocument {
         relative_path: relative_path.to_owned(),
@@ -141,6 +151,34 @@ fn metadata_to_instant(time: std::io::Result<SystemTime>) -> timeframe::Instant 
 }
 
 /// Collect every markdown file under `root` (sorted, dot-directories skipped).
+/// Every markdown file in `root`, honouring the vault's ignore rules.
+///
+/// Upstream 0.24.0 (#1254): `bm prune` compares this set against the index to find entries
+/// the current `.bmignore` or `.gitignore` now excludes. Indexing does not do that on its
+/// own, because an upgrade that changed the ignore defaults would otherwise drop notes.
+pub fn markdown_files_honouring_ignore(root: &Path) -> Vec<(String, PathBuf)> {
+    let rules = crate::indexing::watcher::IgnoreRules::load(root, &[]);
+    markdown_files(root)
+        .into_iter()
+        .filter(|(relative, _)| !rules.should_ignore(relative))
+        .collect()
+}
+
+/// Whether a file name is an editor's scratch copy rather than a note.
+///
+/// Upstream 0.24.0 (#1537) names Emacs autosave files (`#note.md#`) specifically; the same
+/// rule covers its lock files (`.#note.md`) and Vim's swap files, because indexing an
+/// editor's scratch state makes a vault look like it has notes it does not have.
+fn is_editor_scratch(file_name: &str) -> bool {
+    (file_name.starts_with('#') && file_name.ends_with('#'))
+        || file_name.starts_with(".#")
+        || (file_name.starts_with('.') && file_name.ends_with(".swp"))
+}
+
+/// Every markdown file in `root` as `(project-relative path, absolute path)`.
+///
+/// This is the raw walk, without the ignore rules: indexing has its own entry point and
+/// `prune` uses [`markdown_files_honouring_ignore`] to compare the vault against the index.
 pub fn markdown_files(root: &Path) -> Vec<(String, PathBuf)> {
     let mut files: Vec<(String, PathBuf)> = WalkDir::new(root)
         // The reference walk uses `Path::is_dir`, so it descends into symlinked
@@ -156,7 +194,12 @@ pub fn markdown_files(root: &Path) -> Vec<(String, PathBuf)> {
         })
         .filter_map(|entry| entry.ok())
         .filter(|entry| {
-            entry.file_type().is_file() && entry.path().extension().is_some_and(|ext| ext == "md")
+            entry.file_type().is_file()
+                && entry.path().extension().is_some_and(|ext| ext == "md")
+                // Upstream 0.24.0 (#1537): an Emacs autosave file is `#note.md#`, which has
+                // no `md` extension once the trailing hash is considered — but Emacs also
+                // writes `.#note.md`, which does. Both are editor scratch state, not notes.
+                && !is_editor_scratch(&entry.file_name().to_string_lossy())
         })
         .map(|entry| {
             let path = entry.path();

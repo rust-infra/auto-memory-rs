@@ -7,13 +7,13 @@
 //! nudge. A malformed source **fails closed** (capture disabled) rather than
 //! mixing a later route with incomplete earlier settings.
 //!
-//! Harnesses the reference product also serves (Codex, Pi, Claude) keep the
-//! reference's own file names — its hook reads the same files, so the name is a
-//! shared contract. Tact and DeepSeek are this port's additions: nothing outside
-//! this repository reads `.tact/` or `.dsh/`, so each gets its own mapping file
-//! (`auto-memory.json`, an `autoMemory` block) instead of masquerading as another
-//! product's. The three mapping files never overlap, which is what keeps one
-//! host's settings from steering another host's session.
+//! Harnesses the reference product also serves (Codex, Pi) use this port's own
+//! mapping files and `autoMemory` block; nothing outside this repository reads
+//! them, so the names are ours rather than upstream's. Claude Code keeps its own
+//! `settings.json` file but also uses the `autoMemory` block. Tact and DeepSeek
+//! each use their own directory and `autoMemory` block. The mapping sources never
+//! overlap, which is what keeps one host's settings from steering another host's
+//! session.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -22,7 +22,7 @@ use serde_json::Value;
 
 use super::profiles::{Harness, HarnessProfile};
 
-/// The resolved Basic Memory mapping for one harness evaluation.
+/// The resolved Auto Memory mapping for one harness evaluation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     /// `primaryProject` — the project permalink checkpoints and recall target.
@@ -99,13 +99,13 @@ pub fn load_harness_settings(harness: Harness, directory: &Path) -> (Settings, b
 // --- Codex and Tact: the `<dir>/<mapping file>` layout ---
 
 fn load_codex_settings(directory: &Path, home: Option<&Path>) -> (Settings, bool) {
-    // `.codex/basic-memory.json` is the *reference product's* file — its own
-    // hook reads the same path — so the name stays upstream's.
+    // Auto Memory's Codex package uses its own mapping file and block key, so a
+    // reference Basic Memory mapping cannot silently steer this port's session.
     load_agent_dir_settings(
         Harness::Codex.profile(),
         ".codex",
-        "basic-memory.json",
-        "basicMemory",
+        "auto-memory.json",
+        "autoMemory",
         directory,
         home,
         false,
@@ -113,14 +113,12 @@ fn load_codex_settings(directory: &Path, home: Option<&Path>) -> (Settings, bool
 }
 
 /// Tact keeps its configuration in `.tact/` (the same directory as `tact.db`
-/// and `hooks.json`), and the file is `auto-memory.json`, **not** the upstream
-/// `basic-memory.json`.
+/// and `hooks.json`), and the file is `auto-memory.json`, matching Codex's
+/// package but under its own directory.
 ///
 /// Tact is this port's own harness: the reference product never reads anything
 /// under `.tact/` (grep `.tact` across the 0.23.2 install: no hits), so nothing
-/// outside this repository has to agree with the name. Reusing the upstream
-/// filename there would imply a shared contract that does not exist — and made
-/// an auto-memory setting look like Basic Memory's.
+/// outside this repository has to agree with the name.
 fn load_tact_settings(directory: &Path, home: Option<&Path>) -> (Settings, bool) {
     load_agent_dir_settings(
         Harness::Tact.profile(),
@@ -178,10 +176,10 @@ fn load_deepseek_settings_at(
 /// Load settings from a `<dir>/<file_name>` pair: a user-level file under
 /// `home` and the nearest ancestor's project file.
 ///
-/// Codex (`.codex/basic-memory.json`), Tact (`.tact/auto-memory.json`) and
-/// DeepSeek (`.dsh/auto-memory.json`) share this layout, so they share the
-/// loader — only the directory, the file name, the block key and the profile's
-/// defaults differ.
+/// Codex (`.codex/auto-memory.json`), Claude Code (`.claude/settings.json`),
+/// Tact (`.tact/auto-memory.json`), and DeepSeek (`.dsh/auto-memory.json`) share
+/// the user/project precedence layout, but use host-specific block keys and file
+/// shapes. The loaders remain separate where those shapes differ.
 fn load_agent_dir_settings(
     profile: &HarnessProfile,
     dir_name: &str,
@@ -243,11 +241,10 @@ fn load_agent_dir_settings(
 /// Reads the harness's block key when present, else the whole document; a
 /// non-object block is malformed and disables recall.
 ///
-/// The key is per-harness (`basicMemory` for Codex, `autoMemory` for Tact and
-/// DeepSeek) so a file never has to carry another product's vocabulary. A block
-/// written under the wrong key is not an error: it reads as an unknown setting,
-/// which lands on the same "configured, but no project pinned" path as any other
-/// typo.
+/// The key is per-harness (`autoMemory` for every harness in this port) so a file
+/// never has to carry another product's vocabulary. A block written under the
+/// wrong key is not an error: it reads as an unknown setting, which lands on the
+/// same "configured, but no project pinned" path as any other typo.
 fn settings_block<'a>(
     data: &'a serde_json::Map<String, Value>,
     key: &str,
@@ -330,11 +327,11 @@ fn load_claude_settings(
 }
 
 enum ClaudeBlock {
-    /// File missing, or present without a `basicMemory` key.
+    /// File missing, or present without an `autoMemory` key.
     Absent,
-    /// File present but unreadable, or `basicMemory` is not an object.
+    /// File present but unreadable, or `autoMemory` is not an object.
     Malformed,
-    /// A usable `basicMemory` object.
+    /// A usable `autoMemory` object.
     Block(serde_json::Map<String, Value>),
 }
 
@@ -342,7 +339,7 @@ fn read_claude_block(path: &Path) -> ClaudeBlock {
     match read_json_object(path) {
         None => ClaudeBlock::Absent,
         Some(None) => ClaudeBlock::Malformed,
-        Some(Some(data)) => match data.get("basicMemory") {
+        Some(Some(data)) => match data.get("autoMemory") {
             None => ClaudeBlock::Absent,
             Some(Value::Object(block)) => ClaudeBlock::Block(block.clone()),
             Some(_) => ClaudeBlock::Malformed,
@@ -368,9 +365,9 @@ fn load_pi_settings(directory: &Path) -> (Settings, bool) {
     settings.recall_timeframe = profile.default_recall_timeframe.to_owned();
 
     let project = project_dir(directory, |dir| {
-        dir.join(".pi").join("basic-memory.json").is_file()
+        dir.join(".pi").join("auto-memory.json").is_file()
     });
-    let path = project.join(".pi").join("basic-memory.json");
+    let path = project.join(".pi").join("auto-memory.json");
     let Some(data) = read_json_object(&path) else {
         return (settings, false);
     };
@@ -401,7 +398,7 @@ fn load_pi_settings(directory: &Path) -> (Settings, bool) {
 
 // --- Shared ---
 
-/// Apply one `basicMemory` block over the current settings. Unknown keys are
+/// Apply one `autoMemory` block over the current settings. Unknown keys are
 /// ignored; a key of the wrong type leaves the default in place.
 fn apply_block(settings: &mut Settings, block: &serde_json::Map<String, Value>) {
     if let Some(value) = block.get("primaryProject").and_then(Value::as_str)
@@ -514,12 +511,12 @@ mod tests {
         let home = tempfile::tempdir().expect("home");
         let project = tempfile::tempdir().expect("project");
         write(
-            &home.path().join(".codex/basic-memory.json"),
-            r#"{"primaryProject": "user", "checkpointOnCompact": false}"#,
+            &home.path().join(".codex/auto-memory.json"),
+            r#"{"autoMemory": {"primaryProject": "user", "checkpointOnCompact": false}}"#,
         );
         write(
-            &project.path().join(".codex/basic-memory.json"),
-            r#"{"primaryProject": "project"}"#,
+            &project.path().join(".codex/auto-memory.json"),
+            r#"{"autoMemory": {"primaryProject": "project"}}"#,
         );
         let (settings, found) = load_codex_settings(project.path(), Some(home.path()));
         assert!(found);
@@ -533,7 +530,7 @@ mod tests {
         let home = tempfile::tempdir().expect("home");
         let project = tempfile::tempdir().expect("project");
         write(
-            &project.path().join(".codex/basic-memory.json"),
+            &project.path().join(".codex/auto-memory.json"),
             "{ not json",
         );
         let (settings, found) = load_codex_settings(project.path(), Some(home.path()));
@@ -575,31 +572,31 @@ mod tests {
         assert!(!settings.checkpoint_on_compact);
     }
 
-    /// Tact's file is `auto-memory.json`; the upstream `basic-memory.json` is a
-    /// different file that this harness must not pick up, or a Basic Memory
-    /// mapping would silently steer an auto-memory session.
+    /// Tact's file is `auto-memory.json`; a differently named mapping file in
+    /// `.tact/` must not be picked up, or a foreign mapping could silently steer
+    /// an auto-memory session.
     #[test]
-    fn tact_ignores_the_upstream_mapping_file() {
+    fn tact_ignores_a_foreign_mapping_file() {
         let home = tempfile::tempdir().expect("home");
         let project = tempfile::tempdir().expect("project");
         write(
-            &project.path().join(".tact/basic-memory.json"),
-            r#"{"basicMemory": {"primaryProject": "basic-memory-project"}}"#,
+            &project.path().join(".tact/foreign-memory.json"),
+            r#"{"autoMemory": {"primaryProject": "foreign-project"}}"#,
         );
         let (settings, found) = load_tact_settings(project.path(), Some(home.path()));
         assert!(!found);
         assert_eq!(settings.primary_project, None);
     }
 
-    /// The block key is per-harness too: `basicMemory` inside auto-memory's own
-    /// file is an unknown setting, not a fallback spelling.
+    /// The block key is per-harness too: an unrelated block inside auto-memory's
+    /// own file is an unknown setting, not a fallback spelling.
     #[test]
-    fn tact_does_not_read_the_basic_memory_block_key() {
+    fn tact_does_not_read_a_foreign_block_key() {
         let home = tempfile::tempdir().expect("home");
         let project = tempfile::tempdir().expect("project");
         write(
             &project.path().join(".tact/auto-memory.json"),
-            r#"{"basicMemory": {"primaryProject": "wrong-key"}}"#,
+            r#"{"foreignMemory": {"primaryProject": "wrong-key"}}"#,
         );
         let (settings, found) = load_tact_settings(project.path(), Some(home.path()));
         assert!(found);
@@ -631,12 +628,12 @@ mod tests {
     }
 
     #[test]
-    fn claude_reads_basic_memory_block_and_ignores_missing_it() {
+    fn claude_reads_auto_memory_block_and_ignores_missing_it() {
         let home = tempfile::tempdir().expect("home");
         let project = tempfile::tempdir().expect("project");
         write(
             &project.path().join(".claude/settings.json"),
-            r#"{"basicMemory": {"primaryProject": "demo", "recallTimeframe": "3d"}}"#,
+            r#"{"autoMemory": {"primaryProject": "demo", "recallTimeframe": "3d"}}"#,
         );
         let user_dir = home.path().join(".claude");
         let (settings, found) = load_claude_settings(project.path(), Some(home.path()), &user_dir);
@@ -645,7 +642,7 @@ mod tests {
         assert_eq!(settings.capture_folder, "sessions");
         assert_eq!(settings.recall_timeframe, "3d");
 
-        // A settings file without a basicMemory block is "absent", not malformed.
+        // A settings file without an autoMemory block is "absent", not malformed.
         let other = tempfile::tempdir().expect("other");
         write(
             &other.path().join(".claude/settings.json"),
@@ -709,8 +706,8 @@ mod tests {
         let home = tempfile::tempdir().expect("home");
         let project = tempfile::tempdir().expect("project");
         write(
-            &project.path().join(".codex/basic-memory.json"),
-            r#"{"basicMemory": {"primaryProject": "codex-project"}}"#,
+            &project.path().join(".codex/auto-memory.json"),
+            r#"{"autoMemory": {"primaryProject": "codex-project"}}"#,
         );
         write(
             &project.path().join(".tact/auto-memory.json"),

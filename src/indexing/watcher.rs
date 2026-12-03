@@ -11,7 +11,11 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use notify::{Event, EventKind, RecursiveMode, Watcher, event::ModifyKind};
+use notify::Event;
+use notify::EventKind;
+use notify::RecursiveMode;
+use notify::Watcher;
+use notify::event::ModifyKind;
 use serde::Serialize;
 
 use crate::error::Result;
@@ -107,11 +111,24 @@ impl Default for IgnoreRules {
 }
 
 impl IgnoreRules {
-    /// Reference defaults plus any `.bmignore` entries and extra patterns.
+    /// Reference defaults plus the global `.bmignore`, the project `.gitignore`, the
+    /// vault's legacy `.bmignore`, and any extra patterns.
+    ///
+    /// Reference `load_gitignore_patterns` combines `<data dir>/.bmignore` with
+    /// `<vault>/.gitignore`; the vault `.bmignore` is kept as a compatibility fallback
+    /// for existing Auto Memory vaults.
     pub fn load(root: &Path, extra_patterns: &[String]) -> Self {
         let mut rules = Self::default();
         rules.patterns.extend(extra_patterns.iter().cloned());
-        rules.patterns.extend(read_bmignore(root));
+        if let Some(path) = global_bmignore_path() {
+            rules.patterns.extend(read_ignore_file(&path));
+        }
+        rules
+            .patterns
+            .extend(read_ignore_file(&root.join(".gitignore")));
+        rules
+            .patterns
+            .extend(read_ignore_file(&root.join(".bmignore")));
         rules
     }
 
@@ -119,6 +136,11 @@ impl IgnoreRules {
     ///
     /// Mirrors `should_ignore_path`: directory patterns match any path part, glob
     /// patterns match each part and the full relative path.
+    ///
+    /// Comment lines are removed by the `.bmignore` reader, not here. That ordering is what
+    /// makes an escaped hash distinguishable from a comment (upstream 0.24.0 #1539): once
+    /// `\#*#` has been unescaped to `#*#`, re-checking the leading `#` at match time would
+    /// archive the very pattern the escape was there to keep.
     pub fn should_ignore(&self, relative: &str) -> bool {
         if relative.is_empty() {
             return false;
@@ -129,7 +151,7 @@ impl IgnoreRules {
             .collect();
         for pattern in &self.patterns {
             let pattern = pattern.trim();
-            if pattern.is_empty() || pattern.starts_with('#') {
+            if pattern.is_empty() {
                 continue;
             }
             let pattern = pattern.strip_prefix('/').unwrap_or(pattern);
@@ -150,16 +172,44 @@ impl IgnoreRules {
     }
 }
 
-/// Read `.bmignore` patterns from the vault root (one pattern per line).
-fn read_bmignore(root: &Path) -> Vec<String> {
-    let Ok(contents) = std::fs::read_to_string(root.join(".bmignore")) else {
+/// Read ignore patterns from one file (`.bmignore` / `.gitignore`).
+fn read_ignore_file(path: &Path) -> Vec<String> {
+    let Ok(contents) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
     contents
         .lines()
-        .map(|line| line.trim().to_owned())
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::trim_end)
+        .filter_map(|line| {
+            // Upstream 0.24.0 (#1539): an escaped hash (`\#*#`) means a literal `#`, so it
+            // is a pattern rather than a comment. Unescaping happens before the comment
+            // check, which is what makes the two spellings distinguishable.
+            let pattern = if let Some(rest) = line.strip_prefix("\\#") {
+                format!("#{rest}")
+            } else if line.trim_start().starts_with('#') {
+                // A bare `#` at the start is a comment.
+                return None;
+            } else {
+                line.to_owned()
+            };
+            let pattern = pattern.trim().to_owned();
+            (!pattern.is_empty()).then_some(pattern)
+        })
         .collect()
+}
+
+/// The optional user-global ignore file, beside the user config.
+///
+/// `AUTO_MEMORY_CONFIG_DIR` names the Auto Memory directory directly (the local
+/// equivalent of the reference's data dir); otherwise it is the directory holding
+/// `config.json`.
+fn global_bmignore_path() -> Option<PathBuf> {
+    if let Some(directory) = std::env::var_os("AUTO_MEMORY_CONFIG_DIR") {
+        return Some(PathBuf::from(directory).join(".bmignore"));
+    }
+    crate::config::user_config_path()
+        .parent()
+        .map(|directory| directory.join(".bmignore"))
 }
 
 /// Shell-style glob match (`*`, `?`, `[...]`) over one string.
@@ -346,7 +396,13 @@ impl<'a> VaultWatcher<'a> {
             .iter()
             .filter(|event| event.kind != ChangeKind::Removed)
         {
-            if missing.contains(&event.path) || !self.root.join(&event.path).exists() {
+            if missing.contains(&event.path) {
+                continue;
+            }
+            // A directory (or any non-file) whose name ends in `.md` is not a note. Reading
+            // it would fail the whole batch and stop the watch loop, so skip it.
+            if !self.root.join(&event.path).is_file() {
+                report.skipped += 1;
                 continue;
             }
             let checksum = self.service.file_checksum(&event.path)?;
@@ -368,10 +424,22 @@ impl<'a> VaultWatcher<'a> {
         }
 
         for path in missing {
+            // A spurious remove event for a file that still exists must not drop the
+            // entity from the index; reference cleanup rechecks the object before
+            // deleting it.
+            if self.root.join(&path).exists() {
+                continue;
+            }
             if self.service.entity_checksum(&path).await?.is_some() {
                 self.service.remove_file(&path).await?;
                 report.removed += 1;
             }
+        }
+        if report.removed > 0 {
+            // The relation table's `ON DELETE SET NULL` leaves inbound links unresolved,
+            // but their FTS rows are denormalized. Rebuild them once for the batch so
+            // search stops naming a note that no longer exists.
+            self.service.refresh_relation_search_rows().await?;
         }
         Ok(report)
     }
@@ -650,6 +718,18 @@ mod tests {
         assert!(rules.should_ignore("drafts/idea.md"));
         assert!(rules.should_ignore("notes/old.bak"));
         assert!(!rules.should_ignore("notes/new.md"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gitignore_patterns_are_loaded_from_the_vault() {
+        let dir = std::env::temp_dir().join(format!("am-gitignore-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(dir.join(".gitignore"), "generated/\n*.generated.md\n").expect("write");
+        let rules = IgnoreRules::load(&dir, &[]);
+        assert!(rules.should_ignore("generated/out.md"));
+        assert!(rules.should_ignore("notes/report.generated.md"));
+        assert!(!rules.should_ignore("notes/kept.md"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

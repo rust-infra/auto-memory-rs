@@ -1,7 +1,7 @@
 # auto-memory-dsh — DeepSeek Harness bundle
 
 A DSH **bundle** (npm package) that wires a local `auto-memory-rs` index into
-DeepSeek Harness: the six `am-*` skills plus the `auto-memory mcp` server.
+DeepSeek Harness: the eight `am-*` skills plus the `auto-memory mcp` server.
 
 This is a different distribution channel from `plugins/deepseek/`, which targets
 Codex/Tact-style command hooks. DSH has no command-hook host, so a bundle is the
@@ -86,7 +86,7 @@ auto-memory project add "My Vault" ~/vault --default
 `auto-memory config set index <path>` only if your index lives elsewhere.
 
 Then fully quit and reopen the app (the bundle list is read at startup; a page
-refresh is not enough). Tools appear as `mcp__memory__*` and the six `am-*`
+refresh is not enough). Tools appear as `mcp__memory__*` and the eight `am-*`
 skills load from the package.
 
 **`default_project` is a permalink, and you probably do not know yours yet.**

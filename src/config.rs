@@ -9,6 +9,7 @@
 //! precedence chains; this module owns loading the file and resolving them, so
 //! the CLI and the hook cannot drift apart on "which index".
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -31,6 +32,19 @@ pub struct Config {
     pub index_changes: bool,
     /// Rewrite permalinks when a file moves (reference default: `false`).
     pub update_permalinks_on_move: bool,
+    /// Format generated filenames as kebab-case (reference default: `false`).
+    pub kebab_filenames: bool,
+    /// Default for `write_note`'s `overwrite` argument (reference default: `false`).
+    pub write_note_overwrite_default: bool,
+    /// Advertise the POSIX read tools (reference default: `true`).
+    pub enable_posix_tools: bool,
+    /// Run the configured formatter after a note write (reference default: `false`).
+    pub format_on_save: bool,
+    /// Default `search_type` for `search_notes` (reference `default_search_type`).
+    ///
+    /// When unset, the MCP server chooses `hybrid` if an embedding runtime is
+    /// attached and `text` otherwise; a boolean query always stays text.
+    pub default_search_type: Option<String>,
     /// Index to open when `--index` is not passed and `AUTO_MEMORY_INDEX` is unset.
     ///
     /// A leading `~` is expanded against `$HOME` when the value is used, not when
@@ -44,6 +58,10 @@ pub struct Config {
     /// files are the ones that use camelCase (`primaryProject`), because they follow
     /// their host's conventions.
     pub default_project: Option<String>,
+    /// External formatter command; `{file}` is replaced with the path.
+    pub formatter_command: Option<String>,
+    /// Per-extension formatter commands, keyed by extension without the dot.
+    pub formatters: BTreeMap<String, String>,
 }
 
 impl Default for Config {
@@ -55,8 +73,15 @@ impl Default for Config {
             disable_permalinks: false,
             index_changes: true,
             update_permalinks_on_move: false,
+            kebab_filenames: false,
+            write_note_overwrite_default: false,
+            enable_posix_tools: true,
+            format_on_save: false,
+            default_search_type: None,
             index: None,
             default_project: None,
+            formatter_command: None,
+            formatters: BTreeMap::new(),
         }
     }
 }
@@ -89,6 +114,63 @@ impl Config {
         }
         if let Some(project) = &self.default_project {
             object.insert("default_project".to_owned(), Value::String(project.clone()));
+        }
+        if let Some(search_type) = &self.default_search_type {
+            object.insert(
+                "default_search_type".to_owned(),
+                Value::String(search_type.clone()),
+            );
+        }
+        // Behavior keys are written only when they differ from the reference default, so
+        // a fresh config stays a two-line file and today's defaults are not frozen into
+        // it. `disable_permalinks` is a stale reference key and is intentionally absent.
+        let behaviors = [
+            (
+                "permalinks_include_project",
+                self.permalinks_include_project,
+                true,
+            ),
+            (
+                "ensure_frontmatter_on_sync",
+                self.ensure_frontmatter_on_sync,
+                true,
+            ),
+            ("index_changes", self.index_changes, true),
+            (
+                "update_permalinks_on_move",
+                self.update_permalinks_on_move,
+                false,
+            ),
+            ("kebab_filenames", self.kebab_filenames, false),
+            (
+                "write_note_overwrite_default",
+                self.write_note_overwrite_default,
+                false,
+            ),
+            ("enable_posix_tools", self.enable_posix_tools, true),
+            ("format_on_save", self.format_on_save, false),
+        ];
+        for (key, value, default) in behaviors {
+            if value != default {
+                object.insert(key.to_owned(), Value::Bool(value));
+            }
+        }
+        if let Some(command) = &self.formatter_command {
+            object.insert(
+                "formatter_command".to_owned(),
+                Value::String(command.clone()),
+            );
+        }
+        if !self.formatters.is_empty() {
+            object.insert(
+                "formatters".to_owned(),
+                Value::Object(
+                    self.formatters
+                        .iter()
+                        .map(|(key, value)| (key.clone(), Value::String(value.clone())))
+                        .collect(),
+                ),
+            );
         }
         Ok(format!(
             "{}\n",
@@ -377,7 +459,7 @@ mod tests {
     #[test]
     fn unknown_reference_keys_are_ignored_and_new_keys_parse() {
         let config = Config::from_json_str(
-            r#"{"basicMemory": true, "index": "~/x/memory.db", "default_project": "oracle"}"#,
+            r#"{"autoMemory": true, "index": "~/x/memory.db", "default_project": "oracle"}"#,
         )
         .expect("parse");
         assert_eq!(config.index, Some(PathBuf::from("~/x/memory.db")));

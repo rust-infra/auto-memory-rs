@@ -1511,7 +1511,7 @@ links_to&lt;/div&gt;&lt;/div&gt;&lt;/div&gt;
     { label: &#x27;切块&#x27;, detail: &#x27;&lt;strong&gt;3 行切成 4 块&lt;/strong&gt;：列表项是天然边界，所以 entity 那段在 &lt;code&gt;- [note]&lt;/code&gt; 前裂成两块。&#x27; },
     { label: &#x27;编号 + 指纹&#x27;, detail: &#x27;&lt;strong&gt;每块拿到门牌号和指纹&lt;/strong&gt;：&lt;code&gt;chunk_key = 类型:id:序号&lt;/code&gt;，&lt;code&gt;source_hash = SHA-256(块文本)&lt;/code&gt;——下一趟靠它决定要不要重算。&#x27; },
     { label: &#x27;384 维&#x27;, detail: &#x27;&lt;strong&gt;每块变成一串 384 个小数&lt;/strong&gt;（bge-small-en-v1.5 的真实输出，这里只显示前 6 位）。&#x27; },
-    { label: &#x27;拍成字节&#x27;, detail: &#x27;&lt;strong&gt;每块 1536 字节 BLOB 落库&lt;/strong&gt;：384 × 4 字节。这篇 4 行的短笔记，最终是 4 串数字、6144 字节。&#x27; }
+    { label: &#x27;写入 vec0&#x27;, detail: &#x27;&lt;strong&gt;每块 1536 字节写入 vec0&lt;/strong&gt;：384 × 4 字节，由 sqlite-vec 解释成向量。这篇 4 行的短笔记，最终是 4 个向量、6144 字节。&#x27; }
   ];
 
   var label = document.getElementById(&#x27;vp-step-label&#x27;);

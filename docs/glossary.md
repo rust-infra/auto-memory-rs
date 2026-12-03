@@ -157,7 +157,7 @@ flowchart LR
 
 **定义**：frontmatter 的 `type`，默认 `note`。
 
-**注意**：入库时**原样保存**，不做改写；比较时才经 `normalize_note_type` 归一化成 snake_case——所以 `BasicMemory`、`memory service`、`memory-service` 是同一个逻辑类型。
+**注意**：入库时**原样保存**，不做改写；比较时才经 `normalize_note_type` 归一化成 snake_case——所以 `AutoMemory`、`auto memory`、`auto-memory` 是同一个逻辑类型。
 
 **代码**：`src/domain/note_type.rs`
 

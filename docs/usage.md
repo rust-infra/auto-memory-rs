@@ -1,6 +1,8 @@
 # Using `auto-memory-rs`
 
-Local-first Rust knowledge base, behavior-compatible with the reference 0.23.2 release. There is
+Local-first Rust knowledge base, behavior-compatible with the reference implementation's 0.24.1
+local-first surface. The 0.23.2 golden corpus is kept as an independent oracle; what 0.24 changed
+is recorded in [alignment-0.24.md](alignment-0.24.md). There is
 no Web UI and no cloud sync: **Obsidian is the management interface**, the vault of markdown files
 is the only durable state, and everything else (the SQLite index, the embeddings) is derived.
 
@@ -80,6 +82,9 @@ up in Obsidian:
 ```bash
 auto-memory project add oracle ~/vault --index ~/.local/share/auto-memory/memory.db
 auto-memory project list           --index ~/.local/share/auto-memory/memory.db
+auto-memory project ls --name oracle --index ~/.local/share/auto-memory/memory.db
+auto-memory project info oracle --json --index ~/.local/share/auto-memory/memory.db
+auto-memory project move oracle ~/new-vault --index ~/.local/share/auto-memory/memory.db
 auto-memory project remove oracle  --index ~/.local/share/auto-memory/memory.db
 ```
 
@@ -88,6 +93,12 @@ auto-memory project remove oracle  --index ~/.local/share/auto-memory/memory.db
 prefix from the display name. `project remove` deletes the project's derived rows and leaves the
 markdown alone — the vault is the source of truth, and a lifecycle command should never delete
 your notes.
+
+`project ls --name <name> [path]` recursively lists the project's files with sizes and refuses a
+path that escapes the vault. `project info <name> [--json]` reports entities, observations,
+relations, unresolved relations and isolated entities; `--json` carries the same values under
+`statistics`. `project move <name> <new-path>` updates the configured path only — it does not
+move files, matching the reference.
 
 ### Where `--index` and `--vault` come from
 
@@ -163,6 +174,16 @@ not mean it is installed or enabled. Finding hook definitions does not prove tha
 trusted them. The Auto Memory package declares `SessionStart` for briefing and the
 post-compaction checkpoint prompt, plus `PreCompact` (Codex ignores its stdout).
 
+`claude_mcp` and `claude_hooks` report the same integration for Claude Code. They read
+`enabledPlugins` / `pluginConfigs` from `~/.claude/settings.json` (or
+`$CLAUDE_CONFIG_DIR/settings.json`) and the install records in
+`~/.claude/plugins/installed_plugins.json`, then verify that the cached plugin manifest
+declares an MCP server, that `hooks/hooks.json` defines `SessionStart` and `PreCompact`, and
+that the configured binary and options are usable. Direct MCP entries in `~/.claude.json` or
+a project `.mcp.json`, and direct hooks in `.claude/settings.json` /
+`.claude/settings.local.json`, are detected too. A missing, disabled, or incomplete plugin is
+a warning with an install/update/configure hint; `doctor` never edits Claude configuration.
+
 To install the Codex plugin from this checkout, add the repository marketplace and install the
 plugin from Codex's plugin browser:
 
@@ -178,6 +199,10 @@ Then run `/plugins` in Codex, choose the `auto-memory` marketplace, and install
 [plugins."auto-memory-rs@auto-memory"]
 enabled = true
 ```
+
+Register the MCP server with `--project-dir .` so it follows the nearest
+`.codex/auto-memory.json` from the Codex session cwd, matching the `SessionStart`
+hook. An explicit `--project` still pins the server to one project.
 
 ## 4. Keep it current while Obsidian is open
 
@@ -204,6 +229,7 @@ and a run that silently skipped it would look semantic when it was not.
 ```bash
 auto-memory search --index ~/.local/share/auto-memory/memory.db --project oracle "rust"
 auto-memory context memory://notes/simple --index ~/.local/share/auto-memory/memory.db --project oracle
+auto-memory recent --index ~/.local/share/auto-memory/memory.db --project oracle --timeframe 7d
 auto-memory schema validate person --index ~/.local/share/auto-memory/memory.db --project oracle
 ```
 
@@ -211,6 +237,49 @@ auto-memory schema validate person --index ~/.local/share/auto-memory/memory.db 
 `--entity-type`, `--meta key=value`, `--after-date <window>`, and the vector legs `--vector` /
 `--hybrid` / `--min-similarity`. A `--category` filter without `--entity-type` implicitly scopes
 the search to observation rows, matching the reference.
+
+`recent` is the CLI surface of MCP `recent_activity`: `--timeframe` (default `7d`), repeatable
+`--type entity|relation|observation`, `--depth 1..5`, `--page`, `--page-size 1..100`, and
+`--json` for the five-field rows. Without `--type` it lists entity rows, like the MCP tool.
+
+### 5b. Import conversations and memory logs
+
+```bash
+auto-memory import chatgpt conversations.json --folder conversations --index "$INDEX" --project oracle
+auto-memory import claude conversations conversations.json --folder conversations --index "$INDEX" --project oracle
+auto-memory import claude projects projects.json --base-folder projects --index "$INDEX" --project oracle
+auto-memory import memory-json memory.json --destination-folder people --index "$INDEX" --project oracle
+```
+
+`chatgpt` and `claude` write one `type: conversation` note per conversation as
+`YYYYMMDD-<title>.md`, preserving the source timestamps and message roles. `memory-json` reads the
+line-delimited entity/relation log and writes `[destination/]<entityType>/<name>.md`, turning
+observations into `- [Note] ...` lines and relations into `- <type> [[target]]` lines. Imports go
+through `NoteService`, so the new notes are indexed in the same run. `claude projects` writes each
+project below `<base-folder>/<project>/`, with documents in `docs/` and an optional
+`prompt-template.md`.
+
+### 5c. Inspect, format, and call MCP tools
+
+```bash
+auto-memory orphans --index "$INDEX" --project oracle --json
+auto-memory inspect chunks notes/simple.md --index "$INDEX" --project oracle --json
+auto-memory inspect query rust --index "$INDEX" --project oracle --json
+auto-memory tool list
+auto-memory tool call search_notes --arguments '{"query":"rust","output_format":"json"}' \
+    --index "$INDEX" --project oracle --json
+auto-memory config set formatter_command "prettier --write {file}"
+auto-memory config set formatters.md "mdformat {file}"
+auto-memory format --index "$INDEX" --project oracle --dry-run
+```
+
+`orphans` returns entities with no incoming or outgoing relation. `inspect chunks` decomposes one
+note into its entity/observation/relation search rows and stored vector chunks;
+`inspect query` reports the retrieval stage and ranked rows for `text`, `vector`, or `hybrid`
+mode (`--embedding-fixture`/`--model-cache`/`--onnx-runtime` select the semantic runtime).
+`tool call` reaches the complete MCP tool surface with a JSON arguments object, so no wrapper has
+to drift from the server. `format` runs the configured `formatter_command` over `.md`, `.json`,
+and `.canvas` files; `--dry-run` lists them first.
 
 `--after-date` accepts `1d`, `2 weeks ago`, `2026-09-01`, and friends. Search bounds go through the
 reference's `dateparser` semantics, which are **not** the timeframe semantics the `context` and
@@ -264,6 +333,17 @@ specification's Streamable HTTP transport (JSON-RPC `POST`, `Mcp-Session-Id`, SS
 served by the official `rmcp` SDK. `--read-only` hides and refuses the mutating tools on both
 transports. Diagnostics go to stderr either way.
 
+The legacy SSE transport is available for clients that still need it:
+
+```bash
+auto-memory mcp --transport sse --host 127.0.0.1 --port 8765 \
+    --index ~/.local/share/auto-memory/memory.db --project oracle
+```
+
+It serves `GET /sse` (the endpoint event names `/messages/?session_id=…`) and
+`POST /messages/?session_id=…` for JSON-RPC. `--http` is equivalent to
+`--transport streamable-http`; both use the same tool surface and read-only predicate.
+
 The note tools are upsert-shaped, like the reference's: `write_note` fills `type` from
 `note_type` and merges `tags` (content frontmatter still wins), refuses to clobber an existing
 note unless `overwrite=True` (or `directory` escapes the project), and `edit_note` creates the note
@@ -272,13 +352,20 @@ its identifier names when it does not exist. `delete_note(..., is_directory=True
 `output_format` is `text` for all the note tools, so pass `output_format="json"` for the structured
 payload.
 
-Twenty tools are exposed: the note family (`write_note`, `read_note`, `view_note`,
+Twenty-six tools are exposed: the note family (`write_note`, `read_note`, `view_note`,
 `read_content`, `edit_note`, `move_note`, `delete_note`), search (`search_notes`, plus the
 `search`/`fetch` adapters that answer only OpenAI's MCP client), graph (`build_context`),
-navigation (`list_directory`), activity (`recent_activity`), projects
+navigation (`list_directory`), activity (`recent_activity`), the POSIX read set (`cat`,
+`grep`, `ls`, `find`, `tail`, `man`), projects
 (`list_memory_projects`, `create_memory_project`, `delete_project`), the schema tools
-(`schema_validate`, `schema_infer`, `schema_diff`), and `auto_memory_diagnostics`. The server is
-always constrained to one project; use the CLI for project lifecycle and for indexing.
+(`schema_validate`, `schema_infer`, `schema_diff`), and `auto_memory_diagnostics`. A server
+started with `--project` is constrained to that project; without the flag, a call may route to
+another registered project with `project` or `project_id`, and the project lifecycle tools work.
+Use the CLI for indexing.
+
+`--read-only` hides the six mutating tools (`write_note`, `edit_note`, `move_note`,
+`delete_note`, `create_memory_project`, `delete_project`) and refuses them if called, leaving
+20.
 
 Add `--reranker` to rescore the top candidates with a cross-encoder
 (`jinaai/jina-reranker-v1-tiny-en`, loaded from the same model cache) before the page is
@@ -298,13 +385,16 @@ instead of falling back to text. The vector index itself is built by
 
 ## 7. Recovery
 
-There is nothing to recover beyond the markdown: delete the index file (or the whole state
-directory) and rebuild.
+There is nothing to recover beyond the markdown. `reset` clears every derived row while keeping
+the project registry; `--reindex` rebuilds every project from its vault in the same command.
 
 ```bash
-rm ~/.local/share/auto-memory/memory.db
-auto-memory reindex --vault ~/vault --index ~/.local/share/auto-memory/memory.db --project oracle --full --embeddings
+auto-memory reset --yes --index ~/.local/share/auto-memory/memory.db
+auto-memory reset --reindex --yes --index ~/.local/share/auto-memory/memory.db
 ```
+
+Deleting the index file still works; `reset` avoids losing the registered projects and asks for
+confirmation unless `--yes` is passed.
 
 A full rebuild reproduces the same projection the incremental index had, including links whose
 target note has been deleted (they come back as unresolved links, exactly as they read in the
@@ -323,22 +413,28 @@ link-before-target paths; `tests/incremental_golden.rs` pins incremental/full co
   so the index records what is on disk.
 - `read_content` serves image bytes verbatim instead of resizing them through Pillow.
 - Tool results do not carry the reference's `_meta.fastmcp.*` marker.
-- Embeddings are stored as BLOBs and scored in Rust rather than in a `sqlite-vec` `vec0`
-  virtual table. Both do exact KNN, and the vector, hybrid, and reranked results are verified
-  equal to captured reference runs, so this is a storage-format choice (the `vector_index`
-  marker reads `blob` instead of `sqlite-vec`); only the reference's `bm inspect` diagnostic
-  reports it, and that subsystem is not part of this port.
-- The reference CLI's retrieval-inspection diagnostics (`bm inspect query` / `bm inspect
-  chunks`, and the `orphans` report) are not ported: they trace and render internal retrieval
-  stages, which this port's tests cover directly against captured reference output instead.
-  `auto-memory doctor` is **not** that command — it is new, and reports the local environment
-  (index, schema, vault, projects, ONNX Runtime, model cache) rather than retrieval internals.
+- Embeddings use the bundled sqlite-vec `vec0` virtual table, with the same manifest/rowid
+  layout and `MATCH ... k` KNN query as the reference. `vector_index` records `sqlite-vec`;
+  the migration from the older BLOB table copies existing vectors without re-embedding.
+- `inspect chunks`/`inspect query` expose the local retrieval projection with reference-shaped
+  JSON; the freshness detail is the stored fingerprint/readiness view, not the reference's full
+  file-lineage evidence. `orphans` is ported. `auto-memory doctor` remains a different command:
+  it reports the local environment (index, schema, vault, projects, ONNX Runtime, model cache).
 
-- **The reference's CLI verb list is not fully ported.** The compatibility contract covers the MCP
-  tool surface and the observable search/parse/index behavior, not every `bm` subcommand. Not
-  ported: `format`, `import`, `reset`, `config`, `tool`, `man`, `update`. Partial: `project` (no
-  `default`/`move`/`ls`/`info`) and `hook` (no installer/inbox verbs). `mcp` has no `sse`
-  transport. `status` shares the reference's name but prints index counts rather than the
+- **The reference's CLI verb list is covered apart from `update`.** `format` runs an external
+  `formatter_command`/`formatters.<ext>`; `tool` exposes the reference's named wrappers and a
+  generic `tool call` for every MCP tool; `inspect chunks`/`inspect query` expose the local
+  retrieval view. `import` covers
+  `document`, `chatgpt`, `claude conversations`, `claude projects` and `memory-json`; `project`
+  covers the local surface, including `move`, but not the cloud
+  `set-cloud`/`set-local` pair.
+  The `hook` group is ported, but its `install`/`remove` commands wire direct Claude
+  (`~/.claude/settings.json`) and Codex hook configuration. The dedicated `plugins/claude`
+  package is installed with Claude Code's native `claude plugin` commands; no Pi plugin package
+  is shipped. `config` manages this port's user config file, not the reference's.
+  `man install --dir DIR` writes the generated man pages; `mcp` supports stdio,
+  Streamable HTTP and SSE.
+  `status` shares the reference's name but reports readiness per stage rather than the
   project-index observation. The verb-by-verb inventory is `docs/release-checklist.md` §6a.
 
 - **The reference's `config.json` is not read.** Its behavior knobs (`ensure_frontmatter_on_sync`,
@@ -347,8 +443,8 @@ link-before-target paths; `tests/incremental_golden.rs` pins incremental/full co
   the "the vault is never rewritten" bullet above — and per-run settings come from CLI flags and
   the harness mapping. A `~/.config/basic-memory/config.json` that changes one of those defaults is
   ignored. `auto-memory`'s **own** user config file, `~/.config/auto-memory/config.json`, *is* read
-  (§3), but only for the two routing keys `index` and `default_project` — it carries no behavior
-  knobs.
+  (§3) for the routing keys `index` and `default_project`, plus `formatter_command` and
+  `formatters.<ext>` used by `format`.
 
 Everything else is pinned against captured reference behavior; see `docs/reference.md` for the
 per-phase evidence and `tests/golden/README.md` for the corpus.

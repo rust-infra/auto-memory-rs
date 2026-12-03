@@ -56,7 +56,7 @@ updating every place that names the skill in full.
 |---|---|---|
 | `SessionStart` (`startup`/`resume`) | `hook session-start` | Prints a brief: pinned project, active tasks, open decisions, recent checkpoints. |
 | `SessionStart` (`compact`) | `hook session-start` | Same brief, prefixed with the checkpoint request when `checkpointOnCompact` is on. |
-| `PreCompact` | `hook pre-compact` | Captures nothing yet (lifecycle WAL not ported). Tact keeps only the hook's `control`, so the stdout is ignored. |
+| `PreCompact` | `hook pre-compact` | Captures a lifecycle envelope when `captureEvents` is on. Tact keeps only the hook's `control`, so the authored checkpoint is requested by the post-compaction `SessionStart`. |
 
 Tact collects a `SessionStart` hook's `additionalContext` and injects it as a
 `<hook-context>` message before the first turn
@@ -158,7 +158,7 @@ the skills call.
 |---|---|---|
 | Plugin id | `auto-memory-rs` | `auto-memory-tact` |
 | Shims | `--harness codex` | `--harness tact` |
-| Mapping file | `~/.codex/basic-memory.json`, `.codex/…` | `~/.tact/auto-memory.json`, `.tact/…` |
+| Mapping file | `~/.codex/auto-memory.json`, `.codex/…` | `~/.tact/auto-memory.json`, `.tact/…` |
 | Session note type | `codex_session` | `tact_session` |
 | Checkpoint title | `Codex checkpoint - …` | `Tact checkpoint - …` |
 
@@ -168,9 +168,16 @@ two briefs in one session, one of them reading `.codex/`. Install this package i
 Tact and the other in Codex; that is a per-host choice the packages cannot make
 for you.
 
-## Not yet ported
+## Hook surface
 
-The first slice covers the two verbs the harnesses need. Still missing from the
-reference front door: the SPEC-55 envelope/inbox WAL, `hook stop|flush|status`,
-`hook install|remove`, transcript extraction / auto-capture note writing, and the
-Claude Code / Pi plugin packages.
+The package uses the full `auto-memory hook` front end: `session-start`,
+`pre-compact`, `stop`, `flush`, `status`, `install`, and `remove`. When
+`captureEvents` is on (the default), both lifecycle events are written to the
+SPEC-55 envelope inbox; `hook flush` archives them locally and they never become
+graph notes. Tact keeps only the hook's `control` from `PreCompact`, so an
+authored checkpoint is requested by the post-compaction `SessionStart` instead
+of writing an extractive note on the spot. `hook install|remove` target the
+user-level Codex and Claude configs; Tact installs this package through its
+plugin marketplace and trusts the hooks with `tact-ui hooks trust`. The Pi
+plugin package is not part of this port; the Claude Code package lives in
+`plugins/claude`.

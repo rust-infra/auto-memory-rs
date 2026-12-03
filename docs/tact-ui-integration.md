@@ -16,14 +16,14 @@ hook 前端 + `plugins/agents/` 包**大部分能直接跑**，缺的是"Tact �
 
 | 项 | Tact 的现状 | auto-memory 的现状 | 要做的调整 |
 |---|---|---|---|
-| hook 事件 | 13 个，含 `SessionStart` / `UserPromptSubmit` / `PreCompact` / `PostCompact` | 只实现 `session-start` / `pre-compact` 两个 verb | 够用，不用扩 |
+| hook 事件 | 13 个，含 `SessionStart` / `UserPromptSubmit` / `PreCompact` / `PostCompact` | 实现 `session-start` / `pre-compact` / `stop` / `flush` / `status` / `install` / `remove`；Tact 只需要前两个 | 够用，不用扩 |
 | `SessionStart` 注入 | ✅ 收 `additionalContext`，首轮前注入 `<hook-context>` | brief 走 stdout | 无需改 |
 | 纯文本 stdout | ✅ SessionStart / UserPromptSubmit 的非 JSON stdout 直接当 context | 就是纯文本 | 无需改 |
 | stdin payload 字段 | `session_id`（真实会话 id）、`cwd`、`hook_event_name`、`source`、`model`、`permission_mode`、`turn_id`、`transcript_path: null` | Codex 分支读 `source`→trigger、`turn_id`、`model` | 字段已对齐，但见 §2.1 |
 | `--harness` | — | ✅ 已支持 `claude` / `codex` / `pi` / `tact` | 完成（§2.1） |
 | 项目映射配置 | — | ✅ 另读 `~/.tact/auto-memory.json` + `.tact/auto-memory.json`（`autoMemory` 块） | 完成（§2.1） |
 | 插件包 | 读 `.codex-plugin/plugin.json` + `hooks/hooks.json`，`${CLAUDE_PLUGIN_ROOT}` 与 `${PLUGIN_ROOT}` 都会展开（`crates/tact/src/plugin/hooks.rs:886`） | 已出两个包：`plugins/agents`（Codex）/ `plugins/tact`（Tact），薄壳各自写死 `--harness` | ✅ 完成（§2.2） |
-| `PreCompact` 的 stdout | **忽略**（只用 `control` 做 veto） | 自己也早退，不打印 | 无需改，见 §2.4 |
+| `PreCompact` 的 stdout | **忽略**（只用 `control` 做 veto） | 自己也早退，不打印；但 `captureEvents` 打开时先写 lifecycle envelope | 无需改，见 §2.4 |
 | 市场来源 | `file://` 与裸本地路径都不接受；只认 `owner/repo` / git URL / 本地发现 | 仓库根有 `.agents/plugins/marketplace.json` | ✅ 已核对（§2.5）：**插件必须先 commit**，tact 从 HEAD 的 git tree 复制 |
 
 ---
@@ -44,9 +44,8 @@ hook 前端 + `plugins/agents/` 包**大部分能直接跑**，缺的是"Tact �
   最近的含 `<root>/.tact/auto-memory.json` 的祖先目录，坏文件 fail-closed。Codex 和 Tact
   的加载器合并成一个 `load_agent_dir_settings`（目录、文件名、块键、profile 不同），
   capture 目录的按仓库分目录逻辑也合并成 `repo_scoped_capture_folder`。
-  **文件名故意和 Codex 那份不同**：`.codex/basic-memory.json` 是参考实现自己也在读的文件
-  （互操作面，名字不能改），而 `.tact/` 下没有任何别的东西在读，所以 auto-memory 用自己的
-  `auto-memory.json` + `autoMemory` 块，不借用别人的名字。
+  **目录不同、文件名相同**：Codex 读 `.codex/auto-memory.json`，Tact 读 `.tact/auto-memory.json`，
+  两者都用 `autoMemory` 块；隔离靠目录，不靠借用参考实现的文件名。
 - `src/main.rs` — `--harness tact` 可用；checkpoint 闸门从 Codex-only 放宽到
   `Codex | Tact`；**未知 `--harness` 改成 fail-open**（warn + exit 0，不再走 `usage()` 的
   exit 2），这样"任何失败都 exit 0"对整条命令成立。
@@ -67,7 +66,7 @@ echo '{"hook_event_name":"SessionStart","cwd":"/abs/repo","source":"startup"}' \
 | `.codex-plugin/plugin.json` | 目录名 `.codex-plugin/`（**tact 读的就是这个名，不用改**）；`name: auto-memory-rs`（必须等于 catalog 里的 id）；`interface.displayName` 是 "Auto Memory for Codex"；description 写 "Codex-native"；keywords 含 `codex` | 文案。另立一个包的话 `name` 必须换 |
 | `hooks/hooks.json` | 事件名、正则 matcher、`timeout`、`additionalContextLimit` 都不含 harness；命令是 `sh "$CLAUDE_PLUGIN_ROOT/hooks/session_start.sh"`（两个 host 都展开这个变量） | **不用改** |
 | `hooks/session_start.sh`、`hooks/pre_compact.sh` | 各 12 行：`command -v` 兜底 + 硬编码 `--harness codex` + `\|\| exit 0` | 这一行 |
-| `skills/am-*.md`（6 个，约 530 行） | **正文写死 `~/.codex/basic-memory.json` 和 `.codex/basic-memory.json`**；description 里也点名 Codex（"Codex handoff"、"from Codex"）；`am-checkpoint` 还写死 `type: codex_session`、`agent: codex`、`tags: ["codex", …]`、标题前缀 `Codex checkpoint - …` | 路径 → `.tact/…`；措辞 → Tact |
+| `skills/am-*.md`（8 个，约 780 行） | **正文写死 `~/.codex/auto-memory.json` 和 `.codex/auto-memory.json` 的 `autoMemory` 块**；description 里也点名 Codex（"Codex handoff"、"from Codex"）；`am-checkpoint` 还写死 `type: codex_session`、`agent: codex`、`tags: ["codex", …]`、标题前缀 `Codex checkpoint - …` | 路径 → `.tact/…`；措辞 → Tact |
 | `schemas/codex-session.md` | `entity: CodexSession`，与 `am-checkpoint` 写的 `type: codex_session` 配对 | 复用（推荐）或另加一份 |
 | `README.md` | 整篇是 Codex 的 | 文案 |
 
@@ -80,10 +79,10 @@ echo '{"hook_event_name":"SessionStart","cwd":"/abs/repo","source":"startup"}' \
 
 **两个选项**
 
-- **(a) 一个包 + 一个环境变量**：薄壳改成 `harness="${AUTO_MEMORY_HARNESS:-codex}"`；清单和 skill 文案改中性；skill 里的路径写成"`~/.codex/basic-memory.json` 或 `~/.tact/auto-memory.json`"。
+- **(a) 一个包 + 一个环境变量**：薄壳改成 `harness="${AUTO_MEMORY_HARNESS:-codex}"`；清单和 skill 文案改中性；skill 里的路径写成"`~/.codex/auto-memory.json` 或 `~/.tact/auto-memory.json`"。
   好处只有一份 skill/schema；代价是 Tact 用户得在 shell rc 里 export 一个变量（hook 继承宿主环境）——**而这正是 §2.3 要消灭的配置方式**。
 - **(b) 两个包**：`plugins/agents/`（Codex，不动）+ `plugins/tact/`（复制一份，改薄壳、清单 `name`、skill 里的路径与措辞、schema 的 entity 名）。
-  好处是各自措辞正确、可独立更新，也和参考实现按 harness 分包的做法一致（本 port 的 README 说 skills/schemas 是从参考实现的 `plugins/codex` 移植的，claude-code / pi 那两份还没移植）；代价是约 600 行双份维护，catalog 要两条 entry。
+  好处是各自措辞正确、可独立更新，也和参考实现按 harness 分包的做法一致（本 port 的 README 说 skills/schemas 是从参考实现的 `plugins/codex` 移植的，`plugins/claude` 已提供，Pi 那份还没移植）；代价是约 600 行双份维护，catalog 要两条 entry。
 
 **决定：(b)**。理由不是"重复维护麻烦"，而是 (a) 的身份来源本身不成立：
 
@@ -167,10 +166,11 @@ echo '{"hook_event_name":"SessionStart","cwd":"/abs/repo","source":"startup"}' \
 ### 2.4 `PreCompact` 不要指望 stdout
 
 Tact 和 Codex 一样只用它的 `control`（`plugin/hooks.rs:2353-2354` 只取 `output.control`），
-`additionalContext` 被丢掉；`auto-memory` 自己的 `run_hook` 也在 `CompactionImminent` 上早退
-（`src/main.rs:700-704`）。所以 **checkpoint 请求只能挂在压缩后那次
-`SessionStart(trigger=compact)`**——现有设计是对的，`hooks.json` 里 `PreCompact` 那段的作用
-只是"占位 + 允许 veto"。这条对 Tact 同样成立，文档里要写清楚（现在 `hooks.md` §8 只提了 Codex）。
+`additionalContext` 被丢掉；`auto-memory` 自己的 `run_hook` 在写完 lifecycle envelope（
+`captureEvents` 打开时）后也从 `CompactionImminent` 早退，不打印 checkpoint。所以 **checkpoint
+请求只能挂在压缩后那次 `SessionStart(trigger=compact)`**——现有设计是对的，`hooks.json` 里
+`PreCompact` 那段除了允许 veto，还负责把压缩事件记进本地 inbox。这条对 Tact 同样成立，文档里
+要写清楚（现在 `hooks.md` §8 只提了 Codex）。
 
 ### 2.5 分发路径 — ✅ 已核对（含一次真实安装）
 
@@ -202,7 +202,7 @@ Error: plugin source is absent from revision f0abbc96…: the path 'tact' does n
 ```sh
 tact-ui plugin marketplace list   # auto-memory: <repo> (catalog: <repo>/.agents/plugins/marketplace.json)
 tact-ui plugin install auto-memory-tact@auto-memory
-tact-ui plugin list               # auto-memory:auto-memory-tact rev=… [skills=6 hooks]
+tact-ui plugin list               # auto-memory:auto-memory-tact rev=… [skills=8 hooks]
 tact-ui hooks list                # 0 trusted, 2 need review — 标签是 plugin auto-memory-tact
 tact-ui hooks trust --source "plugin auto-memory-tact"
 ```
@@ -244,7 +244,7 @@ auto-memory-tact`）。仍未 push——本地 catalog 走的是 HEAD 的 git tr
    `tact-ui plugin install auto-memory-tact@<marketplace>`。
 2. **过信任检查**：`tact-ui hooks list` 会把它列在 "Needs review"，`tact-ui hooks trust`（或
    `--all`）之后才会执行；改过命令就要重新 review（`crates/tact/src/config/cli.rs:126-157`）。
-3. MCP 路线（想要 20 个工具而不只是 briefing）：
+3. MCP 路线（想要 26 个工具而不只是 briefing）：
 
    ```bash
    tact-ui mcp add auto-memory --user \

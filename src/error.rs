@@ -52,6 +52,30 @@ pub enum Error {
         message: String,
     },
 
+    /// A guarded write or edit lost the race: the note is no longer the revision the
+    /// caller read.
+    ///
+    /// Upstream 0.24.0 (#1552, #1642) introduced this so a multi-agent workload can
+    /// write "only the revision I read". Nothing is written when it is returned; the
+    /// payload names the current revision so the caller can re-read and retry.
+    #[error("note revision conflict: expected {expected}, current {current}")]
+    RevisionConflict {
+        /// The checksum the caller supplied.
+        expected: String,
+        /// The checksum the note has now.
+        current: String,
+    },
+
+    /// The note is read-only: its frontmatter sets `locked: true`.
+    ///
+    /// Upstream 0.24.0 (#993). The reference answers HTTP 423; the MCP surface reports it
+    /// as a tool error, and no API call can unlock the note.
+    #[error("note is locked: {path}")]
+    Locked {
+        /// Project-relative path of the locked note.
+        path: String,
+    },
+
     /// Filesystem failure.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),

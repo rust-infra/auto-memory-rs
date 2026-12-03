@@ -1,0 +1,55 @@
+{
+  "name": "auto-memory-rs",
+  "displayName": "Auto Memory for Claude Code",
+  "version": "0.1.4",
+  "description": "Brief Claude Code sessions from a local auto-memory-rs index and write an extractive checkpoint after compaction.",
+  "author": {
+    "name": "auto-memory-rs"
+  },
+  "license": "AGPL-3.0-or-later",
+  "keywords": [
+    "auto-memory",
+    "claude-code",
+    "memory",
+    "checkpoints",
+    "mcp"
+  ],
+  "userConfig": {
+    "binary": {
+      "type": "string",
+      "title": "auto-memory executable",
+      "description": "Executable name on PATH or its absolute path",
+      "default": "auto-memory",
+      "required": true
+    },
+    "vault": {
+      "type": "directory",
+      "title": "Auto Memory vault",
+      "description": "Directory containing the Markdown notes",
+      "required": true
+    },
+    "index": {
+      "type": "file",
+      "title": "Index database",
+      "description": "Path to the auto-memory-rs SQLite index",
+      "required": true
+    },
+    "project": {
+      "type": "string",
+      "title": "Auto Memory project",
+      "description": "Registered project name or permalink",
+      "required": true
+    }
+  },
+  "mcpServers": {
+    "auto-memory": {
+      "command": "${user_config.binary}",
+      "args": [
+        "mcp",
+        "--vault", "${user_config.vault}",
+        "--index", "${user_config.index}",
+        "--project", "${user_config.project}"
+      ]
+    }
+  }
+}

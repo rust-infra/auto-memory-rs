@@ -73,8 +73,10 @@ branding:
 
 - references to the reference implementation, its version, its CLI (`basic-memory project add`),
   and its paths, wherever the docs cite where a behavior came from;
-- the `.basic-memory/` project-config directory and the `basicMemory` config key, which are
-  interoperability surfaces — renaming them would break vaults shared with the reference.
+- the `.basic-memory/` project-config directory name, which remains an ignored vault path for
+  interoperability with vaults shared with the reference. This port's own hook configuration uses
+  the `autoMemory` block; only captured reference outputs and upstream citations retain Basic
+  Memory vocabulary.
 
 "Basic Memory" and any associated marks belong to the upstream project. Describing this
 software as a **port of** or **compatible with** Basic Memory 0.23.2 is factual and is what the

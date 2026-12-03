@@ -14,13 +14,45 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
-use super::helpers::*;
+use super::helpers::MAX_BINARY_CONTENT_BYTES;
+use super::helpers::as_tool_error;
+use super::helpers::capitalize;
+use super::helpers::compact_context_payload;
+use super::helpers::compact_search_payload;
+use super::helpers::content_declares_type;
+use super::helpers::content_items_result;
+use super::helpers::dedent;
+use super::helpers::document_title;
+use super::helpers::encode_base64;
+use super::helpers::format_not_found_message;
+use super::helpers::format_related_results;
+use super::helpers::guess_content_type;
+use super::helpers::has_search_criteria;
+use super::helpers::is_allowed_image_media_type;
+use super::helpers::is_valid_project_directory;
+use super::helpers::json_result;
+use super::helpers::metadata_pairs;
+use super::helpers::move_result;
+use super::helpers::overwrite_error;
+use super::helpers::page_payload;
+use super::helpers::parse_activity_types;
+use super::helpers::parse_entity_type_names;
+use super::helpers::parse_opening_frontmatter;
+use super::helpers::plain_text_result;
+use super::helpers::required_str;
+use super::helpers::revision_conflict_result;
+use super::helpers::score_of;
+use super::helpers::text_item;
+use super::helpers::text_result;
+use super::helpers::unwrapped_result;
+use super::helpers::vector_options;
 use super::params::{
-    BuildContextParams, ChatgptFetchParams, ChatgptSearchParams, CreateMemoryProjectParams,
-    DeleteNoteParams, DeleteProjectParams, EditNoteParams, ListDirectoryParams,
-    ListMemoryProjectsParams, MoveNoteParams, ReadContentParams, ReadNoteParams,
-    RecentActivityParams, SchemaDiffParams, SchemaInferParams, SchemaValidateParams,
-    SearchNotesParams, ToolArguments, ViewNoteParams, WriteNoteParams,
+    BuildContextParams, CatParams, ChatgptFetchParams, ChatgptSearchParams,
+    CreateMemoryProjectParams, DeleteNoteParams, DeleteProjectParams, EditNoteParams, FindParams,
+    GrepParams, ListDirectoryParams, ListMemoryProjectsParams, LsParams, ManParams, MoveNoteParams,
+    ReadContentParams, ReadNoteParams, RecentActivityParams, SchemaDiffParams, SchemaInferParams,
+    SchemaValidateParams, SearchNotesParams, TailParams, ToolArguments, ViewNoteParams,
+    WriteNoteParams,
 };
 
 use strum::{Display, EnumIter, EnumString, IntoEnumIterator, IntoStaticStr};
@@ -57,6 +89,227 @@ use crate::storage::Store;
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 /// Server name reported in `initialize`.
 pub const SERVER_NAME: &str = "auto-memory-rs";
+
+/// Orientation text delivered in `initialize` and over HTTP.
+pub(crate) const SERVER_INSTRUCTIONS: &str = "\
+Auto Memory is a persistent Markdown knowledge base shared by the user and their AI \
+assistants. Start with `recent_activity` to orient yourself, search before creating a \
+note, and read a note before updating it. The notes are the source of truth; the index \
+is derived from them. `memory://ai_assistant_guide` has the full onboarding guide.";
+
+/// The onboarding resource served at `memory://ai_assistant_guide`.
+const AI_ASSISTANT_GUIDE: &str = "\
+# AI Assistant Guide for Auto Memory
+
+Auto Memory is a persistent Markdown knowledge base shared by the user and their AI
+assistants. Use it for information that should survive this conversation: decisions,
+discoveries, plans, preferences, and connected reference material.
+
+## Start usefully
+
+1. Call `recent_activity` to orient in the user's existing notes.
+2. A server started with `--project` is pinned to that project. Otherwise pass
+   `project` or `project_id` on a call to reach another registered project.
+3. No recent activity does not prove the knowledge base is empty. If the user appears
+   new, explain the shared-memory loop and offer a useful first note. Wait for
+   agreement before creating it.
+
+## Work with the user's knowledge
+
+- Search before creating a note so related knowledge is reused instead of duplicated.
+- Read a matching note before updating it, then use `edit_note` for focused changes.
+- Use `write_note` for a new note. Use its `directory` parameter to choose the folder.
+- Keep notes useful and connected; add observations, tags, or WikiLinks when they
+  improve later retrieval, not to satisfy a quota.
+- Confirm meaningful writes.
+
+The tool descriptions and input schemas exposed by this MCP server are authoritative
+for the installed tool names and arguments.
+";
+
+/// Pull `tag:<value>` shorthand out of a search query.
+///
+/// Reference `search_notes` parses the shorthand at the tool boundary so it works in
+/// every mode, including hybrid/vector where a literal `tag:` would be meaningless.
+/// Values may be comma-separated; leftover `AND`/`OR`/`NOT` connectors are dropped,
+/// and any remaining text stays as the query. An explicit `tags` filter is merged.
+fn extract_tag_shorthand(
+    query: Option<&str>,
+    tags: Option<Vec<String>>,
+) -> (Option<String>, Option<Vec<String>>) {
+    let Some(query) = query else {
+        return (None, tags);
+    };
+    if !query.to_ascii_lowercase().contains("tag:") {
+        return (Some(query.to_owned()), tags);
+    }
+    let mut extracted = Vec::new();
+    let mut remainder = Vec::new();
+    for token in query.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        let Some(index) = lower.find("tag:") else {
+            remainder.push(token);
+            continue;
+        };
+        for tag in token[index + 4..].split(',') {
+            if !tag.is_empty() {
+                extracted.push(tag.to_owned());
+            }
+        }
+        let prefix = &token[..index];
+        if !prefix.is_empty() {
+            remainder.push(prefix);
+        }
+    }
+    if extracted.is_empty() {
+        return (Some(query.to_owned()), tags);
+    }
+    let mut merged: Vec<String> = Vec::new();
+    for tag in tags.unwrap_or_default().into_iter().chain(extracted) {
+        if !merged.contains(&tag) {
+            merged.push(tag);
+        }
+    }
+    let leftover = remainder
+        .into_iter()
+        .filter(|word| !matches!(word.to_ascii_uppercase().as_str(), "AND" | "OR" | "NOT"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let query = (!leftover.trim().is_empty()).then(|| leftover.trim().to_owned());
+    (query, Some(merged))
+}
+
+/// Stamp every result row with the project that produced it.
+///
+/// Reference `SearchResult`: `project_id` is the integer row id, `project_external_id`
+/// the stable UUID, and a multi-project page additionally names the project for the
+/// caller's next routed call.
+fn stamp_project_fields(
+    payload: &mut Value,
+    project_id: i64,
+    external_id: &str,
+    name: Option<&str>,
+) {
+    let Some(rows) = payload["results"].as_array_mut() else {
+        return;
+    };
+    for row in rows {
+        let Some(object) = row.as_object_mut() else {
+            continue;
+        };
+        object.insert("project_id".to_owned(), json!(project_id));
+        object.insert("project_external_id".to_owned(), json!(external_id));
+        match name {
+            Some(name) => {
+                object.insert("project".to_owned(), json!(name));
+            }
+            None => {
+                object.remove("project");
+            }
+        }
+    }
+}
+
+/// The text embedded to look for notes near a freshly created one.
+///
+/// Reference `_compose_similarity_probe`: title, a blank line, then the body without
+/// frontmatter, capped at 900 characters.
+fn similarity_probe(title: &str, content: &str) -> String {
+    let body = crate::markdown::serialize::split_frontmatter(content)
+        .ok()
+        .flatten()
+        .map_or_else(|| content.to_owned(), |(_, rest)| rest);
+    let opening: String = body.chars().take(900).collect();
+    format!("{title}\n\n{opening}")
+}
+
+/// Choose the notes worth mentioning as "similar existing" (upstream 0.24.0 #1259).
+///
+/// Split out of [`McpServer::similar_notes`] so the selection rule is testable without an
+/// embedding runtime: the threshold, the self-exclusion, the already-linked skip and the
+/// cap are all decisions, not plumbing.
+fn select_similar_notes(
+    rows: Vec<crate::domain::SearchResult>,
+    written_path: &str,
+    linked_targets: &[String],
+    similarity_floor: f32,
+    limit: usize,
+) -> Vec<Value> {
+    let mut similar = Vec::new();
+    let mut seen_paths = std::collections::HashSet::new();
+    for row in rows {
+        if row.file_path == written_path || row.score < similarity_floor {
+            continue;
+        }
+        // One row per note: a note can contribute several chunks, and the caller
+        // only needs each candidate named once.
+        if !seen_paths.insert(row.file_path.clone()) {
+            continue;
+        }
+        // A target is stored as authored, so compare against the path, the permalink and
+        // the title a link could have named.
+        let already_linked = linked_targets.iter().any(|target| {
+            target == &row.file_path
+                || row
+                    .permalink
+                    .as_deref()
+                    .is_some_and(|permalink| target == permalink)
+                || target == &row.title
+                || row.file_path.ends_with(&format!("{target}.md"))
+        });
+        if already_linked {
+            continue;
+        }
+        similar.push(json!({
+            "title": row.title,
+            "permalink": row.permalink,
+            "file_path": row.file_path,
+        }));
+        if similar.len() >= limit {
+            break;
+        }
+    }
+    similar
+}
+
+/// One `resources/read` result.
+fn resource_contents(uri: &str, mime_type: &str, text: String) -> Value {
+    json!({
+        "contents": [{
+            "uri": uri,
+            "mimeType": mime_type,
+            "text": text,
+        }]
+    })
+}
+
+/// One prompt response: a single user message carrying the rendered guidance.
+fn prompt_payload(description: &str, text: String) -> Value {
+    json!({
+        "description": description,
+        "messages": [{
+            "role": "user",
+            "content": { "type": "text", "text": text },
+        }],
+    })
+}
+
+/// The recent-activity prompt guidance (the model calls the tool itself).
+fn recent_activity_prompt(timeframe: &str) -> String {
+    format!(
+        "# Recent Activity Context\n\n\
+         This is a memory retrieval session showing recent activity.\n\n\
+         Call `recent_activity(timeframe=\"{timeframe}\")` to load it.\n\n\
+         ---\n\n\
+         ## Next Steps\n\n\
+         1. **Explore specific items** — use `read_note(\"permalink\")`.\n\
+         2. **Search for related content** — use `search_notes(\"topic\")`.\n\
+         3. **Build context** — use `build_context(\"memory://path\")`.\n\n\
+         ## Capture Opportunity\n\n\
+         If this activity shows a pattern or development worth tracking, offer to record \
+         it with `write_note`."
+    )
+}
 
 /// The tools `tools/list` advertises and `tools/call` accepts.
 ///
@@ -110,6 +363,18 @@ pub enum ToolName {
     CreateMemoryProject,
     /// `delete_project` — delete an Auto Memory project.
     DeleteProject,
+    /// `cat` — read a note by path, section, or line range (upstream 0.24.0 #1398).
+    Cat,
+    /// `grep` — find matching lines across notes.
+    Grep,
+    /// `ls` — list a directory, with projects as mount points.
+    Ls,
+    /// `find` — find notes by metadata predicates.
+    Find,
+    /// `tail` — the last lines of recently updated notes.
+    Tail,
+    /// `man` — the packaged manual.
+    Man,
 }
 
 /// How a tool renders its result (`output_format`).
@@ -161,9 +426,28 @@ impl ToolName {
                 | Self::DeleteProject
         )
     }
+
+    /// Whether this is one of the POSIX-style read verbs
+    /// (`enable_posix_tools` controls their visibility).
+    pub fn is_posix(self) -> bool {
+        matches!(
+            self,
+            Self::Cat | Self::Grep | Self::Ls | Self::Find | Self::Tail | Self::Man
+        )
+    }
 }
 
 /// One MCP session bound to a project.
+/// The server's default scope, saved while one call is routed elsewhere.
+struct SavedScope {
+    project_id: i64,
+    project_name: String,
+    project_external_id: String,
+    permalink: String,
+    vault: std::path::PathBuf,
+}
+
+/// One MCP session: tools over one indexed project.
 pub struct McpServer<'a> {
     store: &'a mut Store,
     project_id: i64,
@@ -191,6 +475,16 @@ pub struct McpServer<'a> {
     /// rather than falling back to a text search. Shared across HTTP sessions for the
     /// same reason as [`Self::reranker`].
     provider: Option<Arc<dyn EmbeddingProvider + Send + Sync>>,
+    /// Configured default for an un-typed `search_notes` call (reference
+    /// `default_search_type`). `None` falls back to `hybrid` when a provider is
+    /// attached, else `text`.
+    default_search_type: Option<String>,
+    /// User-level behavior configuration (POSIX visibility, overwrite default, filenames).
+    config: crate::config::Config,
+    /// When true, a per-call `project`/`project_id` is ignored (reference
+    /// `BASIC_MEMORY_MCP_PROJECT` single-project mode). `auto-memory mcp --project`
+    /// pins the server; without the flag one session may route between projects.
+    constrained: bool,
 }
 
 /// What one `search_notes` call turned into.
@@ -274,6 +568,10 @@ impl<'a> McpServer<'a> {
         permalink: impl Into<String>,
         vault: impl Into<PathBuf>,
     ) -> Self {
+        let config = crate::config::load_user_config()
+            .values()
+            .cloned()
+            .unwrap_or_default();
         Self {
             store,
             project_id,
@@ -283,6 +581,9 @@ impl<'a> McpServer<'a> {
             vault: vault.into(),
             client_info: None,
             provider: None,
+            default_search_type: config.default_search_type.clone(),
+            config,
+            constrained: true,
             reranker: None,
             reranker_candidates: DEFAULT_RERANKER_CANDIDATES,
             reranker_max_document_chars: DEFAULT_RERANKER_MAX_DOCUMENT_CHARS,
@@ -298,9 +599,29 @@ impl<'a> McpServer<'a> {
         self
     }
 
+    /// Whether per-call `project`/`project_id` arguments are honored.
+    ///
+    /// The reference constrains a server started with `--project` and leaves it
+    /// unconstrained otherwise; an unconstrained server still has a default scope for
+    /// calls that name no project.
+    #[must_use]
+    pub fn with_constrained(mut self, constrained: bool) -> Self {
+        self.constrained = constrained;
+        self
+    }
+
     /// The tools this session advertises.
     fn tools(&self) -> Vec<Value> {
-        advertised_tools(self.read_only)
+        let mut tools = advertised_tools(self.read_only);
+        if !self.config.enable_posix_tools {
+            tools.retain(|tool| {
+                tool["name"]
+                    .as_str()
+                    .and_then(|name| name.parse::<ToolName>().ok())
+                    .is_none_or(|tool| !tool.is_posix())
+            });
+        }
+        tools
     }
 
     /// Attach an embedding runtime, enabling the semantic `search_type`s.
@@ -432,16 +753,29 @@ impl<'a> McpServer<'a> {
                 self.client_info = ClientInfo::from_initialize(&request["params"]);
                 Ok(json!({
                     "protocolVersion": MCP_PROTOCOL_VERSION,
-                    "capabilities": { "tools": {} },
+                    // Upstream 0.24.0 (#610): notes answer `resources/read`, and the
+                    // manual is served beside them. `prompts` advertises the one
+                    // onboarding prompt.
+                    "capabilities": {
+                        "tools": {},
+                        "resources": { "subscribe": false, "listChanged": false },
+                        "prompts": { "listChanged": false },
+                    },
                     "serverInfo": {
                         "name": SERVER_NAME,
                         "version": env!("CARGO_PKG_VERSION"),
                     },
+                    "instructions": SERVER_INSTRUCTIONS,
                 }))
             }
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": self.tools() })),
             "tools/call" => self.call_tool(&request["params"]).await,
+            "resources/list" => Ok(self.resources_list()),
+            "resources/templates/list" => Ok(self.resource_templates_list()),
+            "resources/read" => self.resources_read(&request["params"]).await,
+            "prompts/list" => Ok(self.prompts_list()),
+            "prompts/get" => self.prompts_get(&request["params"]).await,
             other => Err(Error::InvalidArgument {
                 message: format!("unsupported method: {other}"),
             }),
@@ -460,6 +794,12 @@ impl<'a> McpServer<'a> {
     /// rmcp's typed request into this same `{name, arguments}` shape.
     pub(crate) async fn call_tool(&mut self, params: &Value) -> Result<Value> {
         let name = params["name"].as_str().unwrap_or_default();
+        // Reference-named diagnostics calls keep working through the rename.
+        let name = if name == "basic_memory_diagnostics" {
+            "auto_memory_diagnostics"
+        } else {
+            name
+        };
         let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
         let tool = name
             .parse::<ToolName>()
@@ -471,6 +811,91 @@ impl<'a> McpServer<'a> {
                 message: format!("tool not available in read-only mode: {name}"),
             });
         }
+        if !self.config.enable_posix_tools && tool.is_posix() {
+            return Err(Error::InvalidArgument {
+                message: format!("tool not available while enable_posix_tools is false: {name}"),
+            });
+        }
+        // An unconstrained server resolves a per-call `project`/`project_id` before
+        // dispatch, and restores its default scope afterward even when the tool fails.
+        let saved = self.enter_call_scope(&arguments).await?;
+        let result = self.call_tool_scoped(tool, &arguments).await;
+        self.restore_call_scope(saved);
+        match result {
+            // A locked note is a refusal the caller can act on, not an internal server
+            // failure; surface it with `isError: true` like the other refused writes.
+            Err(Error::Locked { path }) => Ok(as_tool_error(text_result(format!(
+                "# Note Locked\n\nThe note is locked and cannot be modified: {path}"
+            )))),
+            other => other,
+        }
+    }
+
+    /// Resolve and apply an explicit per-call project scope.
+    async fn enter_call_scope(&mut self, arguments: &Value) -> Result<Option<SavedScope>> {
+        if self.constrained {
+            return Ok(None);
+        }
+        let requested = arguments
+            .get("project_id")
+            .and_then(|value| {
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| value.as_i64().map(|id| id.to_string()))
+            })
+            .or_else(|| {
+                arguments
+                    .get("project")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            });
+        let Some(requested) = requested else {
+            return Ok(None);
+        };
+        let projects = self.store.projects().await?;
+        let Some(row) = projects.iter().find(|project| {
+            project.external_id == requested
+                || project.name == requested
+                || project.permalink == requested
+        }) else {
+            return Err(Error::InvalidArgument {
+                message: format!(
+                    "unknown project '{requested}'. Known projects: {}",
+                    projects
+                        .iter()
+                        .map(|project| project.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            });
+        };
+        if row.id == self.project_id {
+            return Ok(None);
+        }
+        let row = row.clone();
+        Ok(Some(SavedScope {
+            project_id: std::mem::replace(&mut self.project_id, row.id),
+            project_name: std::mem::replace(&mut self.project_name, row.name),
+            project_external_id: std::mem::replace(&mut self.project_external_id, row.external_id),
+            permalink: std::mem::replace(&mut self.permalink, row.permalink),
+            vault: std::mem::replace(&mut self.vault, std::path::PathBuf::from(row.path)),
+        }))
+    }
+
+    fn restore_call_scope(&mut self, saved: Option<SavedScope>) {
+        let Some(saved) = saved else {
+            return;
+        };
+        self.project_id = saved.project_id;
+        self.project_name = saved.project_name;
+        self.project_external_id = saved.project_external_id;
+        self.permalink = saved.permalink;
+        self.vault = saved.vault;
+    }
+
+    /// Dispatch one tool with its arguments. The caller owns scope and read-only checks.
+    async fn call_tool_scoped(&mut self, tool: ToolName, arguments: &Value) -> Result<Value> {
         // Every branch returns a complete MCP tool result. Text surfaces (for
         // example `build_context(output_format="text")`) must not be re-encoded as
         // JSON, so wrapping happens once, here and in the helpers below. The match is
@@ -479,82 +904,97 @@ impl<'a> McpServer<'a> {
         // the object a handler reads is the one this call built.
         Ok(match tool {
             ToolName::ReadNote => {
-                self.read_note(&ReadNoteParams::from_arguments(&arguments))
+                self.read_note(&ReadNoteParams::from_arguments(arguments))
                     .await?
             }
             ToolName::WriteNote => {
-                self.write_note(&WriteNoteParams::from_arguments(&arguments))
+                self.write_note(&WriteNoteParams::from_arguments(arguments))
                     .await?
             }
             ToolName::EditNote => {
-                self.edit_note(&EditNoteParams::from_arguments(&arguments))
+                self.edit_note(&EditNoteParams::from_arguments(arguments))
                     .await?
             }
             ToolName::MoveNote => {
-                self.move_note(&MoveNoteParams::from_arguments(&arguments))
+                self.move_note(&MoveNoteParams::from_arguments(arguments))
                     .await?
             }
             ToolName::DeleteNote => {
-                self.delete_note(&DeleteNoteParams::from_arguments(&arguments))
+                self.delete_note(&DeleteNoteParams::from_arguments(arguments))
                     .await?
             }
             ToolName::SearchNotes => {
-                self.search_notes(&SearchNotesParams::from_arguments(&arguments))
+                self.search_notes(&SearchNotesParams::from_arguments(arguments))
                     .await?
             }
             ToolName::Search => {
-                self.chatgpt_search(&ChatgptSearchParams::from_arguments(&arguments))
+                self.chatgpt_search(&ChatgptSearchParams::from_arguments(arguments))
                     .await?
             }
             ToolName::Fetch => {
-                self.chatgpt_fetch(&ChatgptFetchParams::from_arguments(&arguments))
+                self.chatgpt_fetch(&ChatgptFetchParams::from_arguments(arguments))
                     .await?
             }
             ToolName::BuildContext => {
-                self.build_context(&BuildContextParams::from_arguments(&arguments))
+                self.build_context(&BuildContextParams::from_arguments(arguments))
                     .await?
             }
             ToolName::ListDirectory => {
-                self.list_directory(&ListDirectoryParams::from_arguments(&arguments))
+                self.list_directory(&ListDirectoryParams::from_arguments(arguments))
                     .await?
             }
             ToolName::ReadContent => {
-                self.read_content(&ReadContentParams::from_arguments(&arguments))
+                self.read_content(&ReadContentParams::from_arguments(arguments))
                     .await?
             }
             ToolName::ViewNote => {
-                self.view_note(&ViewNoteParams::from_arguments(&arguments))
+                self.view_note(&ViewNoteParams::from_arguments(arguments))
                     .await?
             }
             ToolName::RecentActivity => {
-                self.recent_activity(&RecentActivityParams::from_arguments(&arguments))
+                self.recent_activity(&RecentActivityParams::from_arguments(arguments))
                     .await?
             }
             ToolName::ListMemoryProjects => {
-                self.list_memory_projects(&ListMemoryProjectsParams::from_arguments(&arguments))
+                self.list_memory_projects(&ListMemoryProjectsParams::from_arguments(arguments))
                     .await?
             }
             ToolName::CreateMemoryProject => {
-                self.create_memory_project(&CreateMemoryProjectParams::from_arguments(&arguments))
+                self.create_memory_project(&CreateMemoryProjectParams::from_arguments(arguments))
                     .await?
             }
             ToolName::DeleteProject => {
-                self.delete_project(&DeleteProjectParams::from_arguments(&arguments))
+                self.delete_project(&DeleteProjectParams::from_arguments(arguments))
                     .await?
             }
             ToolName::SchemaValidate => {
-                self.schema_validate(&SchemaValidateParams::from_arguments(&arguments))
+                self.schema_validate(&SchemaValidateParams::from_arguments(arguments))
                     .await?
             }
             ToolName::SchemaInfer => {
-                self.schema_infer(&SchemaInferParams::from_arguments(&arguments))
+                self.schema_infer(&SchemaInferParams::from_arguments(arguments))
                     .await?
             }
             ToolName::SchemaDiff => {
-                self.schema_diff(&SchemaDiffParams::from_arguments(&arguments))
+                self.schema_diff(&SchemaDiffParams::from_arguments(arguments))
                     .await?
             }
             ToolName::AutoMemoryDiagnostics => self.diagnostics().await?,
+            ToolName::Cat => self.cat_tool(&CatParams::from_arguments(arguments)).await?,
+            ToolName::Grep => {
+                self.grep_tool(&GrepParams::from_arguments(arguments))
+                    .await?
+            }
+            ToolName::Ls => self.ls_tool(&LsParams::from_arguments(arguments)).await?,
+            ToolName::Find => {
+                self.find_tool(&FindParams::from_arguments(arguments))
+                    .await?
+            }
+            ToolName::Tail => {
+                self.tail_tool(&TailParams::from_arguments(arguments))
+                    .await?
+            }
+            ToolName::Man => self.man_tool(&ManParams::from_arguments(arguments)).await?,
         })
     }
 
@@ -565,20 +1005,57 @@ impl<'a> McpServer<'a> {
         let page = params.page();
         let page_size = params.page_size();
 
+        // Upstream 0.24.0 (#1501): a bounded read returns numbered lines plus the next
+        // range to read. It is a text rendering, so it is answered before the
+        // `output_format` split — a caller that asks for lines wants the numbered body
+        // whatever else it passed.
+        if let Some(start) = params.start_line {
+            let Some((_, raw)) = self.read_note_source(&identifier).await? else {
+                return Ok(text_result(
+                    self.note_text(&identifier, page, page_size).await?,
+                ));
+            };
+            let range = crate::application::lines::read_lines(
+                &raw,
+                Some(start as usize),
+                params.end_line.map(|end| end as usize),
+            )?;
+            return Ok(text_result(crate::application::lines::render_line_range(
+                &identifier,
+                &range,
+            )));
+        }
         if !output_format.is_json() {
             return Ok(text_result(
                 self.note_text(&identifier, page, page_size).await?,
             ));
         }
+        let include_content = params.include_content.unwrap_or(true);
         match self.read_note_source(&identifier).await? {
             Some((document, raw)) => {
                 let (body, frontmatter) = parse_opening_frontmatter(&raw);
+                // Upstream 0.24.0 (#1552, #1683): every JSON read carries the revision
+                // and `updated_at`, so a caller can guard its next write with
+                // `expected_checksum`. `include_content=false` drops the body and
+                // frontmatter to keep a refresh cheap.
+                if !include_content {
+                    return json_result(json!({
+                        "title": document.title,
+                        "permalink": document.permalink,
+                        "file_path": document.file_path,
+                        "checksum": crate::storage::checksum_bytes(raw.as_bytes()),
+                        "updated_at": document.updated_at,
+                    }));
+                }
+                let checksum = crate::storage::checksum_bytes(raw.as_bytes());
                 json_result(json!({
                     "title": document.title,
                     "permalink": document.permalink,
                     "file_path": document.file_path,
                     "content": if include_frontmatter { raw } else { body },
                     "frontmatter": frontmatter,
+                    "checksum": checksum,
+                    "updated_at": document.updated_at,
                 }))
             }
             None => self.missing_note(&identifier, page, page_size).await,
@@ -628,12 +1105,17 @@ impl<'a> McpServer<'a> {
     /// The JSON miss payload: nulls, plus suggestion rows when the search found any.
     async fn missing_note(&mut self, identifier: &str, page: u32, page_size: u32) -> Result<Value> {
         let candidates = self.search_candidates(identifier, page, page_size).await?;
+        // Upstream 0.24.0 (#1495): a JSON read of a note that does not exist carries
+        // `error: "NOTE_NOT_FOUND"`, so a caller can branch on the code instead of
+        // inferring absence from a null title. The other fields stay null, which is the
+        // shape the 0.23.2 corpus pins.
         let mut payload = json!({
             "title": Value::Null,
             "permalink": Value::Null,
             "file_path": Value::Null,
             "content": Value::Null,
             "frontmatter": Value::Null,
+            "error": "NOTE_NOT_FOUND",
         });
         if !candidates.is_empty() {
             // The JSON surface names the fallback rows by title/permalink/file_path; the
@@ -729,26 +1211,31 @@ impl<'a> McpServer<'a> {
         if directory == "/" {
             directory.clear();
         }
-        // note: reject conflicts by default.
-        let overwrite = params.overwrite.unwrap_or(false);
+        // note: `None` consults the user's write_note_overwrite_default setting.
+        let overwrite = params
+            .overwrite
+            .unwrap_or(self.config.write_note_overwrite_default);
         let output_format = params.output_format();
 
         // note: reject paths that escape the project; return a payload, not a transport error.
         if !directory.is_empty() && !is_valid_project_directory(&directory) {
+            // Upstream 0.24.0 (#1683): a refused write is a tool error. The payload is
+            // unchanged; only `isError` moves, so a client that checks it stops
+            // counting a refusal as a write.
             if output_format.is_json() {
-                return json_result(json!({
+                return Ok(as_tool_error(json_result(json!({
                     "title": title,
                     "permalink": Value::Null,
                     "file_path": Value::Null,
                     "checksum": Value::Null,
                     "action": "created",
                     "error": "SECURITY_VALIDATION_ERROR",
-                }));
+                }))?));
             }
-            return Ok(text_result(format!(
+            return Ok(as_tool_error(text_result(format!(
                 "# Error\n\nDirectory path '{directory}' is not allowed - paths must stay within \
                  project boundaries"
-            )));
+            ))));
         }
 
         // `note_type` supplies the frontmatter `type` unless the content already
@@ -769,6 +1256,9 @@ impl<'a> McpServer<'a> {
         // note: append `.md` when the caller gives a bare title.
         let file_name = if title.to_ascii_lowercase().ends_with(".md") {
             title.clone()
+        } else if self.config.kebab_filenames {
+            // Reference `kebab_filenames`: generated filenames follow the permalink slug.
+            format!("{}.md", generate_permalink(&title))
         } else {
             format!("{title}.md")
         };
@@ -788,35 +1278,54 @@ impl<'a> McpServer<'a> {
         let generated_permalink = generate_permalink(&title);
         if existed && !overwrite {
             // note: keep a deterministic permalink in the conflict response.
+            // Upstream 0.24.0 (#1683): the conflict is an MCP tool error, with the same
+            // JSON payload as before (`action: "conflict"`, `error: NOTE_ALREADY_EXISTS`).
             if output_format.is_json() {
-                return json_result(json!({
+                return Ok(as_tool_error(json_result(json!({
                     "title": title,
                     "permalink": generated_permalink,
                     "file_path": Value::Null,
                     "checksum": Value::Null,
                     "action": "conflict",
                     "error": "NOTE_ALREADY_EXISTS",
-                }));
+                }))?));
             }
-            return Ok(text_result(overwrite_error(
+            return Ok(as_tool_error(text_result(overwrite_error(
                 &title,
                 &generated_permalink,
                 &self.project_name,
-            )));
+            ))));
         }
 
         // note: persist only after all validation has passed.
         let written = {
             let mut notes = self.notes();
             notes
-                .write_note_with_type(
+                .write_note_guarded(
                     &file_path,
                     &content,
                     &metadata,
                     note_type.as_deref(),
                     overwrite,
+                    params.expected_checksum.as_deref(),
                 )
-                .await?
+                .await
+        };
+        let written = match written {
+            Ok(written) => written,
+            // Upstream 0.24.0 (#1642): a lost revision race writes nothing and answers
+            // with a conflict carrying the current checksum, as a tool error.
+            Err(Error::RevisionConflict { expected, current }) => {
+                return Ok(as_tool_error(revision_conflict_result(
+                    output_format,
+                    &title,
+                    &file_path,
+                    &expected,
+                    &current,
+                    &self.project_name,
+                )?));
+            }
+            Err(other) => return Err(other),
         };
         let action = if existed { "updated" } else { "created" };
         let entity = self
@@ -824,16 +1333,52 @@ impl<'a> McpServer<'a> {
             .entity_by_file_path(self.project_id, &written.file_path)
             .await?;
 
+        // Upstream 0.24.0 (#1422, #1636): the journal feeds the Wiki projector's log.
+        if let Some(entity) = &entity {
+            self.store
+                .record_change(
+                    self.project_id,
+                    entity.id,
+                    if existed { "update" } else { "create" },
+                    &written.file_path,
+                    None,
+                    None,
+                )
+                .await?;
+        }
+        if let Err(error) = self.sync_written_vectors(&written.file_path).await {
+            tracing::warn!(%error, path = %written.file_path, "write-time embedding failed");
+        }
+
+        // Upstream 0.24.0 (#1259, #1718): a *create* on a server with semantic search
+        // probes the vector index with the new note's title and opening content, and
+        // reports notes it looks like. This is an advisory, never an overwrite: the
+        // caller decides whether to merge, link, or ignore.
+        let similar = if action == "created" {
+            self.similar_notes(&title, &content, &written.file_path)
+                .await?
+        } else {
+            Vec::new()
+        };
+
         if output_format.is_json() {
-            // note: the MCP write path intentionally returns a null checksum.
-            return json_result(json!({
+            // Upstream 0.24.0 (#1586, #1683): the write reports the note's real
+            // checksum, which is the value `expected_checksum` compares against. It
+            // used to be `null`/`checksum: unknown`, so a guarded edit had nothing to
+            // send back.
+            let mut payload = json!({
                 "title": written.title,
                 "permalink": written.permalink,
                 "file_path": written.file_path,
-                // The reference's MCP write path never carries a checksum back.
-                "checksum": Value::Null,
+                "checksum": written.checksum,
                 "action": action,
-            }));
+            });
+            // The list is present only when there is something to say, so a caller that
+            // checks for it sees a create with no near-duplicates as a plain create.
+            if !similar.is_empty() {
+                payload["similar_notes"] = json!(similar);
+            }
+            return json_result(payload);
         }
 
         // note: text output also includes index-derived observations and relations.
@@ -900,6 +1445,31 @@ impl<'a> McpServer<'a> {
             summary.push("## Tags".to_owned());
             summary.push(format!("- {}", tags.join(", ")));
         }
+        // Upstream 0.24.0 (#1259): the advisory is phrased as a question, because the
+        // decision is the caller's, and it names the ways out rather than only the
+        // problem.
+        if !similar.is_empty() {
+            summary.push(String::new());
+            summary.push("## Similar existing notes".to_owned());
+            summary.push(String::new());
+            summary.push(
+                "This new note looks like notes that already exist. Did you mean to write to                  one of them?"
+                    .to_owned(),
+            );
+            summary.push(String::new());
+            for note in &similar {
+                summary.push(format!(
+                    "- {} (`{}`)",
+                    note["title"].as_str().unwrap_or_default(),
+                    note["permalink"].as_str().unwrap_or_default()
+                ));
+            }
+            summary.push(String::new());
+            summary.push(
+                "You can merge this content into an existing note with `edit_note` and delete                  this one, link the two with a relation, or ignore this message."
+                    .to_owned(),
+            );
+        }
         Ok(text_result(format!(
             "{}\n\n[Session: Using project '{}']",
             summary.join("\n"),
@@ -923,19 +1493,66 @@ impl<'a> McpServer<'a> {
         }
         let metadata = NoteMetadata::from_pairs(metadata_pairs(params.metadata())?);
         let output_format = params.output_format();
-        let (document, file_created) = {
+        let edited = {
             let mut notes = self.notes();
             notes
-                .edit_note_with_status(&identifier, operation, &content, &options, &metadata)
-                .await?
+                .edit_note_guarded(
+                    &identifier,
+                    operation,
+                    &content,
+                    &options,
+                    &metadata,
+                    params.expected_checksum.as_deref(),
+                )
+                .await
         };
+        let (document, file_created) = match edited {
+            Ok(result) => result,
+            // Upstream 0.24.0 (#1688): a refused edit is a tool error. A refusal comes
+            // only from a write that rolled back, so the append is not in the note.
+            Err(Error::RevisionConflict { expected, current }) => {
+                return Ok(as_tool_error(revision_conflict_result(
+                    output_format,
+                    &identifier,
+                    &identifier,
+                    &expected,
+                    &current,
+                    &self.project_name,
+                )?));
+            }
+            Err(other) => return Err(other),
+        };
+
+        // Upstream 0.24.0 (#1636): accepted edits and edit-created notes land in the
+        // journal too; the Wiki log is meant to list every accepted change.
+        if let Some(entity) = self
+            .store
+            .entity_by_file_path(self.project_id, &document.file_path)
+            .await?
+        {
+            self.store
+                .record_change(
+                    self.project_id,
+                    entity.id,
+                    if file_created { "create" } else { "edit" },
+                    &document.file_path,
+                    None,
+                    None,
+                )
+                .await?;
+        }
+        if let Err(error) = self.sync_written_vectors(&document.file_path).await {
+            tracing::warn!(%error, path = %document.file_path, "edit-time embedding failed");
+        }
 
         if output_format.is_json() {
             return json_result(json!({
                 "title": document.title,
                 "permalink": document.permalink,
                 "file_path": document.file_path,
-                "checksum": Value::Null,
+                // Upstream 0.24.0 (#1586): the real checksum, so a caller can chain a
+                // guarded edit without a second read.
+                "checksum": document.checksum,
                 "operation": <&str>::from(operation),
                 "fileCreated": file_created,
             }));
@@ -1096,6 +1713,26 @@ impl<'a> McpServer<'a> {
             let mut notes = self.notes();
             notes.move_note(&identifier, &destination).await?
         };
+        let previous_path = entity.file_path.clone();
+        if let Some(moved_entity) = self
+            .store
+            .entity_by_file_path(self.project_id, &moved.file_path)
+            .await?
+        {
+            self.store
+                .record_change(
+                    self.project_id,
+                    moved_entity.id,
+                    "move",
+                    &moved.file_path,
+                    Some(&previous_path),
+                    None,
+                )
+                .await?;
+        }
+        if let Err(error) = self.sync_written_vectors(&moved.file_path).await {
+            tracing::warn!(%error, path = %moved.file_path, "move-time embedding failed");
+        }
         move_result(
             output_format,
             json!({
@@ -1120,10 +1757,16 @@ impl<'a> McpServer<'a> {
         let prefix = identifier.trim_matches('/').trim_end_matches('/');
         let prefix_with_slash = format!("{prefix}/");
         let destination_prefix = destination.trim_matches('/').trim_end_matches('/');
-        let mut files: Vec<String> = crate::indexing::document::markdown_files(&self.vault)
+        // Upstream 0.24.0: directory operations act on the indexed entities, not on a
+        // fresh disk walk — that keeps them consistent with ignore rules and with what
+        // search/list_directory can actually see.
+        let mut files: Vec<String> = self
+            .store
+            .directory_rows(self.project_id, prefix)
+            .await?
             .into_iter()
-            .map(|(relative, _)| relative)
-            .filter(|path| path.starts_with(&prefix_with_slash))
+            .map(|row| row.file_path)
+            .filter(|path| prefix.is_empty() || path.starts_with(&prefix_with_slash))
             .collect();
         files.sort();
 
@@ -1134,7 +1777,28 @@ impl<'a> McpServer<'a> {
             let target = format!("{destination_prefix}/{suffix}");
             let mut notes = self.notes();
             match notes.move_note(file, &target).await {
-                Ok(_) => moved.push(target),
+                Ok(_) => {
+                    if let Some(entry) = self
+                        .store
+                        .entity_by_file_path(self.project_id, &target)
+                        .await?
+                    {
+                        self.store
+                            .record_change(
+                                self.project_id,
+                                entry.id,
+                                "move",
+                                &target,
+                                Some(file),
+                                None,
+                            )
+                            .await?;
+                    }
+                    if let Err(error) = self.sync_written_vectors(&target).await {
+                        tracing::warn!(%error, path = %target, "directory-move embedding failed");
+                    }
+                    moved.push(target);
+                }
                 Err(_) => failed.push(file.clone()),
             }
         }
@@ -1224,10 +1888,43 @@ impl<'a> McpServer<'a> {
                 Ok(text_result("false"))
             };
         };
+        // A locked note refuses before the journal can claim a delete that never
+        // happened; the lock check reads the file, as the delete itself does.
+        if let Ok(content) = std::fs::read_to_string(self.vault.join(&entity.file_path))
+            && crate::markdown::frontmatter::text_is_locked(&content)
+        {
+            return Err(Error::Locked {
+                path: entity.file_path.clone(),
+            });
+        }
+        // Upstream 0.24.0 (#1636): a delete records its actor in the accepted-change
+        // journal, as creates, updates, edits and moves already did. The row is written
+        // *before* the entity row goes away, because the journal's `entity_id` references
+        // it: recording after the delete would either violate the foreign key or lose the
+        // link the log needs. A local runtime supplies no actor, so the column stays NULL
+        // and the vault gains no provenance it did not ask for.
+        self.store
+            .record_change(
+                self.project_id,
+                entity.id,
+                "delete",
+                &entity.file_path,
+                None,
+                None,
+            )
+            .await?;
         {
             let mut notes = self.notes();
             notes.delete_note(&entity.file_path).await?;
         }
+        self.store
+            .delete_entity_vectors(self.project_id, entity.id)
+            .await?;
+        // Surviving notes' relation rows may still name this target; rebuild them so
+        // search stops surfacing the deleted note.
+        self.store
+            .refresh_relation_search_rows(self.project_id)
+            .await?;
         if output_format.is_json() {
             return json_result(json!({
                 "deleted": true,
@@ -1253,21 +1950,50 @@ impl<'a> McpServer<'a> {
             .trim_end_matches('/')
             .to_owned();
         let prefix_with_slash = format!("{prefix}/");
-        let mut files: Vec<String> = crate::indexing::document::markdown_files(&self.vault)
+        // The index is the snapshot: never-indexed or ignored files are not notes this
+        // tool should delete, and every delete below goes through the same reindex path.
+        let mut files: Vec<String> = self
+            .store
+            .directory_rows(self.project_id, &prefix)
+            .await?
             .into_iter()
-            .map(|(relative, _)| relative)
-            .filter(|path| path.starts_with(&prefix_with_slash))
+            .map(|row| row.file_path)
+            .filter(|path| prefix.is_empty() || path.starts_with(&prefix_with_slash))
             .collect();
         files.sort();
+
+        // Upstream 0.24.0: a directory delete is all-or-nothing on locks — one locked
+        // note refuses the whole directory rather than letting the others disappear.
+        for file in &files {
+            if let Ok(content) = std::fs::read_to_string(self.vault.join(file))
+                && crate::markdown::frontmatter::text_is_locked(&content)
+            {
+                return Err(Error::Locked { path: file.clone() });
+            }
+        }
 
         let mut deleted: Vec<String> = Vec::new();
         let mut failed: Vec<String> = Vec::new();
         for file in &files {
+            if let Some(entry) = self
+                .store
+                .entity_by_file_path(self.project_id, file)
+                .await?
+            {
+                self.store
+                    .delete_entity_vectors(self.project_id, entry.id)
+                    .await?;
+            }
             let mut notes = self.notes();
             match notes.delete_note(file).await {
                 Ok(_) => deleted.push(file.clone()),
                 Err(_) => failed.push(file.clone()),
             }
+        }
+        if !deleted.is_empty() {
+            self.store
+                .refresh_relation_search_rows(self.project_id)
+                .await?;
         }
 
         if output_format.is_json() {
@@ -1331,22 +2057,58 @@ impl<'a> McpServer<'a> {
     }
 
     async fn search_notes(&mut self, params: &SearchNotesParams) -> Result<Value> {
+        // `tag:` shorthand is a tool-level argument, not FTS syntax: strip it before
+        // the mode is chosen so vector/hybrid searches see the tags instead of text.
+        let mut normalized = params.clone();
+        let (query, tags) =
+            extract_tag_shorthand(normalized.query.as_deref(), normalized.tags.take());
+        normalized.query = query;
+        normalized.tags = tags;
+        let params = &normalized;
+
         let query = params.query.clone();
         let output_format = params.output_format();
-        if params.search_all_projects.unwrap_or(false) {
+        // `projects` implies the cross-project path even without `search_all_projects`:
+        // naming any project has to be honored through the merge, and an unknown name must
+        // fail the call rather than be ignored. A per-call `project`/`project_id` route
+        // wins: the reference searches only that project even when `search_all_projects`
+        // is also set.
+        let routed = !self.constrained && (params.project.is_some() || params.project_id.is_some());
+        // `search_all_projects` on a constrained server still takes the merged-page shape
+        // (so the labels match the reference), but the merge is narrowed to the pinned
+        // project below.
+        let spans_projects = !routed
+            && (params.search_all_projects.unwrap_or(false)
+                || params
+                    .projects
+                    .as_ref()
+                    .is_some_and(|projects| !projects.is_empty()));
+        if spans_projects {
             return self.search_all_projects(params, output_format).await;
         }
+        let compact = params.compact.unwrap_or(false);
         match self.search_outcome(params).await? {
             SearchOutcome::Payload(payload) => {
+                let payload = if compact {
+                    compact_search_payload(payload)
+                } else {
+                    payload
+                };
                 if output_format.is_json() {
                     return json_result(payload);
                 }
-                Ok(text_result(render_search_markdown(
-                    &payload,
-                    &self.project_name,
-                    query.as_deref(),
-                    Some(&self.project_external_id),
-                )))
+                // Upstream 0.24.0 (#1534): tell "no match" from "nothing indexed". The
+                // count is cheap and already cached by SQLite.
+                let counts = self.store.counts(self.project_id).await?;
+                Ok(text_result(
+                    crate::application::search_text::render_search_markdown_with_index_state(
+                        &payload,
+                        &self.project_name,
+                        query.as_deref(),
+                        Some(&self.project_external_id),
+                        counts.entities == 0,
+                    ),
+                ))
             }
             // Guidance is returned as text whatever `output_format` asked for: the
             // reference only consults it on the success path.
@@ -1362,7 +2124,18 @@ impl<'a> McpServer<'a> {
     /// payload; and the semantic modes need an embedding runtime, so without one they
     /// say so instead of quietly running a text search.
     async fn search_outcome(&mut self, params: &SearchNotesParams) -> Result<SearchOutcome> {
-        self.search_outcome_for(self.project_id, params).await
+        match self.search_outcome_for(self.project_id, params).await? {
+            SearchOutcome::Payload(mut payload) => {
+                stamp_project_fields(
+                    &mut payload,
+                    self.project_id,
+                    &self.project_external_id,
+                    None,
+                );
+                Ok(SearchOutcome::Payload(payload))
+            }
+            guidance => Ok(guidance),
+        }
     }
 
     /// Search every registered project and merge the pages.
@@ -1388,7 +2161,46 @@ impl<'a> McpServer<'a> {
             .max(1)
             .min(u64::from(u32::MAX)) as u32;
         let per_project_page_size = page.saturating_mul(page_size);
-        let projects = self.store.projects().await?;
+        let all_projects = self.store.projects().await?;
+        let projects: Vec<crate::storage::records::ProjectRow> = if self.constrained {
+            // Single-project mode: the fan-out shape is kept for labels/paging, but only
+            // the pinned project may contribute rows.
+            all_projects
+                .iter()
+                .filter(|project| project.id == self.project_id)
+                .cloned()
+                .collect()
+        } else {
+            // Upstream 0.24.0 (#1558): `projects` narrows the search to a chosen subset,
+            // by name or external id. An unknown name is an error, not a silently
+            // narrower search — a typo would otherwise read as "that project has
+            // nothing".
+            match &params.projects {
+                Some(wanted) if !wanted.is_empty() => {
+                    let mut selected = Vec::with_capacity(wanted.len());
+                    for name in wanted {
+                        let found = all_projects
+                            .iter()
+                            .find(|project| project.name == *name || project.external_id == *name);
+                        let Some(found) = found else {
+                            return Err(Error::InvalidArgument {
+                                message: format!(
+                                    "unknown project '{name}'. Known projects: {}",
+                                    all_projects
+                                        .iter()
+                                        .map(|project| project.name.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                ),
+                            });
+                        };
+                        selected.push(found.clone());
+                    }
+                    selected
+                }
+                _ => all_projects,
+            }
+        };
 
         let mut merged: Vec<Value> = Vec::new();
         let mut total = 0usize;
@@ -1423,13 +2235,25 @@ impl<'a> McpServer<'a> {
             };
             total_is_exact &= payload["total_is_exact"] == json!(true);
             any_project_has_more |= payload["has_more"] == json!(true);
-            merged.extend(rows);
+            // Upstream 0.24.0 (#1558): every row on a page that spans projects says which
+            // project it came from, so the next call can be routed to the right one.
+            let mut payload = json!({ "results": rows });
+            stamp_project_fields(
+                &mut payload,
+                project.id,
+                &project.external_id,
+                Some(&project.name),
+            );
+            merged.extend(payload["results"].as_array().cloned().unwrap_or_default());
         }
 
-        // Stable descending sort: ties keep project order, then result order.
+        // Stable descending sort by strength: bm25 is negative in SQLite, so the
+        // magnitude is what compares across text and semantic modes (reference
+        // `_result_score`).
         merged.sort_by(|left, right| {
             score_of(right)
-                .partial_cmp(&score_of(left))
+                .abs()
+                .partial_cmp(&score_of(left).abs())
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
@@ -1450,6 +2274,11 @@ impl<'a> McpServer<'a> {
             "total_is_exact": total_is_exact,
             "has_more": any_project_has_more || total > end || merged.len() > end,
         });
+        let payload = if params.compact.unwrap_or(false) {
+            compact_search_payload(payload)
+        } else {
+            payload
+        };
         if output_format.is_json() {
             return json_result(payload);
         }
@@ -1475,7 +2304,24 @@ impl<'a> McpServer<'a> {
             .map(str::trim)
             .unwrap_or_default()
             .to_owned();
-        let raw_search_type = params.search_type.as_deref().unwrap_or("text").to_owned();
+        let raw_search_type = match params.search_type.as_deref() {
+            Some(value) => value.to_owned(),
+            // Upstream 0.24.1: an un-typed search uses the configured default, else
+            // `hybrid` when a semantic runtime is available, else `text`; a Boolean
+            // expression always stays text.
+            None if !effective_query.is_empty()
+                && crate::search::query::has_boolean_operators(&effective_query) =>
+            {
+                "text".to_owned()
+            }
+            None => self.default_search_type.clone().unwrap_or_else(|| {
+                if self.provider.is_some() {
+                    "hybrid".to_owned()
+                } else {
+                    "text".to_owned()
+                }
+            }),
+        };
 
         let supplied_entity_types = params.entity_types();
         let mut options = self.search_options(params)?;
@@ -1526,6 +2372,16 @@ impl<'a> McpServer<'a> {
                     }
                 }
             }
+        }
+
+        // Upstream 0.24.0 (#1683): a query with AND/OR/NOT runs as full text unless the
+        // caller named a search_type. The vector half of a hybrid search ignores Boolean
+        // operators, so honoring one there silently answered a different question.
+        if raw_search_type == "text"
+            && !effective_query.is_empty()
+            && crate::search::query::has_boolean_operators(&effective_query)
+        {
+            mode = SearchMode::Text;
         }
 
         if !has_search_criteria(&options, supplied_entity_types) {
@@ -1621,15 +2477,6 @@ impl<'a> McpServer<'a> {
         for value in params.tags() {
             options.tags.push(value.clone());
         }
-        // The reference's implicit default: a category filter scopes the search to
-        // observation rows, because categories only exist there.
-        let entity_types = params.entity_types();
-        options.entity_types = if entity_types.is_empty() {
-            crate::search::default_entity_types(&options.categories)
-        } else {
-            let names: Vec<&str> = entity_types.iter().map(String::as_str).collect();
-            parse_entity_type_names(&names)?
-        };
         if let Some(status) = params.status.as_deref() {
             options.status = Some(status.to_owned());
         }
@@ -1637,15 +2484,68 @@ impl<'a> McpServer<'a> {
             // An unparsable bound means "no date filter", as in the reference.
             options.after_date = crate::domain::dateparser::parse_after_date(after);
         }
+        // Upstream 0.24.0 (#1676): the filter object is parsed into typed comparisons,
+        // so `$gte`, `$in`, `$contains`, `$exists`, bare operator names and several
+        // operators on one field all work. An unusable filter fails the call here
+        // rather than silently widening it.
         if let Some(filters) = params.metadata_filters() {
-            for (key, value) in filters {
-                let key = if key == "note_type" { "type" } else { key };
-                let value = value
-                    .as_str()
-                    .map_or_else(|| value.to_string(), str::to_owned);
-                options.metadata_filters.insert(key.to_owned(), value);
-            }
+            options.metadata_filters =
+                crate::search::filters::parse_metadata_filters(&Value::Object(filters.clone()))?;
         }
+        // Upstream 0.24.0 (#1426): valid-time filters. A malformed value is refused rather
+        // than ignored — silently dropping a time bound answers a different question.
+        if let Some(instant) = params.valid_at.as_deref() {
+            let Some(date) = crate::domain::valid_time::normalize_date(instant) else {
+                return Err(Error::InvalidArgument {
+                    message: format!("valid_at is not a date: '{instant}'. Use YYYY-MM-DD."),
+                });
+            };
+            options.valid_at = Some(date);
+        }
+        if let Some((start, end)) = params.valid_overlaps() {
+            let (Some(start), Some(end)) = (
+                crate::domain::valid_time::normalize_date(&start),
+                crate::domain::valid_time::normalize_date(&end),
+            ) else {
+                return Err(Error::InvalidArgument {
+                    message: "valid_overlaps needs two dates: [start, end]".to_owned(),
+                });
+            };
+            if start >= end {
+                return Err(Error::InvalidArgument {
+                    message: format!("valid_overlaps start {start} must be before end {end}"),
+                });
+            }
+            options.valid_overlaps = Some((start, end));
+        }
+        if let Some(raw) = params.time_kind.as_deref() {
+            let Some(kind) = crate::domain::valid_time::TimeKind::parse(raw) else {
+                return Err(Error::InvalidArgument {
+                    message: format!(
+                        "invalid time_kind '{raw}'. Valid options: effective, valid, \
+                         occurred, due, mentioned"
+                    ),
+                });
+            };
+            options.time_kind = Some(kind);
+        }
+        // The reference's implicit default: a category filter scopes the search to
+        // observation rows, because categories only exist there. A valid-time filter does
+        // the same for the same reason (upstream 0.24.0 #1426) — and it is resolved here,
+        // after the time filters are known, so the scope sees them. An explicit
+        // `entity_types` always wins.
+        let entity_types = params.entity_types();
+        options.entity_types = if entity_types.is_empty() {
+            crate::search::implicit_entity_types(
+                &options.categories,
+                options.valid_at.as_deref(),
+                options.valid_overlaps.as_ref(),
+                options.time_kind,
+            )
+        } else {
+            let names: Vec<&str> = entity_types.iter().map(String::as_str).collect();
+            parse_entity_type_names(&names)?
+        };
         Ok(options)
     }
 
@@ -1656,21 +2556,26 @@ impl<'a> McpServer<'a> {
         // default; `output_format="text"` opts into the markdown artifact.
         let output_format = params.output_format();
         let options = ContextOptions {
-            depth: params.depth.unwrap_or(1) as u32,
-            max_related: params.max_related.unwrap_or(10) as u32,
-            page: params.page.unwrap_or(1) as u32,
-            page_size: params.page_size.unwrap_or(10) as u32,
+            // Clamp rather than truncate, so a value above `u32::MAX` still fails the
+            // range validation instead of wrapping into an accepted one.
+            depth: params.depth.unwrap_or(1).min(u64::from(u32::MAX)) as u32,
+            max_related: params.max_related.unwrap_or(10).min(u64::from(u32::MAX)) as u32,
+            page: params.page.unwrap_or(1).min(u64::from(u32::MAX)) as u32,
+            page_size: params.page_size.unwrap_or(10).min(u64::from(u32::MAX)) as u32,
             since: Some(timeframe::parse_timeframe(timeframe)?),
         };
         let graph = build_context(self.store, self.project_id, &url, &options).await?;
+        let mut response = serde_json::to_value(&graph)?;
+        if params.compact.unwrap_or(false) {
+            response = compact_context_payload(response);
+        }
         if output_format == OutputFormat::Text {
-            let response = serde_json::to_value(&graph)?;
             return Ok(text_result(crate::application::context::render_markdown(
                 &response,
                 &self.project_name,
             )));
         }
-        json_result(serde_json::to_value(graph)?)
+        json_result(response)
     }
 
     async fn list_directory(&mut self, params: &ListDirectoryParams) -> Result<Value> {
@@ -1683,10 +2588,10 @@ impl<'a> McpServer<'a> {
             .transpose()?;
         let options = DirectoryOptions {
             dir_name: dir_name.clone(),
-            depth: params.depth.unwrap_or(1) as u32,
+            depth: params.depth.unwrap_or(1).min(u64::from(u32::MAX)) as u32,
             file_name_glob: params.file_name_glob().map(str::to_owned),
             sort,
-            page: params.page.unwrap_or(1) as u32,
+            page: params.page.unwrap_or(1).min(u64::from(u32::MAX)) as u32,
             page_size,
         };
         let listing = list_directory(self.store, self.project_id, &options).await?;
@@ -1698,6 +2603,865 @@ impl<'a> McpServer<'a> {
         )))
     }
 
+    /// `resources/list` — the note resources plus the manual.
+    ///
+    /// Upstream 0.24.0 (#610): every `memory://` URL the server hands out answers
+    /// `resources/read`, and each manual page is a concrete resource so a client that
+    /// browses `resources/list` sees it with its summary.
+    fn resources_list(&self) -> Value {
+        let mut resources: Vec<Value> = Vec::new();
+        // The project info resource, which is what a client asks for first.
+        resources.push(json!({
+            "uri": format!("memory://local/{}/info", self.project_name),
+            "name": format!("{} project info", self.project_name),
+            "description": "Project name, permalink, and index counts.",
+            "mimeType": "application/json",
+        }));
+        // The onboarding guide the server instructions point at.
+        resources.push(json!({
+            "uri": "memory://ai_assistant_guide",
+            "name": "ai assistant guide",
+            "description": "Bootstrap an AI assistant on Auto Memory and how to work with the user's notes.",
+            "mimeType": "text/markdown",
+        }));
+        // The manual index and one resource per page.
+        resources.push(json!({
+            "uri": "memory://man",
+            "name": "Auto Memory manual",
+            "description": "One section-3 page per MCP tool.",
+            "mimeType": "text/markdown",
+        }));
+        for page in crate::application::manual::pages() {
+            resources.push(json!({
+                "uri": format!("memory://man/{}", page.name),
+                "name": format!("{}(3)", page.name),
+                "description": page.summary,
+                "mimeType": "text/markdown",
+            }));
+        }
+        json!({ "resources": resources })
+    }
+
+    /// `resources/templates/list` — the URI shapes a client can construct.
+    fn resource_templates_list(&self) -> Value {
+        json!({
+            "resourceTemplates": [
+                {
+                    "uriTemplate": "memory://{project}/{path}",
+                    "name": "note",
+                    "description": "A note's raw markdown by project-relative path.",
+                    "mimeType": "text/markdown",
+                },
+                {
+                    "uriTemplate": "memory://man/{page}",
+                    "name": "manual page",
+                    "description": "One section-3 page per MCP tool.",
+                    "mimeType": "text/markdown",
+                },
+                {
+                    "uriTemplate": "memory://{project}/info",
+                    "name": "project info",
+                    "description": "Project name, permalink, and index counts.",
+                    "mimeType": "application/json",
+                },
+            ]
+        })
+    }
+
+    /// `resources/read` — the note's raw markdown, or a manual page.    ///
+    /// `memory://<project>/<path>` returns the note's raw markdown with its frontmatter,
+    /// accepting a permalink, title, or file path. A miss points at `search_notes`; a
+    /// binary file points at `read_content`.
+    async fn resources_read(&mut self, params: &Value) -> Result<Value> {
+        let uri = params["uri"].as_str().unwrap_or_default();
+        let Some(rest) = uri.strip_prefix("memory://") else {
+            return Err(Error::InvalidArgument {
+                message: format!("unsupported resource URI '{uri}'. Expected memory://"),
+            });
+        };
+        // Reference canonical form uses the `local` workspace sentinel:
+        // `memory://local/<project>/info` / `memory://local/<project>/<path>`.
+        let rest = rest.strip_prefix("local/").unwrap_or(rest);
+        // The manual is matched first: `memory://man/...` would otherwise look like a
+        // project named `man`.
+        if rest == "man" {
+            return Ok(resource_contents(
+                uri,
+                "text/markdown",
+                crate::application::manual::render_index(),
+            ));
+        }
+        if let Some(page) = rest.strip_prefix("man/") {
+            return match crate::application::manual::find(page) {
+                Some(page) => Ok(resource_contents(
+                    uri,
+                    "text/markdown",
+                    page.body.to_owned(),
+                )),
+                None => Ok(resource_contents(
+                    uri,
+                    "text/markdown",
+                    format!("No manual entry for '{page}'. Try memory://man."),
+                )),
+            };
+        }
+        if rest == "ai_assistant_guide" {
+            return Ok(resource_contents(
+                uri,
+                "text/markdown",
+                AI_ASSISTANT_GUIDE.to_owned(),
+            ));
+        }
+        // `<project>/<path>`: strip the project prefix, then resolve inside it.
+        let trimmed = rest.trim_matches('/');
+        let (project, path) = match trimmed.split_once('/') {
+            Some((project, path)) => (project, path),
+            None => (trimmed, ""),
+        };
+        // `<project>/<project>/info` is the canonical form, and `<project>/info` the
+        // shorthand a caller writes when it already knows which project it means.
+        if path.is_empty() || path == "info" || path == format!("{project}/info") {
+            let counts = self.store.counts(self.project_id).await?;
+            return Ok(resource_contents(
+                uri,
+                "application/json",
+                serde_json::to_string_pretty(&json!({
+                    "name": self.project_name,
+                    "permalink": self.permalink,
+                    "external_id": self.project_external_id,
+                    "entities": counts.entities,
+                    "observations": counts.observations,
+                    "relations": counts.relations,
+                }))?,
+            ));
+        }
+        if project != self.project_name {
+            return Ok(resource_contents(
+                uri,
+                "text/markdown",
+                format!(
+                    "# Not Found\n\nNo project named '{project}' in this server. This \
+                     server is pinned to '{}'.",
+                    self.project_name
+                ),
+            ));
+        }
+        match self.read_note_source(path).await? {
+            Some((_, raw)) => Ok(resource_contents(uri, "text/markdown", raw)),
+            None => Ok(resource_contents(
+                uri,
+                "text/markdown",
+                format!(
+                    "# Not Found\n\nNo note at '{path}'. Try search_notes to find it, or \
+                     read_content for a binary file."
+                ),
+            )),
+        }
+    }
+
+    /// `prompts/list` — the reference's four prompts.
+    fn prompts_list(&self) -> Value {
+        json!({
+            "prompts": [
+                {
+                    "name": "getting_started",
+                    "description": "How to use this knowledge base: what to write, how to search, and which tool to reach for.",
+                    "arguments": [{
+                        "name": "project",
+                        "description": "Project to orient in (defaults to the session's project).",
+                        "required": false,
+                    }],
+                },
+                {
+                    "name": "search_knowledge_base",
+                    "description": "Search across all content in the knowledge base.",
+                    "arguments": [
+                        {"name": "query", "description": "The search text.", "required": true},
+                        {"name": "timeframe", "description": "How far back to search (e.g. '7d').", "required": false},
+                    ],
+                },
+                {
+                    "name": "recent_activity",
+                    "description": "Get recent activity from the project.",
+                    "arguments": [
+                        {"name": "timeframe", "description": "How far back to look (e.g. '7d').", "required": false},
+                        {"name": "project", "description": "Project to inspect.", "required": false},
+                    ],
+                },
+                {
+                    "name": "continue_conversation",
+                    "description": "Continue a previous conversation.",
+                    "arguments": [
+                        {"name": "topic", "description": "Topic or keyword to search for.", "required": false},
+                        {"name": "timeframe", "description": "How far back to look (e.g. '7d').", "required": false},
+                    ],
+                },
+            ]
+        })
+    }
+
+    /// `prompts/get` — the onboarding, search, activity and continuation prompts.
+    async fn prompts_get(&mut self, params: &Value) -> Result<Value> {
+        let name = params["name"].as_str().unwrap_or_default();
+        let arguments = params["arguments"].as_object();
+        let argument = |key: &str| {
+            arguments
+                .and_then(|arguments| arguments.get(key))
+                .and_then(Value::as_str)
+        };
+        match name {
+            "getting_started" => {
+                let project = argument("project").unwrap_or(&self.project_name);
+                Ok(prompt_payload(
+                    "How to use this knowledge base",
+                    format!(
+                        "# Getting started with {project}\n\n\
+                         This server exposes a Markdown knowledge base. The notes are the \
+                         source of truth; the index is derived from them.\n\n\
+                         ## Writing\n\n\
+                         - `write_note` creates a note. Pass `expected_checksum` with \
+                         `overwrite=True` to replace only the revision you read.\n\
+                         - `edit_note` appends, prepends, or replaces part of a note.\n\
+                         - An observation is a line like `- [decision] text`; a relation is \
+                         `- relates_to [[Other Note]]`. Those two patterns are what make \
+                         the note searchable as knowledge rather than text.\n\
+                         - An observation may say when it holds: \
+                         `- [decision] @effective:2026-06-10 text`.\n\n\
+                         ## Reading\n\n\
+                         - `search_notes` first; it is the fastest way to find out whether \
+                         something is already known. `compact=True` returns identifiers \
+                         without bodies.\n\
+                         - `read_note` for one note, `build_context` to traverse its \
+                         relations.\n\
+                         - `cat`, `grep`, `ls`, `find`, `tail` for shell-shaped access.\n\
+                         - `man` for any tool's full contract before first use.\n\n\
+                         ## Before writing\n\n\
+                         Search first. If the knowledge exists, extend that note with \
+                         `edit_note` rather than creating a near-duplicate."
+                    ),
+                ))
+            }
+            "search_knowledge_base" => {
+                let Some(query) = argument("query").filter(|query| !query.trim().is_empty()) else {
+                    return Err(Error::InvalidArgument {
+                        message: "search_knowledge_base requires a query".to_owned(),
+                    });
+                };
+                self.search_prompt(query, argument("timeframe")).await
+            }
+            "recent_activity" => Ok(prompt_payload(
+                "Recent activity context",
+                recent_activity_prompt(argument("timeframe").unwrap_or("7d")),
+            )),
+            "continue_conversation" => {
+                match argument("topic").filter(|topic| !topic.trim().is_empty()) {
+                    Some(topic) => self.search_prompt(topic, argument("timeframe")).await,
+                    None => Ok(prompt_payload(
+                        "Continue from recent activity",
+                        recent_activity_prompt(argument("timeframe").unwrap_or("7d")),
+                    )),
+                }
+            }
+            other => Err(Error::InvalidArgument {
+                message: format!(
+                    "unknown prompt '{other}'. Available: getting_started, \
+                     search_knowledge_base, recent_activity, continue_conversation"
+                ),
+            }),
+        }
+    }
+
+    /// Search the index and render the result page as prompt guidance.
+    async fn search_prompt(&mut self, query: &str, timeframe: Option<&str>) -> Result<Value> {
+        let mut options = TextSearchOptions {
+            query: Some(query.to_owned()),
+            page: 1,
+            page_size: 20,
+            ..TextSearchOptions::default()
+        };
+        if let Some(timeframe) = timeframe {
+            options.after_date = crate::domain::dateparser::parse_after_date(timeframe);
+        }
+        let page = self.store.search_text(self.project_id, &options).await?;
+        let mut text = format!("# Search Results: \"{query}\"\n\n");
+        if page.results.is_empty() {
+            text.push_str(&format!("No results found for '{query}'.\n"));
+        } else {
+            text.push_str(&format!("Found {} results:\n\n", page.results.len()));
+            for row in &page.results {
+                text.push_str(&format!("- **{}**", row.title));
+                if let Some(permalink) = &row.permalink {
+                    text.push_str(&format!("\n  permalink: {permalink}"));
+                }
+                if let Some(content) = &row.content {
+                    let excerpt: String = content.chars().take(200).collect();
+                    text.push_str(&format!("\n  {excerpt}"));
+                }
+                text.push('\n');
+            }
+        }
+        text.push_str(
+            "\n---\n\n## Next Steps\n\n\
+             1. **Read a specific note** — use `read_note(\"permalink\")`.\n\
+             2. **Build context** — use `build_context(\"memory://path\")`.\n\
+             3. **Refine search** — use `search_notes(\"refined query\")`.\n\
+             4. **Check recent activity** — use `recent_activity(timeframe=\"7d\")`.",
+        );
+        Ok(prompt_payload(
+            &format!("Search results for \"{query}\""),
+            text,
+        ))
+    }
+
+    /// Payloads for the rmcp HTTP transport, which shares this session's logic.
+    pub(crate) fn resource_list_payload(&self) -> Value {
+        self.resources_list()
+    }
+
+    pub(crate) fn resource_template_payload(&self) -> Value {
+        self.resource_templates_list()
+    }
+
+    pub(crate) async fn resource_read_payload(&mut self, uri: &str) -> Result<Value> {
+        self.resources_read(&json!({ "uri": uri })).await
+    }
+
+    pub(crate) fn prompt_list_payload(&self) -> Value {
+        self.prompts_list()
+    }
+
+    pub(crate) async fn prompt_get_payload(
+        &mut self,
+        name: &str,
+        arguments: Value,
+    ) -> Result<Value> {
+        self.prompts_get(&json!({ "name": name, "arguments": arguments }))
+            .await
+    }
+
+    /// Markdown paths in one vault, without reading note contents.
+    fn vault_paths_at(&self, vault: &std::path::Path) -> Vec<(String, std::path::PathBuf)> {
+        crate::indexing::document::markdown_files(vault)
+    }
+
+    /// Markdown notes under one vault, optionally narrowed to a file or directory.
+    ///
+    /// The POSIX tools read the vault rather than the index: `cat` and `grep` exist to show
+    /// a caller the file as it is, and a stale index would make them lie. Apply the path scope
+    /// before reading bodies, so a directory grep does not load unrelated notes.
+    fn vault_notes_at(
+        &self,
+        vault: &std::path::Path,
+        scope: Option<&str>,
+    ) -> Result<Vec<(String, String)>> {
+        let wanted = scope
+            .map(|path| path.trim_matches('/'))
+            .filter(|path| !path.is_empty());
+        let mut notes = Vec::new();
+        for (relative, path) in self.vault_paths_at(vault) {
+            if let Some(wanted) = wanted
+                && relative != wanted
+                && !relative.starts_with(&format!("{wanted}/"))
+            {
+                continue;
+            }
+            let body = match std::fs::read_to_string(&path) {
+                Ok(body) => body,
+                Err(error) => {
+                    tracing::warn!(path = %path.display(), %error, "skipping unreadable note");
+                    continue;
+                }
+            };
+            // The tools address the note body, so the frontmatter block is stripped the
+            // same way the index does it.
+            let body = match crate::markdown::serialize::split_frontmatter(&body)
+                .ok()
+                .flatten()
+            {
+                Some((_, body)) => body,
+                None => body,
+            };
+            notes.push((relative, body));
+        }
+        notes.sort_by(|left, right| left.0.cmp(&right.0));
+        Ok(notes)
+    }
+
+    /// Re-embed one written/moved note when a semantic runtime is attached.
+    ///
+    /// Reference accepted-note materialization embeds after indexing; doing it here
+    /// keeps a newly written note searchable semantically without a project-wide
+    /// `reindex --embeddings`. A failure is logged and never fails the write.
+    async fn sync_written_vectors(&mut self, file_path: &str) -> Result<()> {
+        let Some(provider) = self.provider.clone() else {
+            return Ok(());
+        };
+        let Some(entity) = self
+            .store
+            .entity_by_file_path(self.project_id, file_path)
+            .await?
+        else {
+            return Ok(());
+        };
+        let options = crate::indexing::IndexOptions::new(&self.permalink);
+        let mut service =
+            crate::indexing::IndexService::new(self.store, self.project_id, &self.vault, options);
+        service
+            .reindex_entity_embeddings(provider.as_ref(), entity.id)
+            .await?;
+        Ok(())
+    }
+
+    /// Notes a freshly created note looks like (upstream 0.24.0 #1259, #1718).
+    ///
+    /// The probe is the new note's title plus its opening content, embedded and searched
+    /// against the vector index. Three rules keep the advisory useful rather than noisy:
+    ///
+    /// - the threshold is **0.70**, not search's relevance floor (0.55): on the default
+    ///   model the nearest neighbour of almost any note clears 0.55, so that floor listed
+    ///   unrelated notes. Measured on the default model, a rewrite of an existing note
+    ///   scores 0.77–0.93 and an unrelated neighbour at most 0.67;
+    /// - notes the new note already links to are skipped — the caller has made the
+    ///   relationship explicit, so pointing it out is noise;
+    /// - no scores are reported. A near-duplicate and a merely related note land in the
+    ///   same band, so the decision belongs to the caller, which has the context the score
+    ///   does not.
+    ///
+    /// A server with no embedding runtime answers with an empty list rather than an error:
+    /// the note was written, and the advisory is not part of that contract.
+    async fn similar_notes(
+        &mut self,
+        title: &str,
+        content: &str,
+        written_path: &str,
+    ) -> Result<Vec<Value>> {
+        /// Similarity below which a neighbour is not worth mentioning on the default model.
+        const SIMILARITY_FLOOR: f32 = 0.70;
+        let Some(provider) = self.provider.as_ref() else {
+            return Ok(Vec::new());
+        };
+        // The probe is the title plus the body with any frontmatter removed, capped at
+        // the reference's 900 characters.
+        let probe = similarity_probe(title, content);
+        // The advisory is not part of the write contract: a provider that cannot
+        // embed the probe (an offline fixture, a model error) answers "no
+        // suggestions" instead of failing a note that was already written.
+        let Ok(query_vector) = provider.embed_query(&probe) else {
+            return Ok(Vec::new());
+        };
+        let options = crate::search::vector::VectorSearchOptions {
+            min_similarity: SIMILARITY_FLOOR,
+            page: 1,
+            page_size: 5,
+            // Generated notes (folder indexes, logs, run logs) are rewritten by
+            // their generator; nobody means to write into one.
+            metadata_filters: vec![crate::search::filters::FieldFilter {
+                key: "generated".to_owned(),
+                ops: vec![crate::search::filters::FilterOp::IsNull],
+            }],
+            ..crate::search::vector::VectorSearchOptions::default()
+        };
+        let page = crate::search::vector::search_vector(
+            self.store,
+            self.project_id,
+            &query_vector,
+            provider.model_name(),
+            &options,
+            None,
+        )
+        .await?;
+
+        // The relations the new note declares, so a note it already links to is skipped.
+        let linked: Vec<String> = crate::markdown::parse_document(written_path, content)
+            .map(|document| {
+                document
+                    .relations
+                    .iter()
+                    .map(|relation| relation.target.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok(select_similar_notes(
+            page.results,
+            written_path,
+            &linked,
+            SIMILARITY_FLOOR,
+            3,
+        ))
+    }
+
+    /// `cat` — print a note, one section of it, or a line range.
+    async fn cat_tool(&mut self, params: &CatParams) -> Result<Value> {
+        let path = required_str(params.path(), "path")?.to_owned();
+        let resolved =
+            crate::application::posix::resolve_path(self.store, &self.project_name, &path).await?;
+        let file_path = if resolved.relative.is_empty() {
+            path.clone()
+        } else {
+            resolved.relative.clone()
+        };
+        let absolute = std::path::PathBuf::from(&resolved.project.path).join(&file_path);
+        let raw = std::fs::read_to_string(&absolute).map_err(|error| Error::InvalidArgument {
+            message: if error.kind() == std::io::ErrorKind::NotFound {
+                format!("no such note: {file_path}")
+            } else {
+                format!("could not read {file_path}: {error}")
+            },
+        })?;
+        let (frontmatter, body) = match crate::markdown::serialize::split_frontmatter(&raw)
+            .ok()
+            .flatten()
+        {
+            Some((mapping, body)) => (Some(mapping), body),
+            None => (None, raw),
+        };
+        let options = crate::application::posix::CatOptions {
+            section: params.section.clone(),
+            start_line: params.start_line.map(|line| line as usize),
+            end_line: params.end_line.map(|line| line as usize),
+            max_chars: params
+                .max_chars
+                .or_else(|| params.max_tokens.map(|tokens| tokens.saturating_mul(4)))
+                .map(|chars| chars as usize),
+        };
+        let result = crate::application::posix::cat(&file_path, &body, &options)?;
+        let mut rendered = crate::application::posix::render_cat(&result);
+        // Reference `cat` includes frontmatter by default; a section or line range
+        // addresses the body, so the block is only prepended to a whole-note read.
+        if params.include_frontmatter.unwrap_or(true)
+            && params.section.is_none()
+            && params.start_line.is_none()
+            && params.end_line.is_none()
+            && let Some(mapping) = &frontmatter
+        {
+            rendered = format!(
+                "---\n{}---\n\n{rendered}",
+                crate::markdown::serialize::dump_yaml(mapping)
+            );
+        }
+        Ok(text_result(rendered))
+    }
+
+    /// `grep` — find matching lines, case-insensitively.
+    async fn grep_tool(&mut self, params: &GrepParams) -> Result<Value> {
+        let pattern = required_str(params.pattern.as_deref(), "pattern")?.to_owned();
+        let page_number = params.page.unwrap_or(1).max(1) as usize;
+        let page_size = params.page_size.unwrap_or(100).max(1) as usize;
+        // A mount-qualified path routes to that project before the literal or semantic
+        // search runs.
+        let mut scope_path = params.path.clone();
+        let mut scope_vault = self.vault.clone();
+        let mut scope_project_id = self.project_id;
+        if let Some(path) = scope_path.clone() {
+            let resolved =
+                crate::application::posix::resolve_path(self.store, &self.project_name, &path)
+                    .await?;
+            scope_vault = std::path::PathBuf::from(&resolved.project.path);
+            let Some(row) = self
+                .store
+                .projects()
+                .await?
+                .into_iter()
+                .find(|row| row.name == resolved.project.name)
+            else {
+                return Err(Error::InvalidArgument {
+                    message: format!("project not found: {}", resolved.project.name),
+                });
+            };
+            scope_project_id = row.id;
+            scope_path = (!resolved.relative.is_empty()).then_some(resolved.relative);
+        }
+        if params.semantic.unwrap_or(false) {
+            let Some(provider) = self.provider.clone() else {
+                return Err(Error::InvalidArgument {
+                    message: "semantic grep requires an embedding runtime; start the server \
+                              with --model-cache or --embedding-fixture"
+                        .to_owned(),
+                });
+            };
+            let query_vector = provider.embed_query(&pattern)?;
+            let options = crate::search::vector::VectorSearchOptions {
+                page: page_number as u32,
+                page_size: page_size as u32,
+                ..crate::search::vector::VectorSearchOptions::default()
+            };
+            let page = search_hybrid(
+                self.store,
+                scope_project_id,
+                &pattern,
+                &query_vector,
+                provider.model_name(),
+                &options,
+                None,
+            )
+            .await?;
+            if page.results.is_empty() {
+                return Ok(text_result(format!("No matches for '{pattern}'.")));
+            }
+            let lines: Vec<String> = page
+                .results
+                .iter()
+                .map(|row| {
+                    let detail = row
+                        .matched_chunk
+                        .as_deref()
+                        .or(row.content.as_deref())
+                        .unwrap_or(&row.title);
+                    format!("{}: {detail}", row.file_path)
+                })
+                .collect();
+            return Ok(text_result(lines.join("\n")));
+        }
+        // A `path` narrows the search the same way a shell path argument does: a file
+        // matches exactly, a directory prefix matches everything under it. Narrow before
+        // opening the files so scoped grep never reads unrelated note bodies.
+        let scope = scope_path
+            .as_deref()
+            .filter(|path| !matches!(*path, "/" | ""));
+        let scoped = self.vault_notes_at(&scope_vault, scope)?;
+        let context_lines = params.context_lines.unwrap_or(0) as usize;
+        let max_matches = params.max_matches.unwrap_or(100).min(1000) as usize;
+        let found = crate::application::posix::grep(&scoped, &pattern, context_lines, max_matches);
+        let start = (page_number - 1).saturating_mul(page_size);
+        let found: Vec<_> = found.into_iter().skip(start).take(page_size).collect();
+        let rendered = crate::application::posix::render_grep(&found);
+        if rendered.is_empty() {
+            // Upstream 0.24.0 (#1685): grep matches keywords by default, so a pattern in no
+            // note returns no results rather than a nearest-neighbour list.
+            return Ok(text_result(format!("No matches for '{pattern}'.")));
+        }
+        Ok(text_result(rendered))
+    }
+
+    /// `ls` — list a directory, with projects as mount points.
+    async fn ls_tool(&mut self, params: &LsParams) -> Result<Value> {
+        let path = params.path.as_deref().unwrap_or("/");
+        let trimmed = path.trim().trim_start_matches('/').trim_end_matches('/');
+        let start = (params.page() - 1).saturating_mul(params.page_size());
+        if trimmed.is_empty() {
+            // `ls /` lists the mounts, so a caller can see what it can reach.
+            let mounts = crate::application::posix::mounts(self.store).await?;
+            if mounts.is_empty() {
+                return Ok(text_result("No projects registered.".to_owned()));
+            }
+            let lines: Vec<String> = mounts
+                .iter()
+                .skip(start)
+                .take(params.page_size())
+                .map(|mount| format!("{}/  {}", mount.name, mount.path))
+                .collect();
+            return Ok(text_result(lines.join("\n")));
+        }
+        // A leading mount name lists that project's vault.
+        let resolved =
+            crate::application::posix::resolve_path(self.store, &self.project_name, path).await?;
+        let vault = std::path::PathBuf::from(&resolved.project.path);
+        let trimmed = resolved.relative.as_str();
+        let paths: Vec<String> = self
+            .vault_paths_at(&vault)
+            .into_iter()
+            .map(|(relative, _)| relative)
+            .collect();
+        let entries = crate::application::posix::ls(paths.iter().map(String::as_str), trimmed);
+        if entries.is_empty() {
+            return Ok(text_result(format!("No files in '{trimmed}'.")));
+        }
+        let lines: Vec<String> = entries
+            .iter()
+            .skip(start)
+            .take(params.page_size())
+            .map(|entry| {
+                if entry.is_directory {
+                    format!("{}/", entry.name)
+                } else {
+                    entry.name.clone()
+                }
+            })
+            .collect();
+        if lines.is_empty() {
+            return Ok(text_result(format!(
+                "No files in '{trimmed}' on this page."
+            )));
+        }
+        Ok(text_result(lines.join("\n")))
+    }
+
+    /// `find` — find notes by metadata predicates.
+    async fn find_tool(&mut self, params: &FindParams) -> Result<Value> {
+        let mut predicates = Vec::new();
+        for expression in params
+            .predicate
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .chain(params.meta.as_deref().unwrap_or_default())
+        {
+            predicates.push(crate::application::posix::MetadataPredicate::parse(
+                expression,
+            )?);
+        }
+        let fields = params.fields.clone().unwrap_or_default();
+        // A mount-qualified path routes the metadata scan to that project.
+        let mut scope = params.path.clone();
+        let mut project_id = self.project_id;
+        if let Some(path) = scope.clone() {
+            let resolved =
+                crate::application::posix::resolve_path(self.store, &self.project_name, &path)
+                    .await?;
+            let Some(row) = self
+                .store
+                .projects()
+                .await?
+                .into_iter()
+                .find(|row| row.name == resolved.project.name)
+            else {
+                return Err(Error::InvalidArgument {
+                    message: format!("project not found: {}", resolved.project.name),
+                });
+            };
+            project_id = row.id;
+            scope = (!resolved.relative.is_empty()).then_some(resolved.relative);
+        }
+        // Metadata comes from the index: `find` filters on frontmatter, which is exactly
+        // what the index stores.
+        let rows = self.store.entities_with_metadata(project_id).await?;
+        let notes: Vec<crate::application::posix::FindNote<'_>> = rows
+            .iter()
+            .map(|row| crate::application::posix::FindNote {
+                file_path: &row.file_path,
+                title: &row.title,
+                metadata: row.metadata.clone(),
+            })
+            .collect();
+        let scope = scope.as_deref().unwrap_or("");
+        let scoped: Vec<crate::application::posix::FindNote<'_>> = notes
+            .into_iter()
+            .filter(|note| {
+                if !matches!(scope, "" | "/") {
+                    let wanted = scope.trim_matches('/');
+                    if note.file_path != wanted
+                        && !note.file_path.starts_with(&format!("{wanted}/"))
+                    {
+                        return false;
+                    }
+                }
+                if let Some(pattern) = params.name.as_deref() {
+                    let name = note.file_path.rsplit('/').next().unwrap_or(note.file_path);
+                    if !crate::indexing::watcher::glob_match(pattern, name) {
+                        return false;
+                    }
+                }
+                if let Some(depth) = params.depth {
+                    let relative = if matches!(scope, "" | "/") {
+                        note.file_path
+                    } else {
+                        note.file_path
+                            .strip_prefix(scope.trim_matches('/'))
+                            .unwrap_or(note.file_path)
+                            .trim_start_matches('/')
+                    };
+                    if relative.split('/').count() as u64 > depth.max(1) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+        let hits = crate::application::posix::find(&scoped, &predicates, &fields);
+        let page = params.page.unwrap_or(1).max(1) as usize;
+        let page_size = params.page_size.unwrap_or(10).max(1) as usize;
+        let hits: Vec<_> = hits
+            .into_iter()
+            .skip((page - 1).saturating_mul(page_size))
+            .take(page_size)
+            .collect();
+        if hits.is_empty() {
+            return Ok(text_result("No notes match.".to_owned()));
+        }
+        Ok(text_result(crate::application::posix::render_find(&hits)))
+    }
+
+    /// `tail` — the last lines of recently updated notes.
+    async fn tail_tool(&mut self, params: &TailParams) -> Result<Value> {
+        let lines = params.lines();
+        if !(1..=100).contains(&lines) {
+            return Err(Error::InvalidArgument {
+                message: format!("lines must be between 1 and 100, got {lines}"),
+            });
+        }
+        // Reference `tail` lists recently changed notes, newest first; the search
+        // index's `updated_at DESC` order with no query text is exactly that view.
+        let mut options = TextSearchOptions {
+            query: None,
+            entity_types: vec![SearchItemType::Entity],
+            page: 1,
+            page_size: lines as u32,
+            ..TextSearchOptions::default()
+        };
+        options.after_date = crate::domain::dateparser::parse_after_date(params.timeframe());
+        let page = self.store.search_text(self.project_id, &options).await?;
+        let rows: Vec<Value> = page
+            .results
+            .iter()
+            .map(|row| {
+                json!({
+                    "type": <&str>::from(row.item_type),
+                    "title": row.title,
+                    "permalink": row.permalink,
+                    "file_path": row.file_path,
+                    "created_at": Value::Null,
+                    "updated_at": row.updated_at,
+                })
+            })
+            .collect();
+        json_result(Value::Array(rows))
+    }
+
+    /// `man` — the packaged manual.
+    async fn man_tool(&mut self, params: &ManParams) -> Result<Value> {
+        let pages = crate::application::manual::pages();
+        if let Some(query) = params
+            .query
+            .as_deref()
+            .filter(|query| !query.trim().is_empty())
+        {
+            let needle = query.to_ascii_lowercase();
+            let mut lines = Vec::new();
+            for page in pages {
+                if page.name.to_ascii_lowercase().contains(&needle)
+                    || page.summary.to_ascii_lowercase().contains(&needle)
+                    || page.body.to_ascii_lowercase().contains(&needle)
+                {
+                    lines.push(format!("  {}  — {}", page.name, page.summary));
+                }
+            }
+            if lines.is_empty() {
+                return Ok(text_result(format!("No manual pages mention '{query}'.")));
+            }
+            lines.insert(0, format!("Pages mentioning '{query}':"));
+            return Ok(text_result(lines.join("\n")));
+        }
+        if params.list.unwrap_or(false) || (params.topic.is_none() && params.page.is_none()) {
+            let mut lines = vec!["Available pages:".to_owned()];
+            for page in pages {
+                lines.push(format!("  {}  — {}", page.name, page.summary));
+            }
+            return Ok(text_result(lines.join("\n")));
+        }
+        let topic = params
+            .page
+            .as_deref()
+            .or(params.topic.as_deref())
+            .unwrap_or_default();
+        match crate::application::manual::find(topic) {
+            Some(page) => Ok(text_result(page.body.to_owned())),
+            None => Ok(text_result(format!(
+                "No manual entry for '{topic}'. Try man(list=True)."
+            ))),
+        }
+    }
+
     async fn read_content(&mut self, params: &ReadContentParams) -> Result<Value> {
         let raw_path = params
             .path()
@@ -1705,7 +3469,7 @@ impl<'a> McpServer<'a> {
                 message: "path is required".to_owned(),
             })?
             .to_owned();
-        let relative = self.notes().resolve(&raw_path).await?;
+        let relative = self.notes().resolve_any(&raw_path).await?;
         let bytes = std::fs::read(self.vault.join(&relative))?;
         let content_type = guess_content_type(&relative);
 
@@ -1735,7 +3499,21 @@ impl<'a> McpServer<'a> {
         // The reference resizes and re-encodes images with Pillow before returning
         // them. Re-encoding cannot be made byte-compatible from Rust, so the local
         // core returns the original bytes and labels the true media type instead.
+        //
+        // Upstream 0.24.0 (#1805, GHSA-74r2-7ff9-mjj2) narrowed the decodable formats
+        // to PNG/JPEG/WebP because its Pillow pin cannot take a newer one. The
+        // allowlist is applied here too, so a GIF or TIFF is refused with the same
+        // message rather than answered with bytes the reference would not return.
         if content_type.starts_with("image/") {
+            if !is_allowed_image_media_type(&content_type) {
+                return unwrapped_result(json!({
+                    "type": "error",
+                    "error": format!(
+                        "Unsupported image format '{content_type}'. read_content returns \
+                         PNG, JPEG and WebP images only."
+                    ),
+                }));
+            }
             return unwrapped_result(json!({
                 "type": "image",
                 "source": {
@@ -1782,7 +3560,7 @@ impl<'a> McpServer<'a> {
             } else {
                 vec![SearchItemType::Entity]
             },
-            depth: params.depth.unwrap_or(1) as u32,
+            depth: params.depth.unwrap_or(1).min(u64::from(u32::MAX)) as u32,
             page: params.page(),
             page_size: page_size as u32,
             max_related: 10,
@@ -1839,8 +3617,28 @@ impl<'a> McpServer<'a> {
             return json_result(json!({
                 "projects": merged,
                 "default_project": default_project,
-                "constrained_project": self.project_name,
+                "constrained_project": if self.constrained {
+                    json!(self.project_name)
+                } else {
+                    Value::Null
+                },
             }));
+        }
+        if !self.constrained {
+            let mut lines = vec!["Projects:".to_owned()];
+            for project in &projects {
+                lines.push(format!(
+                    "  {}  {}{}",
+                    project.name,
+                    project.path,
+                    if project.id == self.project_id {
+                        "  (default)"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            return Ok(text_result(lines.join("\n")));
         }
         Ok(text_result(format!(
             "Project: {}\n\nNote: This MCP server is constrained to a single project.\nAll operations will automatically use this project.",
@@ -1848,41 +3646,89 @@ impl<'a> McpServer<'a> {
         )))
     }
 
-    /// Project creation through a `--project`-constrained server is refused.
-    ///
-    /// The reference short-circuits on `BASIC_MEMORY_MCP_PROJECT` before opening any
-    /// routed client; `auto-memory mcp` is always constrained to one project, so this is
-    /// the whole surface rather than an error path. Project lifecycle belongs to the CLI.
+    /// Create a project unless the server is pinned to one by `--project`.
     async fn create_memory_project(&mut self, params: &CreateMemoryProjectParams) -> Result<Value> {
         let project_name = required_str(params.project_name.as_deref(), "project_name")?;
+        if self.constrained {
+            if params.output_format().is_json() {
+                return json_result(json!({
+                    "name": project_name,
+                    "path": params.project_path.as_deref().unwrap_or_default(),
+                    "is_default": false,
+                    "created": false,
+                    "already_exists": false,
+                    "error": "PROJECT_CONSTRAINED",
+                    "message": format!(
+                        "Project creation disabled - MCP server is constrained to project '{}'.",
+                        self.project_name
+                    ),
+                }));
+            }
+            return Ok(text_result(format!(
+                "# Error\n\nProject creation disabled - MCP server is constrained to project '{}'.\nUse the CLI to create projects: `auto-memory project add \"{project_name}\" \"{}\"`",
+                self.project_name,
+                params.project_path.as_deref().unwrap_or_default()
+            )));
+        }
+
+        let project_path = required_str(params.project_path.as_deref(), "project_path")?;
+        let permalink = crate::domain::permalink::generate_permalink(project_name);
+        let already_exists = self.store.project_by_permalink(&permalink).await?.is_some();
+        let path = std::path::PathBuf::from(project_path);
+        std::fs::create_dir_all(&path)?;
+        let path = path.canonicalize()?;
+        let project_path = path.to_string_lossy().into_owned();
+        let project_id = self
+            .store
+            .upsert_project(project_name, &permalink, &project_path)
+            .await?;
+        let mut service = IndexService::new(
+            self.store,
+            project_id,
+            &path,
+            IndexOptions::new(&permalink).with_config(&self.config),
+        );
+        let report = service.reconcile().await?;
+        drop(service);
         if params.output_format().is_json() {
             return json_result(json!({
                 "name": project_name,
-                "path": params.project_path.as_deref().unwrap_or_default(),
+                "path": project_path,
+                "permalink": permalink,
                 "is_default": false,
-                "created": false,
-                "already_exists": false,
-                "error": "PROJECT_CONSTRAINED",
-                "message": format!(
-                    "Project creation disabled - MCP server is constrained to project '{}'.",
-                    self.project_name
-                ),
+                "created": !already_exists,
+                "already_exists": already_exists,
+                "indexed": report,
             }));
         }
         Ok(text_result(format!(
-            "# Error\n\nProject creation disabled - MCP server is constrained to project '{}'.\nUse the CLI to create projects: `auto-memory project add \"{project_name}\" \"{}\"`",
-            self.project_name,
-            params.project_path.as_deref().unwrap_or_default()
+            "# Project {}\n\n- name: {project_name}\n- path: {project_path}\n- permalink: {permalink}",
+            if already_exists { "Updated" } else { "Created" }
         )))
     }
 
-    /// Project deletion through a `--project`-constrained server is refused.
+    /// Delete a project unless the server is pinned to one by `--project`.
     async fn delete_project(&mut self, params: &DeleteProjectParams) -> Result<Value> {
-        // The reference requires the argument and echoes it in the hint.
         let project_name = required_str(params.project_name.as_deref(), "project_name")?;
+        if self.constrained {
+            return Ok(text_result(format!(
+                "# Error\n\nProject deletion disabled - MCP server is constrained to project '{}'.\nUse the CLI to delete projects: `auto-memory project remove \"{project_name}\"`",
+                self.project_name
+            )));
+        }
+        let projects = self.store.projects().await?;
+        let Some(row) = projects
+            .iter()
+            .find(|project| project.name == project_name || project.permalink == project_name)
+        else {
+            return Ok(text_result(format!(
+                "# Error\n\nProject not found: '{project_name}'"
+            )));
+        };
+        let permalink = row.permalink.clone();
+        self.store.delete_project(&permalink).await?;
         Ok(text_result(format!(
-            "# Error\n\nProject deletion disabled - MCP server is constrained to project '{}'.\nUse the CLI to delete projects: `auto-memory project remove \"{project_name}\"`",
-            self.project_name
+            "# Project Removed\n\n- name: {project_name}\n- permalink: {permalink}\n\nThe note files were left on disk."
         )))
     }
 
@@ -1951,7 +3797,7 @@ impl<'a> McpServer<'a> {
             self.store,
             self.project_id,
             &self.vault,
-            IndexOptions::new(&self.permalink),
+            IndexOptions::new(&self.permalink).with_config(&self.config),
         )
     }
 
@@ -2126,7 +3972,16 @@ pub async fn ensure_project(
     let project_id = store
         .upsert_project(name, permalink, &vault.to_string_lossy())
         .await?;
-    let mut service = IndexService::new(store, project_id, vault, IndexOptions::new(permalink));
+    let config = crate::config::load_user_config()
+        .values()
+        .cloned()
+        .unwrap_or_default();
+    let mut service = IndexService::new(
+        store,
+        project_id,
+        vault,
+        IndexOptions::new(permalink).with_config(&config),
+    );
     service.reconcile().await?;
     Ok(project_id)
 }
@@ -2134,6 +3989,45 @@ pub async fn ensure_project(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tag_shorthand_moves_tags_out_of_every_query_shape() {
+        // A tag-only query leaves no text, so it works in vector/hybrid modes too.
+        assert_eq!(
+            extract_tag_shorthand(Some("tag:coffee tag:brewing"), None),
+            (None, Some(vec!["coffee".to_owned(), "brewing".to_owned()]))
+        );
+        // Connectors around tag tokens are not search text.
+        assert_eq!(
+            extract_tag_shorthand(Some("rust tag:coffee AND tag:brewing"), None),
+            (
+                Some("rust".to_owned()),
+                Some(vec!["coffee".to_owned(), "brewing".to_owned()])
+            )
+        );
+        // A comma list is two tags, not one literal.
+        assert_eq!(
+            extract_tag_shorthand(Some("tag:coffee,brewing"), None),
+            (None, Some(vec!["coffee".to_owned(), "brewing".to_owned()]))
+        );
+        // An explicit tags filter merges without duplicating.
+        assert_eq!(
+            extract_tag_shorthand(Some("tag:coffee"), Some(vec!["coffee".to_owned()])),
+            (None, Some(vec!["coffee".to_owned()]))
+        );
+    }
+
+    #[test]
+    fn a_query_without_tag_shorthand_is_untouched() {
+        assert_eq!(
+            extract_tag_shorthand(Some("coffee brewing"), Some(vec!["x".to_owned()])),
+            (
+                Some("coffee brewing".to_owned()),
+                Some(vec!["x".to_owned()])
+            )
+        );
+        assert_eq!(extract_tag_shorthand(None, None), (None, None));
+    }
 
     /// `tools/list`, `tools/call`, and the diagnostics report share one name set.
     ///
@@ -2143,6 +4037,116 @@ mod tests {
     /// (`specs/mcp-spec.md` §3–5) that clients and the reference golden depend on. The
     /// list below is the contract, deliberately not derived from the enum, so a
     /// renamed variant cannot quietly rename a tool on the wire.
+    /// A search row for the similar-notes selection rule.
+    fn similar_row(title: &str, file_path: &str, score: f32) -> crate::domain::SearchResult {
+        crate::domain::SearchResult {
+            title: title.to_owned(),
+            item_type: crate::domain::SearchItemType::Entity,
+            score,
+            entity: None,
+            external_id: None,
+            permalink: Some(format!("oracle/{}", file_path.trim_end_matches(".md"))),
+            content: None,
+            content_length: None,
+            content_truncated: None,
+            matched_chunk: None,
+            file_path: file_path.to_owned(),
+            updated_at: None,
+            metadata: None,
+            entity_id: None,
+            observation_id: None,
+            relation_id: None,
+            category: None,
+            from_entity: None,
+            to_entity: None,
+            relation_type: None,
+        }
+    }
+
+    #[test]
+    fn a_neighbour_below_the_floor_is_not_mentioned() {
+        // Upstream 0.24.0 #1718: the floor is 0.70, not search's 0.55 relevance floor.
+        // An unrelated neighbour of almost any note clears 0.55 on the default model.
+        let rows = vec![
+            similar_row("Unrelated", "unrelated.md", 0.55),
+            similar_row("Related", "related.md", 0.72),
+        ];
+        let selected = select_similar_notes(rows, "new.md", &[], 0.70, 3);
+        assert_eq!(selected.len(), 1, "{selected:?}");
+        assert_eq!(selected[0]["title"], serde_json::json!("Related"));
+    }
+
+    #[test]
+    fn the_written_note_is_never_its_own_suggestion() {
+        let rows = vec![similar_row("New", "new.md", 0.99)];
+        let selected = select_similar_notes(rows, "new.md", &[], 0.70, 3);
+        assert!(selected.is_empty(), "{selected:?}");
+    }
+
+    #[test]
+    fn the_similarity_probe_strips_frontmatter_and_caps_the_body() {
+        let content = format!("---\ntags: [demo]\n---\n\n{}\n", "x".repeat(1200));
+        let probe = similarity_probe("Title", &content);
+        assert!(probe.starts_with("Title\n\n"), "{probe:.30}");
+        assert!(!probe.contains("tags"), "frontmatter must be stripped");
+        // Title + blank line + at most 900 body characters.
+        assert_eq!(probe.chars().count(), "Title\n\n".chars().count() + 900);
+        assert!(probe.contains('x'), "the body survives the strip");
+    }
+
+    #[test]
+    fn a_note_with_several_chunks_is_suggested_once() {
+        let rows = vec![
+            similar_row("Related", "related.md", 0.95),
+            similar_row("Related", "related.md", 0.90),
+        ];
+        let selected = select_similar_notes(rows, "new.md", &[], 0.70, 3);
+        assert_eq!(selected.len(), 1, "{selected:?}");
+    }
+
+    #[test]
+    fn a_note_the_new_note_already_links_to_is_skipped() {
+        // Upstream 0.24.0 #1718: the caller made the relationship explicit already.
+        let rows = vec![similar_row("Linked", "linked.md", 0.95)];
+        let linked = vec!["linked".to_owned()];
+        let selected = select_similar_notes(rows, "new.md", &linked, 0.70, 3);
+        assert!(selected.is_empty(), "{selected:?}");
+    }
+
+    #[test]
+    fn a_link_by_title_or_path_also_skips_the_note() {
+        let by_title = vec![similar_row("Linked By Title", "somewhere.md", 0.95)];
+        assert!(
+            select_similar_notes(by_title, "new.md", &["Linked By Title".to_owned()], 0.70, 3)
+                .is_empty()
+        );
+        let by_path = vec![similar_row("Other", "notes/other.md", 0.95)];
+        assert!(
+            select_similar_notes(by_path, "new.md", &["notes/other.md".to_owned()], 0.70, 3)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn at_most_three_suggestions_are_reported() {
+        let rows: Vec<_> = (0..6)
+            .map(|index| similar_row(&format!("Note {index}"), &format!("n{index}.md"), 0.9))
+            .collect();
+        let selected = select_similar_notes(rows, "new.md", &[], 0.70, 3);
+        assert_eq!(selected.len(), 3, "{selected:?}");
+    }
+
+    #[test]
+    fn a_suggestion_carries_no_score() {
+        // A near-duplicate and a merely related note land in the same band, so the number
+        // would imply a precision the model does not have.
+        let rows = vec![similar_row("Related", "related.md", 0.85)];
+        let selected = select_similar_notes(rows, "new.md", &[], 0.70, 3);
+        assert!(selected[0].get("score").is_none(), "{selected:?}");
+        assert!(selected[0]["permalink"].is_string());
+        assert!(selected[0]["file_path"].is_string());
+    }
+
     #[test]
     fn tool_names_cover_the_advertised_definitions() {
         let names: Vec<&str> = ToolName::iter().map(<&str>::from).collect();
@@ -2173,6 +4177,13 @@ mod tests {
                 "list_memory_projects",
                 "create_memory_project",
                 "delete_project",
+                // Upstream 0.24.0 (#1398): the POSIX-style read tools, on by default.
+                "cat",
+                "grep",
+                "ls",
+                "find",
+                "tail",
+                "man",
             ],
             "the wire names moved"
         );

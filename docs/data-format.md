@@ -1,7 +1,9 @@
 # Reference Data Format — Compatibility Contract
 
-Reference: `basic_memory` 0.23.2 (see `docs/reference.md`). Status **[V]** = verified in source,
-**[G]** = golden capture pending. Rust implementation must reproduce the semantics below.
+Reference: `basic_memory` 0.23.2 (see `docs/reference.md`), with the 0.24.1 changes marked where
+they land. Status **[V]** = verified in source, **[G]** = golden capture pending. The Rust
+implementation reproduces the semantics below; where 0.24.0 moved a semantic,
+[docs/alignment-0.24.md](alignment-0.24.md) is the current record.
 
 ## 1. Project and filesystem layout
 
@@ -57,8 +59,9 @@ Uniqueness: `(permalink, project_id)` unique when non-null; `(file_path, project
 - Missing frontmatter: with `ensure_frontmatter_on_sync=true` (default) the reference writes
   `title` (file stem), `type: note`, and the generated `permalink` back into the file during
   indexing; the post-sync vault is captured in `tests/golden/vault/`. `[V+golden]`
-- Malformed YAML frontmatter: parser warns and falls back to plain markdown, but the batch
-  normalizer fails and the file is **skipped** (not indexed). `[V+golden]`
+- A leading `---` block that is not a YAML mapping: the parser treats it as body, and it is
+  indexed as plain markdown with no permalink. The file is never rewritten (0.24.0 #1451).
+  Before that change the indexer dropped the file entirely. `[V+golden]`
 
 ## 4. Permalink generation
 
@@ -127,7 +130,18 @@ Rules:
 - Inline wikilinks anywhere in prose → implicit relation `links_to` per link:
   `parse_inline_relations` handles nested `[[ ]]`, target normalized via
   `normalize_project_reference`, label/display part after `|` handled. `[G]` display-label detail.
-- `#bm:links_to` suppresses explicit-relation parsing on that line.
+- Links inside inline code spans (`` `[[x]]` ``, including spans that wrap across soft
+  line breaks) and escaped delimiters (`\[[x]]`) do not create relations; fenced and
+  indented code blocks and HTML blocks are excluded too (comrak identifies them).
+  Empty targets produce nothing. `[V] plugins.py`
+- `#bm:links_to` suppresses explicit-relation parsing on that line; a marker inside inline
+  code is literal. `[V] plugins.py`
+- Ordinary Markdown links to project files become `links_to` too. comrak resolves the
+  Markdown syntax (inline/reference links, titles, escapes, entities, code/HTML blocks);
+  the target rules then apply to its `Link` nodes: the author's spelling with `./` added
+  for a bare relative path, percent-encoding decoded, and the query/fragment dropped.
+  URLs, images, folder paths, and backslashes are ignored. A path that climbs past the
+  project root is dropped once the note's own path is known. `[V] path_links.py`
 
 Insertion order (decides relation ids, and therefore `build_context` traversal order): the
 reference keys relations by `(relation_type, to_name)` — first authored occurrence wins — and
@@ -159,18 +173,29 @@ FTS5 `search_index` rows cover three types (`entity`, `observation`, `relation`)
 - observation: entity link, category, content.
 - relation: from/to entity, relation_type, target.
 
-FTS5 columns: `id UNINDEXED, title, content_stems, content_snippet, permalink, file_path
-UNINDEXED, type UNINDEXED, project_id UNINDEXED, from_id/to_id/relation_type/entity_id/
+FTS5 columns: `id UNINDEXED, title, content_stems, cjk_grams, content_snippet, permalink,
+file_path UNINDEXED, type UNINDEXED, project_id UNINDEXED, from_id/to_id/relation_type/entity_id/
 category/metadata/created_at/updated_at UNINDEXED`, tokenizer
 `unicode61 tokenchars 0x2F`, prefix `1,2,3,4`. `[V]`
 
+`cjk_grams` holds character unigrams and bigrams for scripts written without spaces (0.24.0
+#1294). It is a separate column so it adds recall without changing the bm25 length
+normalization of the word index every other query ranks with.
+
 Semantic rows live beside it: `search_vector_chunks` (one row per chunk, with `entity_id`,
-`chunk_key` = `type:id:index`, `chunk_text`, `source_hash` = sha256 of the chunk text,
-`entity_fingerprint`, `embedding_model`, `vector_index`, `embedding_status`, `updated_at`) and
-`search_vector_embeddings` (the 384-dim vector keyed by chunk rowid plus its `source_hash`).
-The reference stores the vector in a sqlite-vec `vec0` table; `auto-memory-rs` stores it as a BLOB
-and computes the same exact-KNN cosine in Rust, so the rows are compatible in every column
-except `vector_index` (`blob` instead of `sqlite-vec`) and the table type. `[V+golden]`
+`row_key` = `type:id` of the search row it was cut from, `chunk_key` = `type:source_hash:index`
+(content-addressed, so untouched text keeps its key across a rewrite), `chunk_text`,
+`source_hash` = sha256 of the chunk text, `entity_fingerprint`, `embedding_model`,
+`vector_index`, `embedding_status`, `updated_at`) and `search_vector_embeddings` (the 384-dim
+vector keyed by chunk rowid plus its `source_hash`). Both implementations use a sqlite-vec
+`vec0` virtual table with `embedding float[384], +source_hash text`; KNN runs in SQLite and
+the result is joined back to the manifest on `(rowid, source_hash)`. `vector_index` records
+`sqlite-vec`. The port adds only the `row_key` column (#1691). `[V+golden]`
+
+Chunk boundaries follow markdown headings and a 900-character budget (0.24.0 #1335): an
+oversized section breaks at line boundaries, and only a single line over the budget falls back
+to an overlapping character window. A leading `---` block that is not a YAML mapping is
+indexed as plain markdown with no permalink, instead of dropping the file (0.24.0 #1451).
 
 ## 10. Content hashing
 

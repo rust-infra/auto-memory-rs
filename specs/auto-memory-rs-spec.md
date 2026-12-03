@@ -203,7 +203,6 @@ ParsedDocument
 ├── metadata
 ├── observations
 ├── relations
-├── wikilinks
 └── body
 ```
 

@@ -153,3 +153,81 @@ async fn migrating_twice_is_a_no_op() {
     let after = fs::metadata(&path).expect("metadata").len();
     assert_eq!(before, after, "a second migration must not grow the file");
 }
+
+/// The v4 vector table partitions KNN by project and embedding model; a v3 table is
+/// rebuilt with the partition key while keeping its vectors.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_v3_vector_table_is_repartitioned() {
+    let dir = Scratch::new("vec-scope-migration");
+    let path = dir.join("memory.db");
+    let project_id;
+    {
+        let store = Store::open(&path).await.expect("open");
+        project_id = store
+            .upsert_project("oracle", "oracle", "/tmp/oracle")
+            .await
+            .expect("project");
+        store.close().await.expect("close");
+    }
+    let mut vector = vec![0.0_f32; 384];
+    vector[0] = 1.0;
+    let bytes = auto_memory::storage::store::encode_vector(&vector);
+    {
+        let connection = rusqlite::Connection::open(&path).expect("raw open");
+        connection
+            .execute_batch(
+                "DROP TABLE search_vector_embeddings;
+                 CREATE VIRTUAL TABLE search_vector_embeddings USING vec0(
+                     embedding float[384],
+                     +source_hash text
+                 );",
+            )
+            .expect("old vec table");
+        connection
+            .execute(
+                "INSERT INTO search_vector_chunks
+                    (id, entity_id, project_id, chunk_key, row_key, chunk_text,
+                     source_hash, entity_fingerprint, embedding_model, vector_index,
+                     embedding_status)
+                 VALUES (1, 1, ?1, 'entity:hash:0', 'entity:1', 'text', 'hash',
+                         'fp', 'model', 'sqlite-vec', 'ready')",
+                [project_id],
+            )
+            .expect("chunk");
+        connection
+            .execute(
+                "INSERT INTO search_vector_embeddings (rowid, embedding, source_hash)
+                 VALUES (1, ?1, 'hash')",
+                [bytes],
+            )
+            .expect("vector");
+        connection
+            .execute(
+                "UPDATE index_metadata SET value = '3' WHERE key = 'schema_version'",
+                [],
+            )
+            .expect("version");
+    }
+
+    let store = Store::open(&path).await.expect("migrate");
+    let sql: String = store
+        .with_connection(|connection| {
+            connection
+                .query_row(
+                    "SELECT sql FROM sqlite_master
+                      WHERE type = 'table' AND name = 'search_vector_embeddings'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("vec sql")
+        })
+        .await
+        .expect("inspect");
+    assert!(sql.contains("partition key"), "{sql}");
+    let matches = store
+        .vector_knn(project_id, "model", &vector, 10)
+        .await
+        .expect("knn");
+    assert_eq!(matches.len(), 1, "{matches:?}");
+    assert_eq!(matches[0].entity_id, 1);
+}

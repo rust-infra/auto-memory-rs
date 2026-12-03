@@ -77,7 +77,7 @@ plugin, so installing both gives you two near-identical skill sets and two
 
 Installing *this* package into Tact still works, but only as the Codex
 configuration: the shims hardcode `--harness codex` and the skills read
-`.codex/basic-memory.json`, so a Tact session gets Codex-worded briefs and a
+`.codex/auto-memory.json`, so a Tact session gets Codex-worded briefs and a
 `codex/<repo>` capture folder.
 
 ## What the hooks do
@@ -86,7 +86,7 @@ configuration: the shims hardcode `--harness codex` and the skills read
 |---|---|---|
 | `SessionStart` (`startup`/`resume`) | `hook session-start` | Prints a brief: pinned project, active tasks, open decisions, recent checkpoints. |
 | `SessionStart` (`compact`) | `hook session-start` | Same brief, prefixed with the checkpoint request when `checkpointOnCompact` is on. |
-| `PreCompact` | `hook pre-compact` | Captures nothing yet (lifecycle WAL not ported). Codex ignores PreCompact stdout. |
+| `PreCompact` | `hook pre-compact` | Captures a lifecycle envelope when `captureEvents` is on. Codex ignores PreCompact stdout, so the authored checkpoint is requested by the post-compaction `SessionStart`. |
 
 **The checkpoint flow** (ported from the reference): Codex ignores `PreCompact`
 stdout, so the request is delivered by the *post-compaction* `SessionStart`. That
@@ -111,12 +111,12 @@ per-event table.
 
 Project mapping is read from JSON, project keys overriding user keys:
 
-1. `~/.codex/basic-memory.json`
-2. `<nearest ancestor>/.codex/basic-memory.json`
+1. `~/.codex/auto-memory.json`
+2. `<nearest ancestor>/.codex/auto-memory.json`
 
 ```json
 {
-  "basicMemory": {
+  "autoMemory": {
     "primaryProject": "my-project",
     "captureFolder": "codex/my-repo",
     "recallTimeframe": "7d",
@@ -139,7 +139,7 @@ there is nothing to export in a shell profile. Two chains, each highest preceden
 - **Index:** `--index` → `$AUTO_MEMORY_INDEX` (still honoured, no longer the way to configure the
   tool) → the user config file → the built-in default
   (`~/.local/share/auto-memory/memory.db`).
-- **Project:** `--project` → the mapping file's `primaryProject` (`.codex/basic-memory.json`, or the
+- **Project:** `--project` → the mapping file's `primaryProject` (`.codex/auto-memory.json`, or the
   nearest ancestor that has one) → `default_project` in the user config file. The mapping file is
   the *more* specific source, so it wins over the config file.
 
@@ -187,9 +187,18 @@ The server provides the `write_note`, `search`, `fetch`, and `build_context`
 tools the skills call. (For Codex, add the same entry under `mcpServers` in
 `~/.codex/config.toml`.)
 
-## Not yet ported
+For Codex, prefer `--project-dir "."` over a fixed `--project`: Codex starts a
+stdio MCP server in the session working directory, so the server resolves the
+nearest `.codex/auto-memory.json` exactly like the `SessionStart` hook. A fixed
+`--project` remains useful for clients whose MCP cwd is not the repository.
 
-The first slice covers the two verbs Codex needs. Still missing from the
-reference front door: the SPEC-55 envelope/inbox WAL, `hook stop|flush|status`,
-`hook install|remove`, transcript extraction / auto-capture note writing, and the
-Claude Code / Pi plugin packages.
+## Hook surface
+
+The package uses the full `auto-memory hook` front end: `session-start`,
+`pre-compact`, `stop`, `flush`, `status`, `install`, and `remove`. When
+`captureEvents` is on (the default), both lifecycle events are written to the
+SPEC-55 envelope inbox; `hook flush` archives them locally and they never become
+graph notes. Codex ignores `PreCompact` stdout, so an authored checkpoint is
+requested by the post-compaction `SessionStart` instead of writing an extractive
+note on the spot. The Pi plugin package is not part of this port; the Claude
+Code package lives in `plugins/claude`.

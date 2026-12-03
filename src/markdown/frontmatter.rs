@@ -170,8 +170,24 @@ pub fn normalize_value(value: &serde_yaml_ng::Value) -> Value {
     use serde_yaml_ng::Value as Yaml;
     match value {
         Yaml::Null => Value::Null,
-        Yaml::Bool(flag) => Value::String(if *flag { "True" } else { "False" }.to_owned()),
-        Yaml::Number(number) => Value::String(number.to_string()),
+        // Upstream 0.24.0 (#1455): metadata keeps its JSON types. Numbers and booleans
+        // used to be stringified (`priority: 3` became `"3"`, `true` became `"True"`),
+        // which made `{"priority": {"$gte": 2}}` compare a string against a number and
+        // silently match nothing. Typed metadata is what the operator filters need, and
+        // it is also what a caller reading `metadata` back expects.
+        Yaml::Bool(flag) => Value::Bool(*flag),
+        Yaml::Number(number) => {
+            if let Some(integer) = number.as_i64() {
+                Value::Number(integer.into())
+            } else if let Some(unsigned) = number.as_u64() {
+                Value::Number(unsigned.into())
+            } else if let Some(float) = number.as_f64() {
+                serde_json::Number::from_f64(float)
+                    .map_or_else(|| Value::String(number.to_string()), Value::Number)
+            } else {
+                Value::String(number.to_string())
+            }
+        }
         Yaml::String(text) => Value::String(text.clone()),
         Yaml::Sequence(items) => Value::Array(items.iter().map(normalize_value).collect()),
         Yaml::Mapping(map) => {
@@ -187,6 +203,52 @@ pub fn normalize_value(value: &serde_yaml_ng::Value) -> Value {
         }
         Yaml::Tagged(tagged) => normalize_value(&tagged.value),
     }
+}
+
+/// Whether a note's frontmatter marks it read-only.
+///
+/// Upstream 0.24.0 (#993): `locked: true` makes a note read-only to the note API. Edits,
+/// overwrites and deletes are refused, and no API call can unlock it — only a direct
+/// filesystem edit (which the user owns) can change the flag.
+///
+/// Only the YAML boolean `true` counts: the string `"true"` is a typo, and honoring it
+/// would let a caller lock a note by accident.
+#[must_use]
+pub fn is_locked(frontmatter: &serde_yaml_ng::Mapping) -> bool {
+    matches!(
+        frontmatter.get(serde_yaml_ng::Value::String("locked".to_owned())),
+        Some(serde_yaml_ng::Value::Bool(true))
+    )
+}
+
+/// Whether a note's raw text marks it locked.
+///
+/// Reads the frontmatter from the file itself, which is what a mutation has to check: the
+/// index could be stale, and honoring a stale `locked: false` would defeat the lock.
+#[must_use]
+pub fn text_is_locked(content: &str) -> bool {
+    // The writer's splitter is deliberately exact (`---\n` at the start) so it never
+    // rewrites a file it did not understand. The lock check is the opposite: a CRLF
+    // file, a leading blank line, or a fence with trailing spaces still declares the
+    // lock, and missing it would defeat the read-only promise.
+    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+    let text = normalized.trim_start_matches('\u{feff}').trim_start();
+    let mut lines = text.lines();
+    if lines.next().map(str::trim) != Some("---") {
+        return false;
+    }
+    let mut yaml = String::new();
+    for line in lines {
+        if matches!(line.trim(), "---" | "...") {
+            return serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&yaml)
+                .ok()
+                .and_then(|value| value.as_mapping().cloned())
+                .is_some_and(|mapping| is_locked(&mapping));
+        }
+        yaml.push_str(line);
+        yaml.push('\n');
+    }
+    false
 }
 
 /// Coerce a normalized value to a string (lists join with `, `, like the reference).

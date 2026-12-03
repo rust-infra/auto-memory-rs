@@ -11,8 +11,8 @@ the post-compaction SessionStart context requests the deliberate handoff.
 
 ## Gather
 
-Read `~/.codex/basic-memory.json`, then the nearest project
-`.codex/basic-memory.json`; project keys override user keys:
+Read `~/.codex/auto-memory.json`, then the nearest project
+`.codex/auto-memory.json`; project keys override user keys:
 
 - `primaryProject`, default omitted
 - `captureFolder`, default `codex/<git top-level directory name>`

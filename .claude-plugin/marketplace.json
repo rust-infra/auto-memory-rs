@@ -1,0 +1,14 @@
+{
+  "name": "auto-memory",
+  "description": "Claude Code plugin for local auto-memory-rs briefing, capture, and checkpointing.",
+  "owner": {
+    "name": "auto-memory-rs"
+  },
+  "plugins": [
+    {
+      "name": "auto-memory-rs",
+      "source": "./plugins/claude",
+      "description": "Brief Claude Code sessions from a local Auto Memory index and write an extractive checkpoint after compaction."
+    }
+  ]
+}

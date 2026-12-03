@@ -3,11 +3,20 @@
 pub mod activity;
 pub mod context;
 pub mod directory;
+pub mod format;
+pub mod imports;
+pub mod ingest;
+pub mod inspect;
+pub mod lines;
+pub mod manual;
 pub mod note;
+pub mod okf;
+pub mod posix;
 pub mod schema;
 pub mod schema_text;
 pub mod schema_tools;
 pub mod search_text;
+pub mod wiki;
 
 pub use activity::{
     ActivityContext, ActivityOptions, ActivityResult, recent_context, recent_rows,
@@ -20,6 +29,12 @@ pub use context::{
 pub use directory::{
     DEFAULT_DIRECTORY_PAGE_SIZE, DirectoryListResponse, DirectoryNode, DirectoryOptions,
     DirectorySortOrder, MAX_DIRECTORY_PAGE_SIZE, list_directory, render_directory_text,
+};
+pub use lines::{DEFAULT_LINE_WINDOW, LineRange, read_lines, render_line_range};
+pub use posix::{
+    CatOptions, CatResult, FindHit, GrepMatch, ListEntry, MetadataPredicate, MountPoint,
+    PredicateOp, ResolvedPath, cat, find, grep, ls, mounts, render_cat, render_find, render_grep,
+    resolve_path, tail,
 };
 pub use schema::{SchemaService, entity_frontmatter};
 pub use schema_text::{

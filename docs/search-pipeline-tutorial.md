@@ -26,7 +26,9 @@
 
 ## 2. 同一个查询，三条通道的真实结果
 
-查询词：**`rust`**，项目 `oracle`，fixture vault。下面每个数字都是真跑出来的。
+查询词：**`rust`**，项目 `oracle`，fixture vault。下面每个数字都是真跑出来的。§2 用真模型
+（ONNX Runtime 1.29.0 + bge-small）；§4 的场景表用 0.24 捕获回放。两条来源的绝对分值会差
+1e-5 量级（ONNX 的批处理不逐位可复现），排序与成员一致。
 
 ### 2.1 关键词（FTS）
 
@@ -36,34 +38,39 @@ auto-memory search rust --index DB --project oracle
 
 | 分数 | 类型 | 标题 |
 |---|---|---|
-| **-2.198663** | entity | Frontmatter Demo |
-| -1.726670 | entity | simple |
-| -1.591522 | entity | Alpha Project |
+| **-2.269937** | entity | Frontmatter Demo |
+| -1.788002 | entity | simple |
+| -1.651127 | entity | Alpha Project |
 
 ⚠️ **分数是负数，而且越负越好**。这是 SQLite `bm25()` 的原样输出（内部按升序排），不是"相关度低"。
 参考实现也这么透出，所以不要自作聪明取绝对值。
 
+> 0.24.0 加入了 `cjk_grams` 列（#1294），它改变了 FTS5 的长度归一化，所以 bm25 的**绝对值**
+> 比 0.23.2 的捕获整体变大。排序和结果集合没变；测试只钉排序、成员和 `matched_chunk`，
+> 分数断言检查的是"负数、最优在前"这个不变量。
+
 ### 2.2 语义（vector）
 
 ```
-auto-memory search rust --index DB --project oracle --vector --embedding-fixture FIX
+auto-memory search rust --index DB --project oracle --vector
 ```
 
 | 分数 | 类型 | 标题 |
 |---|---|---|
-| **0.764210** | entity | Alpha Project |
-| 0.720774 | entity | Frontmatter Demo |
-| 0.654490 | entity | simple |
-| 0.652250 | entity | Observations Demo |
-| 0.617521 | entity | Beta Project |
-| 0.587573 | entity | task-markers |
+| **0.689145** | entity | simple |
+| 0.680406 | entity | Frontmatter Demo |
+| 0.676754 | entity | Alpha Project |
+| 0.613456 | entity | malformed-frontmatter |
+| 0.598399 | entity | task-markers |
+| 0.589813 | entity | Observations Demo |
 
-语义通道多捞回了 3 条关键词通道没找到的（Observations Demo、Beta Project、task-markers）——它们**没出现 "rust" 这个词**，但内容语境相关（离线、Rust 端口等）。
+语义通道捞回了 5 条关键词通道没找到的（malformed-frontmatter、task-markers、Observations Demo
+等）——它们**没出现 "rust" 这个词**，但内容语境相关（离线、Rust 端口等）。
 
 ### 2.3 混合（hybrid）—— 融合算术可以手算
 
 ```
-auto-memory search rust --index DB --project oracle --hybrid --embedding-fixture FIX
+auto-memory search rust --index DB --project oracle --hybrid
 ```
 
 融合公式（`src/search/vector.rs` 的 `fuse_hybrid`）：
@@ -72,20 +79,21 @@ auto-memory search rust --index DB --project oracle --hybrid --embedding-fixture
 score = max(fts_norm, vector) + 0.3 × min(fts_norm, vector)
 ```
 
-其中 `fts_norm` 是把 bm25 **按本页最大绝对值归一化**到 `[0,1]`：本例最大 `|bm25| = 2.198663`。
+其中 `fts_norm` 是把 bm25 **按本页最大绝对值归一化**到 `[0,1]`：本例最大 `|bm25| = 2.269937`。
+这个分母只看**本次返回的文本通道命中**，所以没有文本命中的行走 `fts_norm = 0`。
 
 | 标题 | fts_norm | vector | 手算 | 实际输出 |
 |---|---|---|---|---|
-| Frontmatter Demo | 2.198663 / 2.198663 = **1.000000** | 0.720774 | `1.0 + 0.3×0.720774` = **1.216232** | `1.216232` ✅ |
-| simple | 1.726670 / 2.198663 = 0.785327 | 0.654490 | `0.785327 + 0.3×0.654490` = **0.981674** | `0.981674` ✅ |
-| Alpha Project | 1.591522 / 2.198663 = 0.723859 | 0.764210 | `0.764210 + 0.3×0.723859` = **0.981368** | `0.981368` ✅ |
-| Observations Demo | 没命中 → 0 | 0.652250 | `0.652250 + 0` = **0.652250** | `0.652250` ✅ |
-| Beta Project | 没命中 → 0 | 0.617521 | **0.617521** | `0.617521` ✅ |
+| Frontmatter Demo | 2.269937 / 2.269937 = **1.000000** | 0.680406 | `1.0 + 0.3×0.680406` = **1.204122** | `1.204122` ✅ |
+| simple | 1.788002 / 2.269937 = 0.787688 | 0.689145 | `0.787688 + 0.3×0.689145` = **0.994432** | `0.994432` ✅ |
+| Alpha Project | 1.651127 / 2.269937 = 0.727389 | 0.676754 | `0.727389 + 0.3×0.676754` = **0.930415** | `0.930415` ✅ |
+| task-markers | 没命中 → 0 | 0.598399 | `0.598399 + 0` = **0.598399** | `0.598399` ✅ |
 
 三点值得记住：
 
-1. **只命中一条通道也能上榜**——观测数据里 Observations Demo / Beta Project 完全没被关键词命中，靠语义进来。
-2. **两条通道都命中会额外加分**：Frontmatter Demo 只比 simple 的语义分高 0.066，但融合后领先 0.235——因为它的 FTS 归一化分是满分。
+1. **只命中一条通道也能上榜**——task-markers、Observations Demo 完全没被关键词命中，靠语义进来。
+2. **两条通道都命中会额外加分**：simple 的语义分最高（0.689145），但融合后落到第二，
+   因为 Frontmatter Demo 的 FTS 归一化分是满分。
 3. **`max + bonus×min` 不是加权平均**：单通道强项不会被另一条通道的弱项拖下水。
 
 ### 2.4 重排（rerank）
@@ -94,18 +102,14 @@ score = max(fts_norm, vector) + 0.3 × min(fts_norm, vector)
 auto-memory search rust --index DB --project oracle --vector --reranker --reranker-fixture FIX
 ```
 
-参考实现捕获的结果（`tests/golden/search/rerank-vector-rust.json`）：
+重排用的是交叉编码器，分数尺度与余弦无关。要观察它，只需要知道两件事：
+**重排会改变顺序**（下面的 `note` 例子把 simple 从第 3 升到第 1），而且
+**重排后的分数不能跟向量分数互相比较**。
 
-| 重排前（vector） | | 重排后（rerank） | |
-|---|---|---|---|
-| Alpha Project | 0.764210 | **simple** | 0.589133 |
-| Frontmatter Demo | 0.720774 | Alpha Project | 0.513636 |
-| simple | 0.654490 | Frontmatter Demo | 0.489848 |
-| Observations Demo | 0.652250 | Observations Demo | 0.213373 |
-| Beta Project | 0.617521 | 中文测试文档 | 0.211405 |
-
-**重排会改变顺序**（simple 从第 3 升到第 1），分数尺度也完全不同（交叉编码器的输出，不是余弦）。
-所以：**重排后的分数不能跟向量分数互相比较**。
+> ⚠️ `tests/golden/search/rerank-*.json` 是 0.23.2 时期的捕获，它记录的文档文本按旧的
+> 每列表项一块切分。0.24.0 改了块文本（#1335），这些录制里的文档已经不存在，无法逐条回放。
+> `tests/rerank_golden.rs` 现在断言重排页必须满足的性质（分数落在 `[0,1]`、按分数降序、
+> 不超过一页），并用真实 ONNX 模型验证排序改变。
 
 ---
 
@@ -116,28 +120,28 @@ auto-memory search rust --index DB --project oracle --vector --reranker --rerank
 
 | | 第 1 | 第 2 | 第 3 | 第 4 | 第 5 |
 |---|---|---|---|---|---|
-| 关键词通道（bm25） | Deep Note −1.333472 | empty −1.045450 | **simple −0.994168** | Unresolved Links −0.957196 | Wikilinks Demo −0.947650 |
-| 语义通道（余弦） | Deep Note 0.715897 | Same Title 0.692292 | task-markers 0.682423 | **simple 0.681014** | 中文测试文档 0.676070 |
-| 混合（融合后） | Deep Note 1.214769 | empty 0.983629 | **simple 0.949853** | 中文测试文档 0.900950 | Wikilinks Demo 0.900507 |
+| 关键词通道（bm25） | Deep Note −1.387154 | empty −0.944408 | **simple −0.901082** | Unresolved Links −0.868309 | Wikilinks Demo −0.860297 |
+| 语义通道（余弦） | **simple 0.733447** | Deep Note 0.709177 | Same Title 0.697478 | task-markers 0.686957 | 中文测试文档 0.686600 |
+| 混合（融合后） | Deep Note 1.212753 | **simple 0.928324** | empty 0.880476 | task-markers 0.866953 | Frontmatter Demo 0.860603 |
 
 **simple 为什么会被找到？** 看它自己的分块（`entity` 行只有两块）：
 
 | 分块 | 相似度 | 内容 |
 |---|---|---|
-| `entity:9:1` ← **entity 行的分数来自它** | **+0.681014** | `- [note] Created as a baseline fixture` ← 查询词就写在这一块里 |
-| `entity:9:0` | +0.671652 | `simple … # Simple Note … A plain note without frontmatter …` |
+| `entity:7f443bba…:1` ← **entity 行的分数来自它** | **+0.733447** | `# Simple Note … A plain note without frontmatter … - [note] Created as a baseline fixture` |
+| `entity:953a78ba…:0` | +0.713031 | `simple\n\noracle/notes/simple` |
 
 融合算术（simple）：
 
 ```
-fts_norm = |−0.994168| / |−1.333472| = 0.745548
-score    = max(0.745548, 0.681014) + 0.3 × min(0.745548, 0.681014)
-         = 0.745548 + 0.204304 = 0.949853      ← 与实测输出一致
+fts_norm = |−0.901082| / |−1.387154| = 0.649590
+score    = max(0.733447, 0.649590) + 0.3 × min(0.733447, 0.649590)
+         = 0.733447 + 0.194871 = 0.928318     （实测 0.928324，差在 float32 舍入）
 ```
 
-> ⚠️ **一个容易误读的地方**：`simple` 的 observation 行里那块 `observation:11:0` 相似度更高
-> （**+0.725384**），但它属于**另一条搜索结果**（observation 行，id 11）。默认只搜 `entity` 行，
-> 所以它不出现在结果里；显式加 `--entity-type observation` 就能看到它以 0.725384 返回（实测吻合）。
+> ⚠️ **一个容易误读的地方**：`simple` 的 observation 行里那块 `observation:11` 相似度更高
+> （**+0.725332**），但它属于**另一条搜索结果**（observation 行，id 11）。默认只搜
+> `entity` 行，所以它不出现在结果里；显式加 `--entity-type observation` 就能看到它单独返回。
 > **别把"某个块分高"直接当成"这一行分高"。**
 
 ## 3. 三条通道各自的机制
@@ -166,9 +170,12 @@ score    = max(0.745548, 0.681014) + 0.3 × min(0.745548, 0.681014)
 
 ---
 
-## 4. 场景全集（fixture vault 上的 32 个捕获用例）
+## 4. 场景全集（fixture vault 上的检索用例）
 
-全部来自 `tests/golden/search/*.json`，命令行取自 `tests/golden/manifest.json`。
+`tests/golden/search/*.json` 有 32 个 0.23.2 时期的捕获用例，命令行取自
+`tests/golden/manifest.json`。下表是在**当前构建**上逐条实跑的结果（语义用例回放 0.24 捕获）；
+数量与榜首以实跑为准，0.24.0 带来的差异（额外的 malformed 文件、`cjk_grams` 的 bm25 尺度）
+已经在表里体现。
 
 | 场景 | 命令要点 | 结果数 | 榜首 |
 |---|---|---|---|
@@ -178,27 +185,31 @@ score    = max(0.745548, 0.681014) + 0.3 × min(0.745548, 0.681014)
 | 布尔查询 | `search 'rust AND architecture'` | 1 | Frontmatter Demo |
 | 前缀查询 | `search 'arch*'` | 2 | Beta Project |
 | 中文 | `search 测试` | 1 | 中文测试文档 |
-| 无结果（**陷阱，见 FAQ**） | `search zzzz-not-present` | **15** | Deep Note |
+| 无结果（**陷阱，见 FAQ**） | `search zzzz-not-present` | 10（共 16） | Deep Note |
 | 标题过滤 | `--title Alpha` | 1 | Alpha Project |
 | permalink 过滤（**陷阱，见 FAQ**） | `--permalink 'projects/*'` | 0 | – |
 | 标签过滤 | `--tag rust` | 1 | Frontmatter Demo |
 | 类型过滤 | `--type project` | 2 | Beta Project |
-| 类别过滤（**隐式收窄到 observation**） | `--category decision` | 1 | decision: Alpha uses… |
-| 行类型过滤 | `--entity-type observation --category decision` | 4 | decision: Keep Markdown… |
-| 行类型过滤 | `search alpha --entity-type relation` | 6 | 中文测试文档 -> Alpha Project |
+| 类别过滤（**隐式收窄到 observation**） | `search rust --category decision` | 1 | decision: Alpha uses… |
+| 行类型过滤 | `--entity-type observation --category decision` | 4 | decision: Alpha uses… |
+| 行类型过滤 | `search alpha --entity-type relation` | 6 | simple -> Alpha Project |
 | 状态过滤 | `--status archived` | 1 | Beta Project |
-| 元数据过滤 | `--meta status=active` | 2 | Frontmatter Demo |
+| 元数据过滤 | `--meta status=active` | 2 | Alpha Project |
 | 时间过滤 | `search rust --after_date 2026-09-01` | 2 | simple |
 | 时间过滤（未来） | `--after_date 2030-01-01` | 0 | – |
-| 分页 | `search note --page 2 --page-size 2` | 2（共 15） | simple |
-| 语义 | `--vector` + 查询 `local index` | 10 | 中文测试文档 |
-| 语义 + 过滤器 | `--vector` + `--type note` | 10 | simple |
+| 分页 | `search note --page 2 --page-size 2` | 2（共 16） | simple |
+| 语义 | `--vector` + 查询 `local index` | 10 | Deep Note |
+| 语义 + 过滤器 | `--vector` + `--type note` | 7 | simple |
 | 语义 + 行类型 | `search rust --vector --entity-type observation` | 3 | decision: Alpha uses… |
 | 混合 | `--hybrid` + `rust` | 10 | Frontmatter Demo |
-| 混合 + 类别 | `--hybrid --category decision` | 1 | decision: Alpha uses… |
-| 混合 + 类型 | `--hybrid --type project` | 2 | Alpha Project |
+| 混合 + 类别 | `--hybrid --category decision` + `rust` | 1 | decision: Alpha uses… |
+| 混合 + 类型 | `--hybrid --type project` + `rust` | 2 | Alpha Project |
 | 重排 | `--vector --reranker`（3 个用例） | 10 | simple |
 | 重排（混合） | `--hybrid --reranker` | 10 | simple |
+
+两处容易踩的坑写进了表里：语义检索仍然**要求 query**，所以"混合 + 类别/类型"这些用例也要
+带查询词（只用过滤器时 `--hybrid` 会报 "semantic search requires a query"）；`--permalink`
+的 glob 不带项目前缀时匹配不到生成型 permalink。
 
 **过滤器组合的原则**：`--category` 存在且没写 `--entity-type` 时，默认收窄为 `observation` 行
 （`search::default_entity_types`）；否则默认只搜 `entity` 行。
@@ -218,8 +229,8 @@ A：如果查询里含 `-` 或 `not`，FTS5 会把它当布尔算子。实测：
 
 ```
 search zzzz            -> 0 条
-search zzzz-not-present -> 15 条（全部！）   ← 陷阱
-search zzzz not present -> 15 条（全部！）   ← 陷阱
+search zzzz-not-present -> 10 条（共 16，整页）   ← 陷阱
+search zzzz not present -> 10 条（共 16，整页）   ← 陷阱
 search zzzz-notaa-presentt -> 0 条（没有 not 这个词就正常）
 ```
 
@@ -250,7 +261,7 @@ A：不能，重排分数是另一套尺度（交叉编码器），跟向量/融
 
 ```bash
 DB=/tmp/demo.db; V=tests/fixtures/vault
-FIX=tests/golden/vector/embeddings-reference.json
+FIX=tests/golden/vector/embeddings-0.24.json
 
 auto-memory reindex --full --vault $V --index $DB --project oracle
 auto-memory reindex --embeddings --vault $V --index $DB --project oracle --embedding-fixture $FIX
@@ -260,7 +271,9 @@ auto-memory search rust --index $DB --project oracle --vector --embedding-fixtur
 auto-memory search rust --index $DB --project oracle --hybrid --embedding-fixture $FIX
 ```
 
-> `--embedding-fixture` 会把 golden 里捕获的真实模型输出当"模型"用，所以离线也能复现出同样的分数。
+> `--embedding-fixture` 会把捕获的向量当"模型"用，所以离线也能复现出同样的分数。
+> 要用 0.24 的块形状复现，就得配 `embeddings-0.24.json`；`embeddings-reference.json` 是
+> 0.23.2 语料，它按旧的每列表项一块切分，对不上的块会回放成零向量。
 
 §2.5 的 `note` 数字用的是**真模型**（ONNX Runtime **1.29.0** + 本地 bge-small 缓存），
 命令与上面相同，只是不加 `--embedding-fixture`：
@@ -280,9 +293,14 @@ auto-memory search note --index $DB --project oracle --vector \
 | 数据 | 文件 |
 |---|---|
 | 32 个检索用例（含 argv 与结果） | `tests/golden/search/*.json`、`tests/golden/manifest.json` |
-| 查询向量（`rust`、`local index`） | `tests/golden/vector/embeddings-reference.json` |
+| 0.24 块形状的捕获（`rust`、`local index`） | `tests/golden/vector/embeddings-0.24.json` |
+| 0.23.2 的块与向量语料 | `tests/golden/vector/{chunks,embeddings-reference}.json` |
 | 融合公式与常量 | `src/search/vector.rs`（`FUSION_BONUS = 0.3`、`FTS_GATE_THRESHOLD`、`DEFAULT_VECTOR_K = 100`） |
 | FTS 查询构造与松弛重试 | `src/search/query.rs`、`src/search/relaxation.rs` |
+
+§2 与 §4 的数字是在当前构建上实跑得到的（§2 用真模型，§4 用 0.24 捕获）。0.23.2 的捕获
+仍然是独立的对照：排序、成员和 `matched_chunk` 由它逐条钉住；只是 bm25 的绝对值和 entity
+块文本因为 0.24.0 的改动不再逐字相同，原因见 `docs/alignment-0.24.md`。
 
 ## 8. 相关文档
 

@@ -326,7 +326,7 @@ pub fn render_directory_text(
         let mut continuation = vec![
             format!("dir_name={}", crate::pycompat::python_repr(&dir_name)),
             format!("depth={}", options.depth),
-            format!("page={}", listing.page + 1),
+            format!("page={}", listing.page.saturating_add(1)),
             format!("page_size={}", listing.page_size),
         ];
         if let Some(glob) = glob {

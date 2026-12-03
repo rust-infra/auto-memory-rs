@@ -6,7 +6,7 @@
 //! `[0, 1]` by absolute value over the page maximum; vector similarities are
 //! already calibrated (`1 - L2² / 2`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use crate::domain::search::{SearchItemType, SearchResult};
 use crate::error::Result;
@@ -14,8 +14,10 @@ use crate::runtime::rerank::RerankRequest;
 use crate::search::chunking::ChunkRecord;
 use crate::search::embedding::cosine_similarity;
 use crate::search::rerank::{rerank_and_paginate, rerank_candidate_limit};
-use crate::search::text::{SearchPage, TextSearchOptions, truncate_content};
-use crate::storage::{SearchRowView, Store, VectorChunkRow};
+use crate::search::text::{
+    CONTENT_DISPLAY_LIMIT, SearchPage, TextSearchOptions, truncate_content_with_length,
+};
+use crate::storage::{SearchRowView, Store, VectorChunkRow, VectorMatchRow};
 
 /// Default minimum cosine similarity (reference `semantic_min_similarity`).
 pub const DEFAULT_MIN_SIMILARITY: f32 = 0.55;
@@ -83,8 +85,11 @@ pub struct ScoredChunk {
 }
 
 /// Extract the `(type, id)` search-row key from a `type:id:index` chunk key.
-pub fn row_key_from_chunk_key(chunk_key: &str) -> Option<SearchKey> {
-    let mut parts = chunk_key.split(':');
+pub fn row_key_from_chunk_key(row_key: &str) -> Option<SearchKey> {
+    // `row_key` is `type:id`. A chunk key is content-addressed
+    // (`type:source_hash:index`), so its second segment is a hash, not an id — the row is
+    // read from the field that carries it (upstream 0.24.0 #1691).
+    let mut parts = row_key.split(':');
     let item_type = parts.next()?;
     let id = parts.next()?.parse::<i64>().ok()?;
     Some(SearchKey {
@@ -110,7 +115,7 @@ pub fn rank_chunks(
         if score < min_similarity {
             continue;
         }
-        let Some(key) = row_key_from_chunk_key(&chunk.chunk_key) else {
+        let Some(key) = row_key_from_chunk_key(&chunk.row_key) else {
             continue;
         };
         let candidate = ScoredChunk {
@@ -230,9 +235,32 @@ pub struct VectorSearchOptions {
     /// Frontmatter `status` filter.
     pub status: Option<String>,
     /// Additional frontmatter key/value filters.
-    pub metadata_filters: BTreeMap<String, String>,
+    pub metadata_filters: Vec<crate::search::filters::FieldFilter>,
     /// Only rows updated after this timestamp.
     pub after_date: Option<String>,
+    /// Valid-time filters travel with the semantic legs too: the reference intersects
+    /// them through the filter-only scan (upstream 0.24.0 #1426).
+    pub valid_at: Option<String>,
+    /// Observation valid-time overlap interval.
+    pub valid_overlaps: Option<(String, String)>,
+    /// Observation time kind.
+    pub time_kind: Option<crate::domain::valid_time::TimeKind>,
+}
+
+impl VectorSearchOptions {
+    /// Whether any structured filter narrows the result set.
+    ///
+    /// Used to decide whether the candidate window needs over-fetching (upstream 0.24.0
+    /// #1558): an unfiltered search reads its window once, because every row the vector
+    /// index returns is admissible.
+    #[must_use]
+    pub fn has_structured_filters(&self) -> bool {
+        // A row-type restriction is a filter too: the reference restricts the source
+        // type inside the vector index and widens the window until enough admitted
+        // rows accumulate. Without this, a default entity-only search can lose every
+        // entity row to observation/relation chunks crowding the first window.
+        !self.entity_types.is_empty() || self.filter_requested()
+    }
 }
 
 impl Default for VectorSearchOptions {
@@ -249,8 +277,11 @@ impl Default for VectorSearchOptions {
             categories: Vec::new(),
             tags: Vec::new(),
             status: None,
-            metadata_filters: BTreeMap::new(),
+            metadata_filters: Vec::new(),
             after_date: None,
+            valid_at: None,
+            valid_overlaps: None,
+            time_kind: None,
         }
     }
 }
@@ -272,6 +303,9 @@ impl VectorSearchOptions {
             || self.status.is_some()
             || !self.metadata_filters.is_empty()
             || self.after_date.is_some()
+            || self.valid_at.is_some()
+            || self.valid_overlaps.is_some()
+            || self.time_kind.is_some()
     }
 
     /// The filter set as `search_text` options, for the filter-only scan.
@@ -287,6 +321,9 @@ impl VectorSearchOptions {
             status: self.status.clone(),
             metadata_filters: self.metadata_filters.clone(),
             after_date: self.after_date.clone(),
+            valid_at: self.valid_at.clone(),
+            valid_overlaps: self.valid_overlaps.clone(),
+            time_kind: self.time_kind,
             page: 1,
             page_size: VECTOR_FILTER_SCAN_LIMIT,
             query: None,
@@ -328,7 +365,7 @@ pub fn aggregate_matches(
                 // 相识度
                 cosine_similarity(query_vector, &chunk.embedding),
                 chunk.entity_id,
-                chunk.chunk_key.as_str(),
+                chunk.row_key.as_str(),
                 chunk.chunk_text.clone(),
             )
         })
@@ -342,32 +379,33 @@ pub fn aggregate_matches(
     });
     scored.truncate(k);
 
+    aggregate_scored_matches(
+        scored
+            .into_iter()
+            .map(|(score, _, row_key, chunk_text)| (row_key.to_owned(), score, chunk_text)),
+    )
+}
+
+/// Aggregate scored chunks while preserving their encounter order.
+fn aggregate_scored_matches(
+    matches: impl IntoIterator<Item = (String, f32, String)>,
+) -> Vec<RowMatch> {
     let mut order: Vec<SearchKey> = Vec::new();
     let mut rows: HashMap<SearchKey, RowMatch> = HashMap::new();
-    for (score, _, chunk_key, chunk_text) in scored {
-        let Some(key) = row_key_from_chunk_key(chunk_key) else {
+    for (row_key, score, chunk_text) in matches {
+        let Some(key) = row_key_from_chunk_key(&row_key) else {
             continue;
         };
-        // entity:7:0 ─┐
-        // entity:7:1 ─┼─> key: entity:7
-        // entity:7:2 ─┘
-        if !rows.contains_key(&key) {
+        let row = rows.entry(key.clone()).or_insert_with(|| {
             order.push(key.clone());
-            rows.insert(
-                key.clone(),
-                RowMatch {
-                    key: key.clone(),
-                    score,
-                    chunks: Vec::new(),
-                },
-            );
-        }
-        if let Some(row) = rows.get_mut(&key) {
-            if score > row.score {
-                row.score = score;
+            RowMatch {
+                key,
+                score,
+                chunks: Vec::new(),
             }
-            row.chunks.push((score, chunk_text));
-        }
+        });
+        row.score = row.score.max(score);
+        row.chunks.push((score, chunk_text));
     }
     order
         .into_iter()
@@ -375,9 +413,19 @@ pub fn aggregate_matches(
         .collect()
 }
 
+/// Aggregate pre-scored `vec0` hits into the same `RowMatch` shape.
+pub fn aggregate_vector_matches(matches: Vec<VectorMatchRow>) -> Vec<RowMatch> {
+    aggregate_scored_matches(
+        matches
+            .into_iter()
+            .map(|hit| (hit.row_key, hit.similarity, hit.chunk_text)),
+    )
+}
+
 /// Candidate chunk window for a page (`semantic_vector_k` with ten times the page).
 fn candidate_limit(limit: u32, offset: u32) -> u32 {
-    (limit + offset)
+    limit
+        .saturating_add(offset)
         .saturating_mul(10)
         .max(DEFAULT_VECTOR_CANDIDATES as u32)
 }
@@ -390,19 +438,63 @@ async fn ranked_matches(
     model: &str,
     k: usize,
     min_similarity: f32,
-) -> Result<Vec<RowMatch>> {
-    // Get the vector chunks for the project and model.（向量数据）
-    let chunks = store.vector_chunks(project_id, model).await?;
-    // Aggregate the chunks into candidate matches.
-    // 聚合 chunk 到结果行
-    let mut matches = aggregate_matches(&chunks, query_vector, k.min(MAX_VECTOR_K));
+) -> Result<(Vec<RowMatch>, usize)> {
+    // The reference executes KNN inside vec0, then groups the nearest chunks by
+    // their search row in Python. `k` bounds the KNN window.
+    let chunks = store
+        .vector_knn(project_id, model, query_vector, k.min(MAX_VECTOR_K))
+        .await?;
+    let scanned_chunks = chunks.len();
+    let mut matches = aggregate_vector_matches(chunks);
     if min_similarity > 0.0 {
         matches.retain(|row| row.score >= min_similarity);
     }
     // The reference sorts by score descending; `sort_by` is stable, so rows with
     // equal scores keep the first-seen (KNN) order.
     matches.sort_by(|left, right| right.score.total_cmp(&left.score));
-    Ok(matches)
+    // Exhaustion is measured in chunks, not aggregated rows: one long note may fill a
+    // chunk window with a single row, and comparing rows to the chunk budget would
+    // stop widening while more rows sit just past the window (#1746).
+    Ok((matches, scanned_chunks))
+}
+
+/// Read the nearest chunks and widen until `row_target` rows survive the filters.
+///
+/// Mirrors reference `_candidate_window`: an unfiltered search reads once; a filtered
+/// one doubles the chunk window while it has too few admitted rows, the ranking has
+/// more chunks than the window returned, and the scan limit is not reached.
+async fn widened_matches(
+    store: &Store,
+    project_id: i64,
+    query_vector: &[f32],
+    model: &str,
+    options: &VectorSearchOptions,
+    initial_window: usize,
+    row_target: usize,
+) -> Result<Vec<RowMatch>> {
+    let filtered = options.has_structured_filters();
+    let mut window = initial_window.max(1);
+    loop {
+        let (raw, scanned_chunks) = ranked_matches(
+            store,
+            project_id,
+            query_vector,
+            model,
+            window,
+            options.min_similarity,
+        )
+        .await?;
+        let exhausted = scanned_chunks < window || window >= VECTOR_FILTER_SCAN_LIMIT as usize;
+        let admitted: Vec<RowMatch> = apply_row_filters(store, project_id, raw, options)
+            .await?
+            .into_iter()
+            .filter(|row| type_allowed(&row.key.item_type, options))
+            .collect();
+        if !filtered || admitted.len() >= row_target || exhausted {
+            return Ok(admitted);
+        }
+        window = (window * 2).min(VECTOR_FILTER_SCAN_LIMIT as usize);
+    }
 }
 
 /// One row queued for hydration.
@@ -428,6 +520,14 @@ async fn hydrate_entries(
     ids.sort_unstable();
     ids.dedup();
     let rows = store.search_rows_by_ids(project_id, &ids).await?;
+    let endpoint_ids: Vec<i64> = rows
+        .iter()
+        .flat_map(|row| [row.from_id, row.to_id])
+        .flatten()
+        .collect();
+    let endpoints = store
+        .entity_permalinks_and_external_ids(&endpoint_ids)
+        .await?;
     let lookup: HashMap<(String, i64), &SearchRowView> = rows
         .iter()
         .map(|row| ((row.item_type.clone(), row.id), row))
@@ -451,6 +551,19 @@ async fn hydrate_entries(
                 .flatten()
         });
         let hydration = entity_hydration(store, row.entity_id).await?;
+        // Upstream 0.24.0 (#1455): report the snippet's real length and whether the
+        // preview was cut, so a `compact` page stays honest about what it omits.
+        let (content, content_length, content_truncated) = match snippet {
+            Some(snippet) => {
+                let (content, length) = truncate_content_with_length(snippet);
+                (
+                    Some(content),
+                    Some(length),
+                    Some(length > CONTENT_DISPLAY_LIMIT),
+                )
+            }
+            None => (None, None, None),
+        };
         results.push(SearchResult {
             title: row.title.clone().unwrap_or_default(),
             item_type,
@@ -458,7 +571,9 @@ async fn hydrate_entries(
             entity: hydration.0,
             external_id: hydration.1,
             permalink: row.permalink.clone(),
-            content: snippet.map(truncate_content),
+            content,
+            content_length,
+            content_truncated,
             matched_chunk,
             file_path: row.file_path.clone(),
             metadata: row.metadata.as_deref().and_then(|raw| {
@@ -468,8 +583,14 @@ async fn hydrate_entries(
             observation_id: (item_type == SearchItemType::Observation).then_some(row.id),
             relation_id: (item_type == SearchItemType::Relation).then_some(row.id),
             category: row.category.clone(),
-            from_entity: None,
-            to_entity: None,
+            from_entity: row
+                .from_id
+                .and_then(|id| endpoints.get(&id))
+                .and_then(|(permalink, _)| permalink.clone()),
+            to_entity: row
+                .to_id
+                .and_then(|id| endpoints.get(&id))
+                .and_then(|(permalink, _)| permalink.clone()),
             relation_type: row.relation_type.clone(),
             updated_at: row.updated_at.clone(),
         });
@@ -492,8 +613,10 @@ pub async fn search_vector(
 ) -> Result<SearchPage> {
     let page = options.page.max(1);
     let page_size = options.page_size.max(1);
-    let offset = (page - 1) * page_size;
-    let limit = page_size + 1;
+    // Both values are caller-controlled `u32`s. Saturate so a page far past the end is an
+    // empty page rather than a panic or a wrapped offset.
+    let offset = (page - 1).saturating_mul(page_size);
+    let limit = page_size.saturating_add(1);
 
     // A reranker needs the whole candidate pool hydrated: it rescores the fixed prefix
     // and every row it returns has to exist, so the page cannot be sliced before it.
@@ -506,26 +629,25 @@ pub async fn search_vector(
         ),
         None => candidate_limit(limit, offset) as usize,
     };
-    // the vector search matches are ranked by similarity, so we need to hydrate
-    // the candidate pool before reranking to get the full set of results.
-    // 向量数据
-    let matches = ranked_matches(
+    // Upstream 0.24.0 (#1558): a filtered vector search over-fetches until the window
+    // holds enough admitted rows. The vector index ranks by similarity alone, so a window
+    // taken straight from it and filtered afterwards can hold few admitted rows while more
+    // sit just past it — and the page comes back short although matches exist.
+    //
+    // The growth is bounded (a geometric ladder, the ranking exhausted, or the scan
+    // limit), so an over-selective filter costs a few extra reads, not a scan of the
+    // vault. Row types count as a filter: the reference restricts the source type
+    // inside the vector index and widens until enough rows are admitted.
+    let matches = widened_matches(
         store,
-        project_id, // filter
+        project_id,
         query_vector,
         model,
+        options,
         candidate_chunks,
-        options.min_similarity,
+        limit as usize + offset as usize,
     )
     .await?;
-    // matches: the vector search matches are ranked by similarity, so we need to
-    // apply row filters to the candidate pool before reranking to get the full set of results.
-    // 向量数据经过相似度排序后，应用行过滤器获取完整结果集（全文检索）
-    let matches = apply_row_filters(store, project_id, matches, options).await?;
-    let matches: Vec<RowMatch> = matches
-        .into_iter()
-        .filter(|row| type_allowed(&row.key.item_type, options))
-        .collect();
 
     let entries: Vec<HydrationEntry> = matches
         .into_iter()
@@ -569,8 +691,10 @@ pub async fn search_hybrid(
 ) -> Result<SearchPage> {
     let page = options.page.max(1);
     let page_size = options.page_size.max(1);
-    let offset = (page - 1) * page_size;
-    let limit = page_size + 1;
+    // Both values are caller-controlled `u32`s. Saturate so a page far past the end is an
+    // empty page rather than a panic or a wrapped offset.
+    let offset = (page - 1).saturating_mul(page_size);
+    let limit = page_size.saturating_add(1);
     // With a reranker the fusion window is already sized for the pool plus its tail
     // headroom; without one the vector leg expands its own chunk pool.
     let candidate_window = match rerank {
@@ -589,20 +713,21 @@ pub async fn search_hybrid(
     };
 
     // The vector leg expands its chunk pool when no reranker narrows it
-    // (`candidate_limit * 10`), then reports at most the fusion window.
-    let vector_matches = ranked_matches(
+    // (`candidate_limit * 10`), then reports at most the fusion window. It uses the
+    // same admission widening as a vector-only page: a hybrid search with the default
+    // entity filter must not lose its entity rows to observation chunks.
+    let vector_matches = widened_matches(
         store,
         project_id,
         query_vector,
         model,
+        options,
         vector_chunk_pool,
-        options.min_similarity,
+        candidate_window as usize,
     )
     .await?;
-    let vector_matches = apply_row_filters(store, project_id, vector_matches, options).await?;
     let vector_matches: Vec<RowMatch> = vector_matches
         .into_iter()
-        .filter(|row| type_allowed(&row.key.item_type, options))
         .take(candidate_window as usize)
         .collect();
     let vector_scores: Vec<(SearchKey, f32)> = vector_matches
@@ -639,22 +764,21 @@ pub async fn search_hybrid(
         })
         .collect();
 
+    // Index chunks by row once; fused keys are ordered, but finding their vector match
+    // by scanning the full vector result for each key is quadratic in the candidate window.
+    let chunks_by_key: HashMap<SearchKey, Vec<(f32, String)>> = vector_matches
+        .into_iter()
+        .map(|row| (row.key, row.chunks))
+        .collect();
     // 融合全文检索和向量搜索的结果
     let fused = fuse_hybrid(&fts_scores, &vector_scores);
     let entries: Vec<HydrationEntry> = fused
         .into_iter()
-        .map(|(key, score)| {
-            let chunks = vector_matches
-                .iter()
-                .find(|row| row.key == key)
-                .map(|row| row.chunks.clone())
-                .unwrap_or_default();
-            HydrationEntry {
-                key,
-                score,
-                chunks,
-                fallback_to_content: true,
-            }
+        .map(|(key, score)| HydrationEntry {
+            chunks: chunks_by_key.get(&key).cloned().unwrap_or_default(),
+            key,
+            score,
+            fallback_to_content: true,
         })
         .collect();
     let results = hydrate_entries(store, project_id, entries).await?;
@@ -701,28 +825,20 @@ async fn apply_row_filters(
     if !options.filter_requested() {
         return Ok(matches);
     }
-    // 向量数据经过相似度排序后，应用行过滤器获取完整结果集（全文检索）
-    // 即向量数据要在全文检索里（前缀检索，bm25排序）
-    let page = store
-        .search_text(project_id, &options.filter_options())
-        .await?;
-    let allowed: HashSet<(String, i64)> = page
-        .results
+    // Ask the text filter set directly which candidates it admits. Paging a
+    // filter-only scan capped at 50,000 rows could silently drop a match on a large
+    // or heavily filtered vault.
+    let candidates: Vec<(String, i64)> = matches
         .iter()
-        .map(|row| (<&str>::from(row.item_type).to_owned(), search_row_id(row)))
+        .map(|row| (row.key.item_type.clone(), row.key.id))
         .collect();
+    let allowed = store
+        .filter_admitted_keys(project_id, &options.filter_options(), &candidates)
+        .await?;
     Ok(matches
         .into_iter()
         .filter(|row| allowed.contains(&(row.key.item_type.clone(), row.key.id)))
         .collect())
-}
-
-/// The numeric id of a search row, whichever kind of row it is.
-fn search_row_id(row: &SearchResult) -> i64 {
-    row.relation_id
-        .or(row.observation_id)
-        .or(row.entity_id)
-        .unwrap_or_default()
 }
 
 fn parse_item_type(value: &str) -> Option<SearchItemType> {
@@ -751,40 +867,51 @@ async fn entity_hydration(
 mod tests {
     use super::*;
 
-    fn chunk(chunk_key: &str, chunk_text: &str) -> ChunkRecord {
+    /// A chunk for `row_key`, content-addressed so the key does not name the row.
+    fn chunk(row_key: &str, chunk_text: &str) -> ChunkRecord {
+        let source_hash = format!("hash-{}", chunk_text.len());
         ChunkRecord {
-            chunk_key: chunk_key.to_owned(),
+            chunk_key: format!(
+                "{}:{source_hash}:0",
+                row_key.split(':').next().unwrap_or("")
+            ),
+            row_key: row_key.to_owned(),
             chunk_text: chunk_text.to_owned(),
-            source_hash: format!("hash-{chunk_key}"),
+            source_hash,
         }
     }
 
     #[test]
-    fn chunk_keys_parse_into_search_row_keys() {
-        let key = row_key_from_chunk_key("relation:12:0").expect("key");
+    fn row_keys_parse_into_search_row_keys() {
+        let key = row_key_from_chunk_key("relation:12").expect("key");
         assert_eq!(key.item_type, "relation");
         assert_eq!(key.id, 12);
-        assert!(row_key_from_chunk_key("entity:not-a-number:0").is_none());
+        assert!(row_key_from_chunk_key("entity:not-a-number").is_none());
         assert!(row_key_from_chunk_key("entity").is_none());
+        // A content-addressed chunk key is no longer a row key: its second segment is a
+        // hash, so treating it as one would invent a row that does not exist.
+        assert!(row_key_from_chunk_key("entity:9f8e7d6c:0").is_none());
     }
 
     #[test]
     fn rank_chunks_keeps_the_best_chunk_per_row() {
+        // Row identity comes from `row_key`; the chunk key is content-addressed, so two
+        // chunks of one row share the type but never a key.
         let chunks = vec![
-            chunk("entity:1:0", "weak"),
-            chunk("entity:1:1", "strong"),
-            chunk("entity:2:0", "mid"),
+            chunk("entity:1", "weak"),
+            chunk("entity:1", "strong"),
+            chunk("entity:2", "mid"),
         ];
         let mut vectors = HashMap::new();
-        vectors.insert("entity:1:0".to_owned(), vec![0.6, 0.8]);
-        vectors.insert("entity:1:1".to_owned(), vec![1.0, 0.0]);
-        vectors.insert("entity:2:0".to_owned(), vec![0.9, 0.1]);
+        vectors.insert(chunks[0].chunk_key.clone(), vec![0.6, 0.8]);
+        vectors.insert(chunks[1].chunk_key.clone(), vec![1.0, 0.0]);
+        vectors.insert(chunks[2].chunk_key.clone(), vec![0.9, 0.1]);
 
         let ranked = rank_chunks(&chunks, &vectors, &[1.0, 0.0], 0.55, 10);
         assert_eq!(ranked.len(), 2);
         assert_eq!(ranked[0].key.id, 1);
         assert!(ranked[0].score > ranked[1].score);
-        assert_eq!(ranked[0].chunk_key, "entity:1:1", "best chunk wins");
+        assert_eq!(ranked[0].chunk_key, chunks[1].chunk_key, "best chunk wins");
 
         let filtered = rank_chunks(&chunks, &vectors, &[0.0, 1.0], 0.95, 10);
         assert!(filtered.is_empty(), "threshold filters weak chunks");

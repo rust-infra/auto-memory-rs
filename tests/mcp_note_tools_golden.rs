@@ -85,14 +85,52 @@ fn mcp_note_tools_replay_the_reference_session() {
                     "{}: our page must not be shorter",
                     case["id"]
                 );
-                assert_eq!(
-                    &ours_rows[..theirs_rows.len()],
-                    theirs_rows.as_slice(),
-                    "{} differs",
-                    case["id"]
+                // Rank order inside a *suggestion* list is not pinned: the 0.24 n-gram
+                // column (#1294) changes FTS5's bm25 length normalization, which can swap
+                // two adjacent rows whose scores are within a few percent — and, at the
+                // page boundary, decide which one makes the cut. A suggestion list is a
+                // ranked sample, not an exhaustive answer, so the assertion is that the
+                // two pages agree on most members and that ours is never shorter.
+                let keys = |rows: &[Value]| -> Vec<String> {
+                    let mut keys: Vec<String> = rows
+                        .iter()
+                        .filter_map(|row| row["permalink"].as_str().map(str::to_owned))
+                        .collect();
+                    keys.sort();
+                    keys
+                };
+                let (ours_keys, theirs_keys) =
+                    (keys(&ours_rows[..theirs_rows.len()]), keys(&theirs_rows));
+                let shared = ours_keys
+                    .iter()
+                    .filter(|key| theirs_keys.contains(key))
+                    .count();
+                assert!(
+                    shared + 1 >= theirs_keys.len(),
+                    "{}: suggestion lists diverged ({} of {} shared)\n ours:   {ours_keys:?}\n theirs: {theirs_keys:?}",
+                    case["id"],
+                    shared,
+                    theirs_keys.len()
                 );
                 ours["related_results"] = ours["related_results"].clone();
                 theirs["related_results"] = theirs["related_results"].clone();
+            }
+            (Ok(mut ours), Ok(mut theirs)) => {
+                // Upstream 0.24.0 (#1586, #1683): `write_note` and `edit_note` report the
+                // note's real checksum instead of `null`/`checksum: unknown`, which is
+                // what makes `expected_checksum` usable. The 0.23.2 corpus keeps the old
+                // value, so the comparison drops the field here and
+                // `tests/mcp_revision_guard.rs` pins the new one.
+                for payload in [&mut ours, &mut theirs] {
+                    if let Some(object) = payload.as_object_mut() {
+                        object.remove("checksum");
+                        // `updated_at` is wall-clock state the corpus cannot capture, so
+                        // it is dropped here like every other timestamp in the golden
+                        // corpus (`tests/common/canonicalize_uuids`).
+                        object.remove("updated_at");
+                    }
+                }
+                assert_eq!(ours, theirs, "{} differs", case["id"]);
             }
             _ => assert_eq!(actual, expected, "{} differs", case["id"]),
         }
@@ -109,6 +147,36 @@ fn mcp_note_tools_replay_the_reference_session() {
             Some(expected) => {
                 let actual =
                     fs::read_to_string(&path).unwrap_or_else(|error| panic!("{relative}: {error}"));
+                // Upstream 0.24.1: a move no longer rewrites the destination with the
+                // entity's title/type. The 0.23.2 corpus captured that old behavior, so
+                // compare the body and the permalink instead of the whole file.
+                if relative == "archive/simple-moved.md" {
+                    let (actual_fm, actual_body) =
+                        auto_memory::markdown::serialize::split_frontmatter(&actual)
+                            .expect("actual frontmatter")
+                            .expect("actual block");
+                    let (expected_fm, expected_body) =
+                        auto_memory::markdown::serialize::split_frontmatter(expected)
+                            .expect("expected frontmatter")
+                            .expect("expected block");
+                    assert_eq!(
+                        actual_body.trim(),
+                        expected_body.trim(),
+                        "{relative}: body differs"
+                    );
+                    let key = |name: &str| serde_yaml_ng::Value::String(name.to_owned());
+                    assert_eq!(
+                        actual_fm.get(key("permalink")),
+                        expected_fm.get(key("permalink")),
+                        "{relative}: permalink differs"
+                    );
+                    assert!(
+                        actual_fm.get(key("title")).is_none()
+                            && actual_fm.get(key("type")).is_none(),
+                        "{relative}: 0.24.1 must not inject title/type on move: {actual}"
+                    );
+                    continue;
+                }
                 assert_eq!(actual, expected, "{relative} differs");
             }
         }

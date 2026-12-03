@@ -92,6 +92,23 @@ pub(crate) fn unwrapped_result(payload: Value) -> Result<Value> {
     }))
 }
 
+/// Mark an already-built tool result as an MCP **tool error**.
+///
+/// Upstream 0.24.0 (#1683, #1688, #1641) turned every refused mutation into an
+/// `isError` result. Before that, a refused `write_note` (existing note without
+/// `overwrite`, revision conflict, a note that moved, a directory outside the project)
+/// and a failed `delete_note`/`move_note` came back as ordinary results whose *text*
+/// said "Edit Failed" or "Move Failed". A client that checks `isError` counted the
+/// refusal as a write and never retried it.
+///
+/// The payload is unchanged — the same text, the same `action`/`error` fields in JSON
+/// mode — so only the flag moves. `delete_note` on a note that does not exist still
+/// answers `false` rather than an error, which is the reference's own carve-out.
+pub(crate) fn as_tool_error(mut result: Value) -> Value {
+    result["isError"] = json!(true);
+    result
+}
+
 /// One `{"type": "text", "text": <payload as JSON>}` content item.
 ///
 /// The ChatGPT adapters hand back a *content list*, so their payloads are rendered as
@@ -155,6 +172,69 @@ pub(crate) fn page_payload(page: &SearchPageAlias) -> Value {
     })
 }
 
+/// Strip note content from a search page, keeping identifiers and pagination.
+///
+/// Upstream 0.24.0 (#686): `compact=True` lets an agent pick what to read before paying
+/// for the bodies. Every row keeps its title, permalink, `external_id`, `file_path`,
+/// score, type and metadata — and `content_length`/`content_truncated`, so the caller
+/// still knows how much it is deferring — while `content` and `matched_chunk` go away.
+pub(crate) fn compact_search_payload(mut payload: Value) -> Value {
+    if let Some(rows) = payload["results"].as_array_mut() {
+        for row in rows {
+            if let Some(object) = row.as_object_mut() {
+                object.remove("content");
+                object.remove("matched_chunk");
+                object.remove("content_length");
+                object.remove("content_truncated");
+                // An observation's title embeds the first 100 characters of its
+                // content, so replace it with the category (or the row type) and
+                // point permalink at the owning file.
+                if object.get("type") == Some(&Value::String("observation".to_owned())) {
+                    let title = object
+                        .get("category")
+                        .and_then(Value::as_str)
+                        .unwrap_or("observation")
+                        .to_owned();
+                    object.insert("title".to_owned(), Value::String(title));
+                    if let Some(file_path) = object.get("file_path").cloned() {
+                        object.insert("permalink".to_owned(), file_path);
+                    }
+                }
+            }
+        }
+    }
+    payload
+}
+
+/// Strip note content from a `build_context` payload, keeping the graph.
+///
+/// Upstream 0.24.0 (#686, #1702): compact context keeps the primary identifiers,
+/// relation targets and pagination, and drops the note bodies. `compact=True` also
+/// stops loading observations, so the payload carries no `observations` key at all —
+/// text-mode compact already hid them, and #1702 made JSON agree.
+pub(crate) fn compact_context_payload(mut payload: Value) -> Value {
+    if let Some(primary) = payload["results"]
+        .as_array_mut()
+        .and_then(|rows| rows.first_mut())
+        .and_then(|row| row.as_object_mut())
+    {
+        primary.remove("observations");
+        if let Some(entity) = primary["primary_result"].as_object_mut() {
+            entity.remove("content");
+        }
+        // Related rows carry a body only when the traversal hydrated one; a relation row
+        // keeps its `to_entity`/`from_entity` targets, which is what compact is for.
+        if let Some(related) = primary["related_results"].as_array_mut() {
+            for row in related {
+                if let Some(object) = row.as_object_mut() {
+                    object.remove("content");
+                }
+            }
+        }
+    }
+    payload
+}
+
 /// Carry a `search_notes` filter set over to the semantic legs.
 pub(crate) fn vector_options(options: &TextSearchOptions) -> VectorSearchOptions {
     VectorSearchOptions {
@@ -169,7 +249,12 @@ pub(crate) fn vector_options(options: &TextSearchOptions) -> VectorSearchOptions
         tags: options.tags.clone(),
         status: options.status.clone(),
         metadata_filters: options.metadata_filters.clone(),
+        // The vector legs re-apply the same filters through the SQL path, so the
+        // typed filters travel with the options instead of being flattened here.
         after_date: options.after_date.clone(),
+        valid_at: options.valid_at.clone(),
+        valid_overlaps: options.valid_overlaps.clone(),
+        time_kind: options.time_kind,
         ..VectorSearchOptions::default()
     }
 }
@@ -193,6 +278,9 @@ pub(crate) fn has_search_criteria(
         || !options.metadata_filters.is_empty()
         || !options.tags.is_empty()
         || options.status.is_some()
+        || options.valid_at.is_some()
+        || options.valid_overlaps.is_some()
+        || options.time_kind.is_some()
 }
 
 /// Render a move as the reference does: the payload for `json`, the emoji summary otherwise.
@@ -202,7 +290,14 @@ pub(crate) fn move_result(
     project_name: &str,
 ) -> Result<Value> {
     if output_format.is_json() {
-        return json_result(payload);
+        let result = json_result(payload.clone())?;
+        // A JSON `{"moved": false}` is a refusal too, and the reference sets the flag
+        // in both output modes.
+        return Ok(if payload["moved"] == json!(true) {
+            result
+        } else {
+            as_tool_error(result)
+        });
     }
     if payload["moved"] == json!(true) {
         return Ok(text_result(format!(
@@ -216,12 +311,59 @@ pub(crate) fn move_result(
             payload["permalink"].as_str().unwrap_or_default(),
         )));
     }
-    Ok(text_result(format!(
+    // Upstream 0.24.0 (#1641): a failed move is a tool error, so a client that checks
+    // `isError` stops reading a refusal as success. The text is unchanged.
+    Ok(as_tool_error(text_result(format!(
         "# Move Failed\n\n\
          Could not move '{}': {}\n\n\
          <!-- Project: {project_name} -->",
         payload["source"].as_str().unwrap_or_default(),
         payload["error"].as_str().unwrap_or("unknown error"),
+    ))))
+}
+
+/// The payload for a lost `expected_checksum` race.
+///
+/// Upstream 0.24.0 (#1552, #1642, #1719): JSON mode carries `error:
+/// "NOTE_REVISION_CONFLICT"` and `currentChecksum` — `checksum` is null because nothing
+/// was written — plus the note's title, permalink and file path while it still exists.
+/// Text mode renders the same refusal as markdown. Either way the caller re-reads and
+/// retries, which is the whole point of the guard.
+pub(crate) fn revision_conflict_result(
+    output_format: OutputFormat,
+    title: &str,
+    file_path: &str,
+    expected: &str,
+    current: &str,
+    project_name: &str,
+) -> Result<Value> {
+    let still_exists = !current.is_empty();
+    if output_format.is_json() {
+        return json_result(json!({
+            "title": title,
+            "permalink": Value::Null,
+            "file_path": if still_exists { json!(file_path) } else { Value::Null },
+            "checksum": Value::Null,
+            "action": "conflict",
+            "error": "NOTE_REVISION_CONFLICT",
+            "currentChecksum": if still_exists { json!(current) } else { Value::Null },
+        }));
+    }
+    let detail = if still_exists {
+        format!(
+            "The note changed since it was read.\n\n- expected: `{expected}`\n- current: \
+             `{current}`\n\nNothing was written. Re-read the note and retry."
+        )
+    } else {
+        format!(
+            "The note no longer exists, so the revision `{expected}` cannot be written.\n\n\
+             Nothing was written."
+        )
+    };
+    Ok(text_result(format!(
+        "# Edit Conflict\n\n\
+         Could not write **{title}** at `{file_path}`.\n\n{detail}\n\n\
+         <!-- Project: {project_name} -->"
     )))
 }
 
@@ -393,6 +535,20 @@ pub(crate) fn guess_content_type(path: &str) -> String {
         _ => "text/plain",
     };
     content_type.to_owned()
+}
+
+/// Image media types `read_content` is allowed to decode and return.
+///
+/// Upstream 0.24.0 (#1805, GHSA-74r2-7ff9-mjj2) narrowed this to the three formats its
+/// Pillow pin can decode safely. This port does not re-encode through Pillow, but it
+/// applies the same allowlist: a caller that reads a GIF gets a refusal here rather
+/// than a payload the upstream server would not have sent, so the tool's contract is
+/// the same on both implementations.
+pub const ALLOWED_IMAGE_MEDIA_TYPES: [&str; 3] = ["image/png", "image/jpeg", "image/webp"];
+
+/// Whether `read_content` may return `content_type` as an image.
+pub fn is_allowed_image_media_type(content_type: &str) -> bool {
+    ALLOWED_IMAGE_MEDIA_TYPES.contains(&content_type)
 }
 
 /// Split an opening YAML frontmatter block into `(body, mapping)`.
@@ -618,4 +774,34 @@ pub(crate) fn metadata_pairs(value: &Value) -> Result<Vec<(String, serde_yaml_ng
         }
     }
     Ok(pairs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::valid_time::TimeKind;
+    use crate::search::text::TextSearchOptions;
+
+    #[test]
+    fn valid_time_filters_reach_the_semantic_legs_and_count_as_criteria() {
+        let mut options = TextSearchOptions {
+            valid_at: Some("2026-06-10".to_owned()),
+            valid_overlaps: Some(("2026-06-01".to_owned(), "2026-07-01".to_owned())),
+            time_kind: Some(TimeKind::Effective),
+            ..TextSearchOptions::default()
+        };
+        assert!(has_search_criteria(&options, &[]));
+
+        let vector = vector_options(&options);
+        assert_eq!(vector.valid_at, options.valid_at);
+        assert_eq!(vector.valid_overlaps, options.valid_overlaps);
+        assert_eq!(vector.time_kind, options.time_kind);
+        assert!(vector.filter_requested());
+
+        options.query = None;
+        options.valid_at = None;
+        options.valid_overlaps = None;
+        options.time_kind = None;
+        assert!(!has_search_criteria(&options, &[]));
+    }
 }

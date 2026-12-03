@@ -25,6 +25,7 @@ impl ToolName {
                     "tags": { "type": "array", "items": { "type": "string" } },
                     "overwrite": { "type": "boolean" },
                     "metadata": { "type": "object" },
+                    "expected_checksum": { "type": "string" },
                     "output_format": { "type": "string", "enum": ["text", "json"] },
                 }),
             ),
@@ -37,6 +38,9 @@ impl ToolName {
                     "page_size": { "type": "integer" },
                     "output_format": { "type": "string", "enum": ["text", "json"] },
                     "include_frontmatter": { "type": "boolean" },
+                    "include_content": { "type": "boolean" },
+                    "start_line": { "type": "integer" },
+                    "end_line": { "type": "integer" },
                 }),
             ),
             Self::EditNote => (
@@ -51,6 +55,7 @@ impl ToolName {
                     "expected_replacements": { "type": "integer" },
                     "replace_subsections": { "type": "boolean" },
                     "metadata": { "type": "object" },
+                    "expected_checksum": { "type": "string" },
                     "output_format": { "type": "string", "enum": ["text", "json"] },
                 }),
             ),
@@ -84,6 +89,7 @@ impl ToolName {
                         "enum": ["hybrid", "permalink", "semantic", "text", "title", "vector"],
                     },
                     "search_all_projects": { "type": "boolean" },
+                    "projects": { "type": "array", "items": { "type": "string" } },
                     "page": { "type": "integer" },
                     "page_size": { "type": "integer" },
                     "title": { "type": "string" },
@@ -96,7 +102,11 @@ impl ToolName {
                     "status": { "type": "string" },
                     "metadata_filters": { "type": "object" },
                     "after_date": { "type": "string" },
+                    "valid_at": { "type": "string" },
+                    "valid_overlaps": { "type": "array", "items": { "type": "string" } },
+                    "time_kind": { "type": "string" },
                     "min_similarity": { "type": "number" },
+                    "compact": { "type": "boolean" },
                     "output_format": { "type": "string", "enum": ["text", "json"] },
                 }),
             ),
@@ -120,6 +130,7 @@ impl ToolName {
                     "page": { "type": "integer" },
                     "page_size": { "type": "integer" },
                     "max_related": { "type": "integer" },
+                    "compact": { "type": "boolean" },
                     "output_format": { "type": "string", "enum": ["json", "text"] },
                 }),
             ),
@@ -211,6 +222,60 @@ impl ToolName {
                     "output_format": { "type": "string", "enum": ["text", "json"] },
                 }),
             ),
+            Self::Cat => (
+                "Print a note's body, or one section, line range, or budget of it.",
+                &["path"],
+                json!({
+                    "path": { "type": "string" },
+                    "section": { "type": "string" },
+                    "start_line": { "type": "integer" },
+                    "end_line": { "type": "integer" },
+                    "max_chars": { "type": "integer" },
+                }),
+            ),
+            Self::Grep => (
+                "Find lines matching a pattern across notes.",
+                &["pattern"],
+                json!({
+                    "pattern": { "type": "string" },
+                    "path": { "type": "string" },
+                    "context_lines": { "type": "integer" },
+                    "max_matches": { "type": "integer" },
+                    "semantic": { "type": "boolean" },
+                }),
+            ),
+            Self::Ls => (
+                "List a directory. `/` lists the project mount points.",
+                &[],
+                json!({
+                    "path": { "type": "string" },
+                }),
+            ),
+            Self::Find => (
+                "Find notes by metadata predicates such as `status=active`.",
+                &[],
+                json!({
+                    "path": { "type": "string" },
+                    "predicate": { "type": "array", "items": { "type": "string" } },
+                    "fields": { "type": "array", "items": { "type": "string" } },
+                }),
+            ),
+            Self::Tail => (
+                "Print the last lines of recently updated notes.",
+                &[],
+                json!({
+                    "path": { "type": "string" },
+                    "count": { "type": "integer" },
+                }),
+            ),
+            Self::Man => (
+                "Print a manual page, or list the available ones.",
+                &[],
+                json!({
+                    "topic": { "type": "string" },
+                    "list": { "type": "boolean" },
+                }),
+            ),
             Self::DeleteProject => (
                 "Delete an Auto Memory project.",
                 &["project_name"],
@@ -220,7 +285,65 @@ impl ToolName {
                 }),
             ),
         };
-        tool(self.into(), description, required, properties)
+        let mut definition = tool(self.into(), description, required, properties);
+        definition["annotations"] = self.annotations();
+        definition
+    }
+
+    /// MCP behavior hints for this tool.
+    ///
+    /// Upstream 0.24.0 (#1031, #1036, #1037): every tool carries `readOnlyHint`,
+    /// `destructiveHint`, `idempotentHint` and `openWorldHint` so an agent can pick the
+    /// right tool on demand instead of trying them to see what they do. The hints are
+    /// derived from [`ToolName::is_mutating`] and a small table of the destructive and
+    /// non-idempotent cases, so a tool cannot ship with hints that disagree with its
+    /// read-only enforcement.
+    pub(crate) fn annotations(self) -> Value {
+        let read_only = !self.is_mutating();
+        // Destructive: it can remove or replace what the user wrote. A `write_note`
+        // create is not destructive, but `overwrite=True` is, so the hint is set on the
+        // tool rather than the call.
+        let destructive = matches!(
+            self,
+            Self::DeleteNote | Self::DeleteProject | Self::WriteNote | Self::EditNote
+        );
+        // Idempotent: repeating the same call reaches the same state.
+        let idempotent = matches!(
+            self,
+            Self::ReadNote
+                | Self::SearchNotes
+                | Self::Search
+                | Self::Fetch
+                | Self::BuildContext
+                | Self::ListDirectory
+                | Self::ReadContent
+                | Self::ViewNote
+                | Self::RecentActivity
+                | Self::ListMemoryProjects
+                | Self::SchemaValidate
+                | Self::SchemaInfer
+                | Self::SchemaDiff
+                | Self::AutoMemoryDiagnostics
+                | Self::Cat
+                | Self::Grep
+                | Self::Ls
+                | Self::Find
+                | Self::Tail
+                | Self::Man
+                | Self::MoveNote
+                | Self::DeleteNote
+                | Self::DeleteProject
+        );
+        // Open world: the tool reaches beyond this vault. Only the ChatGPT `fetch`
+        // resolves arbitrary ids, and `write_note` accepts free-form content, so both are
+        // marked; everything else is closed over the local project.
+        let open_world = matches!(self, Self::Fetch | Self::WriteNote | Self::EditNote);
+        json!({
+            "readOnlyHint": read_only,
+            "destructiveHint": destructive,
+            "idempotentHint": idempotent,
+            "openWorldHint": open_world,
+        })
     }
 }
 

@@ -247,6 +247,7 @@ pub struct Session<'a> {
     vault: &'a Path,
     index: PathBuf,
     args: Vec<String>,
+    home: Option<PathBuf>,
 }
 
 impl<'a> Session<'a> {
@@ -256,7 +257,27 @@ impl<'a> Session<'a> {
             vault,
             index: index.into(),
             args: ["--project", "oracle"].map(str::to_owned).to_vec(),
+            home: None,
         }
+    }
+
+    /// A session without `--project`: the default scope comes from the registered
+    /// vault, but each call may route with `project`/`project_id`.
+    pub fn unconstrained(vault: &'a Path, index: impl Into<PathBuf>) -> Self {
+        Self {
+            vault,
+            index: index.into(),
+            args: Vec::new(),
+            home: None,
+        }
+    }
+
+    /// Run the server with `HOME`/`XDG_CONFIG_HOME` pointed at `home`, so a user config
+    /// file in that directory drives the session.
+    #[must_use]
+    pub fn with_home(mut self, home: impl Into<PathBuf>) -> Self {
+        self.home = Some(home.into());
+        self
     }
 
     /// Append extra `auto-memory mcp` arguments.
@@ -272,7 +293,13 @@ impl<'a> Session<'a> {
 
     /// Run the script and return the parsed frames plus stderr.
     pub fn run(&self, requests: &[Value]) -> SessionOutput {
-        run_mcp_session(self.vault, &self.index, &self.args, requests)
+        run_mcp_session(
+            self.vault,
+            &self.index,
+            &self.args,
+            self.home.as_deref(),
+            requests,
+        )
     }
 }
 
@@ -281,9 +308,11 @@ fn run_mcp_session(
     vault: &Path,
     index: &Path,
     extra_args: &[String],
+    home: Option<&Path>,
     requests: &[Value],
 ) -> SessionOutput {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_auto-memory"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_auto-memory"));
+    command
         .args(["mcp", "--vault"])
         .arg(vault)
         .args(["--index"])
@@ -291,9 +320,26 @@ fn run_mcp_session(
         .args(extra_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn auto-memory mcp");
+        .stderr(Stdio::piped());
+    // Isolate the user config even when a case does not supply its own home:
+    // otherwise a developer's real `default_project` can decide an unconstrained
+    // session's scope and name a project the fixture index never registered.
+    let fallback_home;
+    let home = match home {
+        Some(home) => home,
+        None => {
+            fallback_home = tempfile::tempdir().expect("home");
+            fallback_home.path()
+        }
+    };
+    command
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env(
+            "AUTO_MEMORY_CONFIG_DIR",
+            home.join(".config").join("auto-memory"),
+        );
+    let mut child = command.spawn().expect("spawn auto-memory mcp");
     {
         let stdin = child.stdin.as_mut().expect("stdin");
         for request in requests {
@@ -528,4 +574,22 @@ pub fn canonicalize_renames(input: &str) -> String {
         out = out.replace(ours, reference);
     }
     out
+}
+
+/// The vector capture for the 0.24 chunk shape.
+///
+/// Upstream 0.24.0 (#1335) changed the entity-body chunk boundaries, so the 0.23.2 capture
+/// (`embeddings-reference.json`) no longer holds vectors for them. This capture was taken
+/// from the local ONNX runtime, and `tests/embedding_runtime.rs` pins that runtime to the
+/// reference model within 5e-4 per component. `vector_golden` additionally checks the
+/// overlap: for the chunk texts both captures cover, the two must agree.
+pub fn embeddings_0_24() -> String {
+    std::fs::read_to_string(repo_root().join("tests/golden/vector/embeddings-0.24.json"))
+        .expect("0.24 embeddings capture")
+}
+
+/// The 0.23.2 reference capture, kept for the chunk texts #1335 did not move.
+pub fn embeddings_reference() -> String {
+    std::fs::read_to_string(repo_root().join("tests/golden/vector/embeddings-reference.json"))
+        .expect("reference embeddings")
 }
