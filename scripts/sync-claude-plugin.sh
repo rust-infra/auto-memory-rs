@@ -61,7 +61,7 @@ for required in \
   [ -f "$required" ] || { printf 'FAIL missing %s\n' "$required" >&2; exit 1; }
 done
 
-if rg -n 'Codex|codex_session|codex_turn_id|~/.codex|\.codex/|basicMemory' \
+if grep -rnE 'Codex|codex_session|codex_turn_id|~/.codex|\.codex/|basicMemory' \
   plugins/claude/skills plugins/claude/schemas/session.md; then
   printf 'FAIL Claude package contains Codex-only wording in host-specific files\n' >&2
   exit 1

@@ -5,8 +5,15 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
 sh scripts/sync-claude-plugin.sh --check
-claude plugin validate plugins/claude --strict
-claude plugin validate . --strict
+
+# The Claude CLI is not on every runner; the sync check above and the launcher
+# assertions below still run, so the shipped content is verified either way.
+if command -v claude >/dev/null 2>&1; then
+  claude plugin validate plugins/claude --strict
+  claude plugin validate . --strict
+else
+  printf 'skipping: the claude CLI is not installed\n'
+fi
 
 # Claude Code exports plugin userConfig values to hook processes as
 # CLAUDE_PLUGIN_OPTION_<KEY>. The launchers must forward project/index to the
