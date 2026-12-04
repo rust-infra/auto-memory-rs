@@ -100,27 +100,37 @@ download() {
     curl -fsSL "${headers[@]}" -o "$out" "$url"
 }
 
+# The newest release tag from the API, authenticated when a token is set. This is the
+# only route that works for a private repository, and the fallback when the web host
+# is unreachable but `api.github.com` answers.
+api_latest_tag() {
+    local -a headers=()
+    [ -n "${TOKEN:-}" ] && headers+=(-H "Authorization: Bearer $TOKEN")
+    curl -fsSL --connect-timeout 15 --retry 2 "${headers[@]}" \
+        "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null |
+        sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -1
+}
+
 # The tag of the newest release.
 #
-# With a token this is the API, which is also the only thing that works for a private
-# repository. Without one it is the `/releases/latest` redirect, which GitHub only
-# follows for public repositories.
+# The `/releases/latest` redirect is tried first because it costs no API quota. It goes
+# through the web host, though, which some networks block while `api.github.com` still
+# answers — so an empty result falls back to the API rather than failing the default
+# install and asking for `--version`.
 latest_tag() {
     if [ -n "${TOKEN:-}" ]; then
-        curl -fsSL -H "Authorization: Bearer $TOKEN" \
-            "https://api.github.com/repos/$REPO/releases/latest" |
-            sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -1
-    else
-        local effective
-        effective="$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
-            "https://github.com/$REPO/releases/latest" 2>/dev/null || true)"
-        # No redirect means no release (or a private repository): the effective URL is
-        # still `…/releases/latest`, and its last segment is not a tag.
-        case "$effective" in
-            */releases/latest|'') return 0 ;;
-        esac
-        printf '%s' "${effective##*/}"
+        api_latest_tag
+        return
     fi
+    local effective
+    effective="$(curl -fsSLI --connect-timeout 15 --max-time 30 -o /dev/null \
+        -w '%{url_effective}' "https://github.com/$REPO/releases/latest" 2>/dev/null || true)"
+    # No redirect means no release (or a private repository): the effective URL is still
+    # `…/releases/latest`, and its last segment is not a tag.
+    case "$effective" in
+        */releases/latest|'') api_latest_tag ;;
+        *) printf '%s' "${effective##*/}" ;;
+    esac
 }
 
 # Release asset URLs for `$ASSET`.
