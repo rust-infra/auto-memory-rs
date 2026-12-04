@@ -15,6 +15,9 @@
 # Only the binary ships. ONNX Runtime is resolved at run time (see
 # `.github/workflows/release.yml`), so semantic search needs it installed separately —
 # `auto-memory doctor` reports whether it was found.
+#
+# `--with-embeddings` provisions the other two halves a fresh machine lacks: the ONNX
+# Runtime wheel and the quantized embedding model, then builds the vector index.
 
 set -euo pipefail
 
@@ -22,6 +25,16 @@ REPO="${AUTO_MEMORY_REPO:-rust-infra/auto-memory-rs}"
 PREFIX="${PREFIX:-$HOME/.local/bin}"
 VERSION=""
 DRY_RUN=0
+WITH_EMBEDDINGS=0
+
+# The runtime version the reference vectors were captured with (`docs/reference.md` §6f);
+# a different wheel is fine to pass, but it may drift.
+ORT_VERSION="${AUTO_MEMORY_ORT_VERSION:-1.29.0}"
+MODEL_REPO="qdrant/bge-small-en-v1.5-onnx-q"
+MODEL_FILES="model_optimized.onnx config.json tokenizer.json tokenizer_config.json special_tokens_map.json"
+# `HF_ENDPOINT` is the documented knob for a mirror (for example
+# `https://hf-mirror.com` where huggingface.co is not reachable).
+MODEL_ENDPOINT="${HF_ENDPOINT:-https://huggingface.co}"
 
 usage() {
     # Everything between the shebang and the first blank line is the header; reading it
@@ -33,6 +46,8 @@ Options:
   --version <tag>   Release tag to install (default: the latest release)
   --prefix <dir>    Where to put the binary (default: $PREFIX or ~/.local/bin)
   --repo <owner/repo>
+  --with-embeddings Install ONNX Runtime and the embedding model, then reindex, so
+                    semantic search works on this machine (needs python3 + network)
   --dry-run         Print what would happen, download nothing
   -h, --help        This message
 EOF
@@ -43,6 +58,7 @@ while [ $# -gt 0 ]; do
         --version) VERSION="${2:?--version needs a tag}"; shift 2 ;;
         --prefix) PREFIX="${2:?--prefix needs a directory}"; shift 2 ;;
         --repo) REPO="${2:?--repo needs owner/name}"; shift 2 ;;
+        --with-embeddings) WITH_EMBEDDINGS=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -151,6 +167,9 @@ echo "install to: $PREFIX/auto-memory"
 [ -n "$TOKEN" ] || echo "token:      none (public download path)"
 
 if [ "$DRY_RUN" = 1 ]; then
+    if [ "$WITH_EMBEDDINGS" = 1 ]; then
+        echo "would provision ONNX Runtime $ORT_VERSION, $MODEL_REPO, and rebuild the vector index"
+    fi
     exit 0
 fi
 
@@ -189,6 +208,105 @@ release_asset_count() {
     fi
 }
 
+# --- semantic search ------------------------------------------------------------
+#
+# The release archive is the binary alone: ONNX Runtime is loaded at run time and the
+# quantized model is read from a fastembed cache, so a fresh machine starts text-only.
+# `--with-embeddings` fills both gaps in the layouts the binary searches — the runtime
+# next to the binary (`<prefix>/lib`) and the model under the port's own cache
+# (`~/.cache/auto-memory/models`) — then builds the vector index.
+#
+# `ok` / `fail` / `missing` for one `doctor` check.
+doctor_status() {
+    "$PREFIX/auto-memory" doctor --json 2>/dev/null |
+        python3 -c '
+import json, sys
+name = sys.argv[1]
+for check in json.load(sys.stdin).get("checks", []):
+    if check.get("name") == name:
+        print(check.get("status", "fail"))
+        break
+else:
+    print("missing")
+' "$1"
+}
+
+install_onnx_runtime() {
+    local dir tmp wheel
+    dir="$(dirname "$PREFIX")/lib"
+    if [ "$(doctor_status onnx_runtime)" = ok ]; then
+        echo "onnx runtime: found"
+        return 0
+    fi
+    echo "onnx runtime: installing $ORT_VERSION from PyPI"
+    tmp="$(mktemp -d "$workdir/ort.XXXXXX")"
+    if python3 -m pip --version >/dev/null 2>&1; then
+        python3 -m pip install --quiet --no-deps --target "$tmp" "onnxruntime==$ORT_VERSION" ||
+            die "pip could not install onnxruntime==$ORT_VERSION — install it by hand and copy its capi libraries into $dir (or set ORT_DYLIB_PATH)"
+    elif command -v uv >/dev/null 2>&1; then
+        uv pip install --quiet --no-deps --target "$tmp" "onnxruntime==$ORT_VERSION" ||
+            die "uv could not install onnxruntime==$ORT_VERSION — install it by hand and copy its capi libraries into $dir (or set ORT_DYLIB_PATH)"
+    else
+        die "--with-embeddings needs pip or uv to fetch the ONNX Runtime wheel"
+    fi
+    mkdir -p "$dir"
+    # The wheel carries the versioned library plus provider stubs beside it; the binary's
+    # scanner ignores the stubs and picks the highest `libonnxruntime.<version>`.
+    cp -f "$tmp"/onnxruntime/capi/libonnxruntime* "$dir"/ ||
+        die "the onnxruntime wheel has no capi/libonnxruntime* under $tmp"
+}
+
+download_model_file() {
+    local file="$1" out="$2"
+    local -a headers=()
+    [ -n "${HF_TOKEN:-}" ] && headers+=(-H "Authorization: Bearer $HF_TOKEN")
+    # Fail fast on a blocked host instead of hanging on the 300 s default connect
+    # timeout; the mirror is the usual fix and `HF_ENDPOINT` is how it is named.
+    curl -fsSL --connect-timeout 15 --retry 2 "${headers[@]}" -o "$out" \
+        "${MODEL_ENDPOINT%/}/$MODEL_REPO/resolve/main/$file"
+}
+
+install_embedding_model() {
+    local root snapshot tmp file
+    root="$HOME/.cache/auto-memory/models"
+    snapshot="$root/models--qdrant--bge-small-en-v1.5-onnx-q/snapshots/main"
+    if [ -f "$snapshot/model_optimized.onnx" ]; then
+        echo "embedding model: found"
+        return 0
+    fi
+    echo "embedding model: downloading $MODEL_REPO (~130 MB)"
+    tmp="$(mktemp -d "$workdir/model.XXXXXX")"
+    for file in $MODEL_FILES; do
+        download_model_file "$file" "$tmp/$file" ||
+            die "could not download $file from $MODEL_ENDPOINT — set HF_ENDPOINT to a reachable mirror (e.g. https://hf-mirror.com) or HF_TOKEN if the repository is gated"
+    done
+    mkdir -p "$(dirname "$snapshot")"
+    rm -rf "$snapshot"
+    mv "$tmp" "$snapshot"
+}
+
+setup_embeddings() {
+    command -v python3 >/dev/null 2>&1 ||
+        die "--with-embeddings needs python3"
+    if ! python3 -m pip --version >/dev/null 2>&1 && ! command -v uv >/dev/null 2>&1; then
+        die "--with-embeddings needs pip or uv to fetch the ONNX Runtime wheel"
+    fi
+
+    echo "semantic search: provisioning"
+    install_onnx_runtime
+    install_embedding_model
+
+    [ "$(doctor_status onnx_runtime)" = ok ] ||
+        die "ONNX Runtime is still not discoverable; set ORT_DYLIB_PATH to the library"
+    [ "$(doctor_status model_cache)" = ok ] ||
+        die "the model cache is still not discoverable; set AUTO_MEMORY_MODEL_CACHE"
+
+    echo "vector index: rebuilding"
+    "$PREFIX/auto-memory" reindex --embeddings ||
+        echo "note: no registered project to reindex yet — run 'auto-memory reindex --embeddings' once a vault is registered"
+    echo "semantic search: ready (restart any running MCP client to pick it up)"
+}
+
 download_asset "$ASSET" "$workdir/$ASSET"
 download_asset SHA256SUMS "$workdir/SHA256SUMS"
 
@@ -224,6 +342,9 @@ install -m 0755 "$staged" "$PREFIX/.auto-memory.new"
 mv -f "$PREFIX/.auto-memory.new" "$PREFIX/auto-memory"
 
 echo "installed $("$PREFIX/auto-memory" --version)"
+if [ "$WITH_EMBEDDINGS" = 1 ]; then
+    setup_embeddings
+fi
 case ":$PATH:" in
     *":$PREFIX:"*) ;;
     *) echo "note: $PREFIX is not on PATH — add it, e.g. export PATH=\"$PREFIX:\$PATH\"" ;;
