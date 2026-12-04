@@ -981,6 +981,11 @@ struct McpArgs {
     /// Extra `Origin` the HTTP transport accepts (repeatable).
     #[arg(long, value_name = "ORIGIN")]
     allow_origin: Vec<String>,
+    /// Do not attach the embedding runtime, even when the default model cache and an
+    /// ONNX Runtime are present. Semantic `search_type`s then report the usual
+    /// guidance instead of results.
+    #[arg(long)]
+    no_embeddings: bool,
     #[command(flatten)]
     embed: EmbeddingArgs,
     #[command(flatten)]
@@ -4207,6 +4212,7 @@ async fn mcp_command(args: McpArgs) -> ExitCode {
         read_only,
         allow_host,
         allow_origin,
+        no_embeddings,
         embed,
         rerank,
     } = args;
@@ -4283,9 +4289,15 @@ async fn mcp_command(args: McpArgs) -> ExitCode {
     );
     // The providers are built once and handed to whichever transport runs, so the two
     // transports share one ONNX runtime instead of loading the model twice.
-    // Semantic `search_type`s need the embedding runtime; without these flags the tool
-    // reports that semantic search is unavailable instead of falling back to text.
-    let provider = if embed.embedding_fixture.is_some()
+    // Semantic `search_type`s need the embedding runtime. It is attached by default
+    // when the standard model cache and a loadable ONNX Runtime are both present: a
+    // server that silently answers text-only when the machine is ready for semantic
+    // search is a worse default than a one-off model load. An explicit path flag
+    // still forces the load and reports its failure; `--no-embeddings` opts out,
+    // which is what the test harness uses to keep sessions deterministic.
+    let provider = if no_embeddings {
+        None
+    } else if embed.embedding_fixture.is_some()
         || embed.model_cache.is_some()
         || embed.onnx_runtime.is_some()
     {
@@ -4296,7 +4308,19 @@ async fn mcp_command(args: McpArgs) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+    } else if model_cache(None).is_dir() && auto_memory::runtime::find_onnx_runtime().is_some() {
+        match embedding_provider(&embed) {
+            Ok(provider) => {
+                tracing::info!("semantic search enabled from the default model cache");
+                Some(provider)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "semantic search stays off");
+                None
+            }
+        }
     } else {
+        tracing::debug!("no default model cache or ONNX Runtime; semantic search stays off");
         None
     };
     // The reranker is opt-in, like the reference's `reranker_enabled=False` default.
