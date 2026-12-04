@@ -15,6 +15,7 @@ for what moved and where each new behavior is pinned, and
 
 ```bash
 ./scripts/install.sh                      # prebuilt binary from the latest release
+./scripts/install.sh --with-embeddings    # same, plus ONNX Runtime, the model, and the vector index
 auto-memory doctor                        # what is usable on this machine
 auto-memory reindex --vault ~/vault \
     --index ~/.local/share/auto-memory/memory.db --project oracle

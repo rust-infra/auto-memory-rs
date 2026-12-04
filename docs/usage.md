@@ -15,8 +15,16 @@ into `~/.local/bin` (override with `--prefix` or `$PREFIX`):
 ```bash
 ./scripts/install.sh                    # latest release
 ./scripts/install.sh --version v1.0.3   # a specific tag
+./scripts/install.sh --with-embeddings  # also ONNX Runtime, the model, and the vector index
 ./scripts/install.sh --dry-run          # say what it would do
 ```
+
+The release archive is the binary alone: semantic search needs an ONNX Runtime and the
+quantized model cache, which the binary discovers at run time. `--with-embeddings` installs
+the runtime beside the binary (`<prefix>/lib`), downloads the model into
+`~/.cache/auto-memory/models`, and runs `reindex --embeddings`. It needs `python3` plus `pip`
+or `uv`; set `HF_ENDPOINT` when `huggingface.co` is unreachable (for example
+`HF_ENDPOINT=https://hf-mirror.com`).
 
 A public repository needs no credential. If the repository is private, set `GITHUB_TOKEN`
 (or `GH_TOKEN`) to a token with `Contents: Read`; the script then resolves the asset through
