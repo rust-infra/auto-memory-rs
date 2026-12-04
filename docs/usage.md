@@ -375,12 +375,14 @@ download"). `--reranker-candidates N` (default 20) sets the rescored window, and
 same flags work on `auto-memory mcp`.
 
 Semantic search types (`search_type="vector"` / `"semantic"` / `"hybrid"`) need the embedding
-runtime: start the server with `--embedding-fixture FILE` (deterministic test vectors) or
-`--model-cache DIR` (the fastembed model, `~/.config/basic-memory/fastembed_cache` by default).
-`--onnx-runtime PATH` overrides runtime discovery and accepts either the shared-library file or
-the directory that contains it.
-Without either, those requests answer with the reference's "Semantic Search Disabled" guidance
-instead of falling back to text. The vector index itself is built by
+runtime. The server attaches it **by default** when the standard model cache and a loadable ONNX
+Runtime are both discoverable: an un-typed search then defaults to `hybrid`, and accepted writes
+embed their note. `--embedding-fixture FILE` (deterministic test vectors), `--model-cache DIR`
+(the fastembed model, `~/.cache/auto-memory/models` by default) and `--onnx-runtime PATH` still
+force a specific runtime and fail with an error when it cannot be loaded; `--onnx-runtime` accepts
+either the shared-library file or the directory that contains it. `--no-embeddings` opts out of
+the default, and those requests then answer with the reference's "Semantic Search Disabled"
+guidance instead of falling back to text. The vector index itself is built by
 `auto-memory reindex --embeddings`.
 
 ## 7. Recovery

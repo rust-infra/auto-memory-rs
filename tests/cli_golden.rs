@@ -444,6 +444,7 @@ fn no_project_lists_the_registered_permalinks() {
             "--vault",
             &vault_arg,
             "--read-only",
+            "--no-embeddings",
         ],
     );
     let stderr = String::from_utf8_lossy(&output.stderr);

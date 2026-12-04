@@ -31,6 +31,9 @@ fn mcp_logs_stay_on_stderr_and_stdout_stays_protocol_only() {
         .args(["--index"])
         .arg(dir.join("memory.db"))
         .args(["--project", "oracle"])
+        // Keep the session off the embedding runtime: stdout purity must not depend
+        // on whether this machine happens to have a model cache.
+        .arg("--no-embeddings")
         // Pin the filter: the assertions below must not depend on the developer's own
         // RUST_LOG, and this is the default a user gets.
         .env("RUST_LOG", "auto_memory=info")

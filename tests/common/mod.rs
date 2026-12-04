@@ -311,12 +311,25 @@ fn run_mcp_session(
     home: Option<&Path>,
     requests: &[Value],
 ) -> SessionOutput {
+    // Semantic search is on by default when the machine has the model cache. The
+    // fixtures must not depend on whichever developer runs them, so a session opts
+    // out unless the case asks for an embedding runtime explicitly.
+    let embedding_explicit = extra_args.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--embedding-fixture" | "--model-cache" | "--onnx-runtime"
+        )
+    });
     let mut command = Command::new(env!("CARGO_BIN_EXE_auto-memory"));
     command
         .args(["mcp", "--vault"])
         .arg(vault)
         .args(["--index"])
-        .arg(index)
+        .arg(index);
+    if !embedding_explicit {
+        command.arg("--no-embeddings");
+    }
+    command
         .args(extra_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
