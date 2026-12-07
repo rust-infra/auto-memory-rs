@@ -47,7 +47,8 @@ Options:
   --prefix <dir>    Where to put the binary (default: $PREFIX or ~/.local/bin)
   --repo <owner/repo>
   --with-embeddings Install ONNX Runtime and the embedding model, then reindex, so
-                    semantic search works on this machine (needs python3 + network)
+                    semantic search works on this machine (needs Python 3.11+ or uv,
+                    plus network)
   --dry-run         Print what would happen, download nothing
   -h, --help        This message
 EOF
@@ -94,20 +95,21 @@ detect_target() {
 # platform it supports ships curl.
 download() {
     local url="$1" out="$2" accept="${3:-}"
-    local -a headers=()
-    [ -n "${TOKEN:-}" ] && headers+=(-H "Authorization: Bearer $TOKEN")
-    [ -n "$accept" ] && headers+=(-H "Accept: $accept")
-    curl -fsSL "${headers[@]}" -o "$out" "$url"
+    # Keep the curl flags in the array so it is never empty: macOS ships bash 3.2, which
+    # treats `"${empty[@]}"` as an unbound variable under `set -u`.
+    local -a args=(-fsSL --connect-timeout 15 --retry 3 --retry-delay 2)
+    [ -n "${TOKEN:-}" ] && args+=(-H "Authorization: Bearer $TOKEN")
+    [ -n "$accept" ] && args+=(-H "Accept: $accept")
+    curl "${args[@]}" -o "$out" "$url"
 }
 
 # The newest release tag from the API, authenticated when a token is set. This is the
 # only route that works for a private repository, and the fallback when the web host
 # is unreachable but `api.github.com` answers.
 api_latest_tag() {
-    local -a headers=()
-    [ -n "${TOKEN:-}" ] && headers+=(-H "Authorization: Bearer $TOKEN")
-    curl -fsSL --connect-timeout 15 --retry 2 "${headers[@]}" \
-        "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null |
+    local -a args=(-fsSL --connect-timeout 15 --retry 2)
+    [ -n "${TOKEN:-}" ] && args+=(-H "Authorization: Bearer $TOKEN")
+    curl "${args[@]}" "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null |
         sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -1
 }
 
@@ -190,18 +192,25 @@ echo "downloading…"
 # A 404 here has three causes that need different answers, and "could not download"
 # covers none of them: the release may exist with no assets yet (a tag pushed before
 # the workflow finished, or a release created by hand), the tag may not exist at all,
-# or the repository may be private. Ask the API which one it is before dying.
+# or the repository may be private. Ask the API which one it is before dying. The asset
+# itself redirects to a CDN, so network failures are retried and reported with curl's
+# own message rather than being mistaken for a missing release.
 download_asset() {
-    local asset="$1" out="$2"
-    if download "$(asset_url "$asset")" "$out" "application/octet-stream" 2>/dev/null; then
+    local asset="$1" out="$2" err url
+    url="$(asset_url "$asset")" ||
+        die "could not resolve $asset in release $VERSION (check the tag, or set GITHUB_TOKEN for a private repository)"
+    if err="$(download "$url" "$out" "application/octet-stream" 2>&1)"; then
         return 0
     fi
+    err="${err##*$'\n'}"
+    # A failed API call must fall through to the diagnostic below, not abort the script
+    # silently: under `set -e` the pipeline inside the substitution would exit 1.
     local count
-    count="$(release_asset_count)"
+    count="$(release_asset_count || true)"
     case "$count" in
-        '') die "could not download $asset: $REPO has no release tagged $VERSION (pass --version, or check the tag)" ;;
+        '') die "could not download $asset from release $VERSION: ${err:-no error detail} (check the tag, or set GITHUB_TOKEN for a private repository)" ;;
         0)  die "release $VERSION of $REPO exists but publishes no assets — the release workflow has not run or failed. Build from source: cargo install --path . (or --git)" ;;
-        *)  die "could not download $asset from release $VERSION ($count assets present; for a private repository, set GITHUB_TOKEN)" ;;
+        *)  die "could not download $asset from release $VERSION after retries ($count assets present): ${err:-no error detail}" ;;
     esac
 }
 
@@ -241,8 +250,16 @@ else:
 ' "$1"
 }
 
+# ONNX Runtime 1.29 publishes wheels for Python 3.11+ only. The macOS system Python is
+# older (3.9), so prefer a compatible interpreter and fall back to uv's managed Python
+# instead of failing inside pip with "no matching distribution".
+python_supports_onnx_runtime() {
+    "$1" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' \
+        >/dev/null 2>&1
+}
+
 install_onnx_runtime() {
-    local dir tmp wheel
+    local dir tmp
     dir="$(dirname "$PREFIX")/lib"
     if [ "$(doctor_status onnx_runtime)" = ok ]; then
         echo "onnx runtime: found"
@@ -250,14 +267,19 @@ install_onnx_runtime() {
     fi
     echo "onnx runtime: installing $ORT_VERSION from PyPI"
     tmp="$(mktemp -d "$workdir/ort.XXXXXX")"
-    if python3 -m pip --version >/dev/null 2>&1; then
+    if command -v python3 >/dev/null 2>&1 && python_supports_onnx_runtime python3; then
+        python3 -m pip --version >/dev/null 2>&1 ||
+            die "python3 has no pip; install pip or uv (uv can fetch Python 3.12) to install ONNX Runtime"
         python3 -m pip install --quiet --no-deps --target "$tmp" "onnxruntime==$ORT_VERSION" ||
             die "pip could not install onnxruntime==$ORT_VERSION — install it by hand and copy its capi libraries into $dir (or set ORT_DYLIB_PATH)"
     elif command -v uv >/dev/null 2>&1; then
-        uv pip install --quiet --no-deps --target "$tmp" "onnxruntime==$ORT_VERSION" ||
+        echo "python3 is older than 3.11; using uv-managed Python 3.12"
+        uv python install 3.12 >/dev/null 2>&1 ||
+            die "uv could not install Python 3.12 — run 'uv python install 3.12' by hand and retry"
+        uv pip install --quiet --no-deps --python 3.12 --target "$tmp" "onnxruntime==$ORT_VERSION" ||
             die "uv could not install onnxruntime==$ORT_VERSION — install it by hand and copy its capi libraries into $dir (or set ORT_DYLIB_PATH)"
     else
-        die "--with-embeddings needs pip or uv to fetch the ONNX Runtime wheel"
+        die "--with-embeddings needs Python >= 3.11 (onnxruntime $ORT_VERSION publishes 3.11+ wheels); install python3.12 or uv"
     fi
     mkdir -p "$dir"
     # The wheel carries the versioned library plus provider stubs beside it; the binary's
@@ -267,13 +289,24 @@ install_onnx_runtime() {
 }
 
 download_model_file() {
-    local file="$1" out="$2"
-    local -a headers=()
-    [ -n "${HF_TOKEN:-}" ] && headers+=(-H "Authorization: Bearer $HF_TOKEN")
+    local file="$1" out="$2" url
+    local -a args=(-fsSL --connect-timeout 15 --retry 2)
+    [ -n "${HF_TOKEN:-}" ] && args+=(-H "Authorization: Bearer $HF_TOKEN")
     # Fail fast on a blocked host instead of hanging on the 300 s default connect
     # timeout; the mirror is the usual fix and `HF_ENDPOINT` is how it is named.
-    curl -fsSL --connect-timeout 15 --retry 2 "${headers[@]}" -o "$out" \
-        "${MODEL_ENDPOINT%/}/$MODEL_REPO/resolve/main/$file"
+    url="${MODEL_ENDPOINT%/}/$MODEL_REPO/resolve/main/$file"
+    if curl "${args[@]}" -o "$out" "$url" 2>/dev/null; then
+        return 0
+    fi
+    # huggingface.co is intermittently unreachable; retry through the public mirror
+    # unless the caller pinned an endpoint of their own.
+    if [ -z "${HF_ENDPOINT:-}" ] && [ "$MODEL_ENDPOINT" = "https://huggingface.co" ]; then
+        echo "huggingface.co unreachable; retrying $file via https://hf-mirror.com" >&2
+        MODEL_ENDPOINT="https://hf-mirror.com"
+        url="${MODEL_ENDPOINT%/}/$MODEL_REPO/resolve/main/$file"
+        curl "${args[@]}" -o "$out" "$url" 2>/dev/null && return 0
+    fi
+    return 1
 }
 
 install_embedding_model() {

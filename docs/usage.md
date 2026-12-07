@@ -22,9 +22,11 @@ into `~/.local/bin` (override with `--prefix` or `$PREFIX`):
 The release archive is the binary alone: semantic search needs an ONNX Runtime and the
 quantized model cache, which the binary discovers at run time. `--with-embeddings` installs
 the runtime beside the binary (`<prefix>/lib`), downloads the model into
-`~/.cache/auto-memory/models`, and runs `reindex --embeddings`. It needs `python3` plus `pip`
-or `uv`; set `HF_ENDPOINT` when `huggingface.co` is unreachable (for example
-`HF_ENDPOINT=https://hf-mirror.com`).
+`~/.cache/auto-memory/models`, and runs `reindex --embeddings`. It needs Python 3.11+ with
+`pip`, or `uv` (used to fetch a managed Python 3.12 when the system `python3` is older;
+ONNX Runtime 1.29 publishes 3.11+ wheels only). When `huggingface.co` is unreachable the
+script retries through `hf-mirror.com`; set `HF_ENDPOINT` to pin a different mirror (for
+example `HF_ENDPOINT=https://hf-mirror.com`).
 
 A public repository needs no credential. If the repository is private, set `GITHUB_TOKEN`
 (or `GH_TOKEN`) to a token with `Contents: Read`; the script then resolves the asset through
