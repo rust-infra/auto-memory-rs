@@ -33,10 +33,11 @@ impl HookEvent {
 }
 
 /// One harness lifecycle event, normalized across Claude Code, Codex, Pi,
-/// Tact, and the DeepSeek Harness.
+/// Tact, the DeepSeek Harness, and Antigravity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NormalizedHookEvent {
-    /// SPEC-55 source id (`claude-code`, `codex`, `pi`, `tact`, `deepseek`).
+    /// SPEC-55 source id (`claude-code`, `codex`, `pi`, `tact`, `deepseek`,
+    /// `antigravity`).
     pub source: &'static str,
     /// The normalized event.
     pub event: HookEvent,
@@ -72,34 +73,25 @@ pub fn normalize(harness: Harness, event: HookEvent, payload: &Value) -> Normali
             .filter(|text| !text.is_empty())
     };
     let trigger = field("trigger").or_else(|| field("source"));
-    // Pi names its turn id `branch_id` in some payloads; Claude has neither.
-    // Tact's payload is Codex-shaped (`build_payload` in
-    // `crates/tact/src/plugin/hooks.rs` reports `turn_id` as the turn counter
-    // and `model`), with one deliberate difference: `transcript_path` is
-    // `null` rather than a path, which `field` already normalizes to empty.
-    //
-    // The DeepSeek Harness speaks the same dialect: its hook payload carries
-    // `session_id`, `cwd`, `trigger`, `turn_id` and `model`, and no
-    // `transcript_path`. It stays a separate branch from Tact's on purpose —
-    // sharing a match arm is how the two identities would later get merged by
-    // accident.
-    let turn_id = match harness {
-        Harness::Claude => None,
-        Harness::Codex | Harness::Tact | Harness::Deepseek => field("turn_id"),
-        Harness::Pi => field("turn_id").or_else(|| field("branch_id")),
-    };
-    let model = match harness {
-        Harness::Claude => None,
-        Harness::Codex | Harness::Pi | Harness::Tact | Harness::Deepseek => field("model"),
-    };
+    // The dialect differences live on the profile: each slice lists the
+    // accepted spellings, most specific first. Pi's turn id is `branch_id` in
+    // some payloads; Antigravity is camelCase (`conversationId`,
+    // `transcriptPath`, `modelName`) with the snake_case names as fallbacks.
+    // Claude sends no turn id or model; Antigravity has no turn id.
+    let profile = harness.profile();
+    let first = |keys: &[&str]| keys.iter().find_map(|key| field(key));
+    let turn_id = first(profile.payload_keys.turn_id);
+    let model = first(profile.payload_keys.model);
+    let session_id = first(profile.payload_keys.session_id);
+    let transcript_path = first(profile.payload_keys.transcript_path);
 
     NormalizedHookEvent {
         source: harness.profile().source,
         event,
-        session_id: field("session_id").unwrap_or_default(),
+        session_id: session_id.unwrap_or_default(),
         turn_id,
         cwd: field("cwd").unwrap_or_default(),
-        transcript_path: field("transcript_path").unwrap_or_default(),
+        transcript_path: transcript_path.unwrap_or_default(),
         trigger,
         model,
     }
@@ -239,6 +231,35 @@ mod tests {
         assert_eq!(event.trigger.as_deref(), Some("compact"));
     }
 
+    /// Antigravity's real SessionStart payload (captured from `agy` on
+    /// 2026-12-12): camelCase identity and transcript fields, `modelName`, and
+    /// neither a trigger nor a turn id.
+    #[test]
+    fn antigravity_reads_its_real_payload() {
+        let payload = json!({
+            "artifactDirectoryPath": "/home/me/.gemini/antigravity-cli/brain/c1",
+            "conversationId": "c1",
+            "cwd": "/Users/me/repo",
+            "hookEventName": "SessionStart",
+            "lastUserInput": "Fix the failing test",
+            "modelName": "gemini-4-neon-high",
+            "rootConversationId": "c1",
+            "transcriptPath": "/home/me/.gemini/antigravity-cli/brain/c1/transcript_full.jsonl",
+            "workspacePaths": ["/Users/me/repo"],
+        });
+        let event = normalize(Harness::Antigravity, HookEvent::SessionStarted, &payload);
+        assert_eq!(event.source, "antigravity");
+        assert_eq!(event.session_id, "c1");
+        assert_eq!(event.cwd, "/Users/me/repo");
+        assert_eq!(
+            event.transcript_path,
+            "/home/me/.gemini/antigravity-cli/brain/c1/transcript_full.jsonl"
+        );
+        assert_eq!(event.trigger, None);
+        assert_eq!(event.turn_id, None);
+        assert_eq!(event.model.as_deref(), Some("gemini-4-neon-high"));
+    }
+
     /// Every harness parses from its `--harness` spelling and back, so the CLI
     /// surface and the profile table cannot drift.
     #[test]
@@ -249,10 +270,12 @@ mod tests {
             Harness::Pi,
             Harness::Tact,
             Harness::Deepseek,
+            Harness::Antigravity,
         ] {
             assert_eq!(Harness::parse(harness.as_str()), Some(harness));
         }
         assert_eq!(Harness::parse("deepseek-harness"), None);
+        assert_eq!(Harness::parse("agy"), None);
     }
 
     /// Source ids are what a checkpoint note records as `agent`; two harnesses
@@ -265,6 +288,7 @@ mod tests {
             Harness::Pi,
             Harness::Tact,
             Harness::Deepseek,
+            Harness::Antigravity,
         ]
         .map(|harness| harness.profile().source);
         let mut unique = sources.to_vec();
@@ -281,10 +305,50 @@ mod tests {
     /// after compaction. Claude and Pi have no checkpoint path at all.
     #[test]
     fn only_post_compaction_harnesses_request_a_checkpoint() {
-        assert!(Harness::Codex.checkpoint_after_compaction());
-        assert!(Harness::Tact.checkpoint_after_compaction());
-        assert!(Harness::Deepseek.checkpoint_after_compaction());
-        assert!(!Harness::Claude.checkpoint_after_compaction());
-        assert!(!Harness::Pi.checkpoint_after_compaction());
+        assert!(Harness::Codex.profile().checkpoint_after_compaction);
+        assert!(Harness::Tact.profile().checkpoint_after_compaction);
+        assert!(Harness::Deepseek.profile().checkpoint_after_compaction);
+        assert!(!Harness::Claude.profile().checkpoint_after_compaction);
+        assert!(!Harness::Pi.profile().checkpoint_after_compaction);
+        // Antigravity has no compaction event at all, so no automatic request.
+        assert!(!Harness::Antigravity.profile().checkpoint_after_compaction);
+    }
+
+    /// The wire dialect is data on the profile, so the strict JSON output cannot
+    /// be forgotten when a harness is added.
+    #[test]
+    fn antigravity_renders_the_strict_inject_steps_shape() {
+        let rendered = Harness::Antigravity
+            .profile()
+            .session_start_output
+            .render("BRIEF");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&rendered).expect("Antigravity stdout must be JSON");
+        assert_eq!(
+            parsed["injectSteps"][0]["systemMessage"]["systemMessage"],
+            "BRIEF"
+        );
+        assert_eq!(
+            rendered.matches("BRIEF").count(),
+            1,
+            "the brief appears once: {rendered}"
+        );
+    }
+
+    #[test]
+    fn other_harnesses_render_plain_text() {
+        for harness in [
+            Harness::Claude,
+            Harness::Codex,
+            Harness::Pi,
+            Harness::Tact,
+            Harness::Deepseek,
+        ] {
+            assert_eq!(
+                harness.profile().session_start_output.render("BRIEF"),
+                "BRIEF",
+                "{harness:?}"
+            );
+        }
     }
 }

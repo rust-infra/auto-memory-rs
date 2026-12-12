@@ -30,6 +30,9 @@ use auto_memory::application::activity::{
 use auto_memory::application::context::{ContextOptions, build_context, render_plain};
 use auto_memory::application::schema::SchemaService;
 use auto_memory::application::schema_tools;
+use auto_memory::application::search::{
+    RerankOptions, Retrieval, SearchRequest, SemanticMode, SemanticRequest, search_project,
+};
 use auto_memory::config::{UserConfig, load_user_config, resolve_index, resolve_project};
 use auto_memory::domain::permalink::generate_permalink;
 use auto_memory::domain::search::SearchItemType;
@@ -44,7 +47,7 @@ use auto_memory::indexing::{
 };
 use auto_memory::runtime::{
     DEFAULT_RERANKER_CANDIDATES, DEFAULT_RERANKER_MAX_DOCUMENT_CHARS, MODEL_CACHE_ENV,
-    OnnxEmbeddingProvider, OnnxRerankProvider, REFERENCE_MODEL_REPO, RerankProvider, RerankRequest,
+    OnnxEmbeddingProvider, OnnxRerankProvider, REFERENCE_MODEL_REPO, RerankProvider,
     default_model_cache, model_cache_search_paths, onnx_runtime_search_paths, reference_model_dir,
     resolve_onnx_runtime,
 };
@@ -52,7 +55,7 @@ use auto_memory::search::embedding::{EmbeddingProvider, FixtureEmbeddingProvider
 use auto_memory::search::rerank::FixtureRerankProvider;
 use auto_memory::search::text::TextSearchOptions;
 use auto_memory::search::vector::{VectorSearchOptions, search_hybrid, search_vector};
-use auto_memory::storage::Store;
+use auto_memory::storage::{Counts, Store};
 use tracing_subscriber::EnvFilter;
 
 // One subcommand per verb. `clap` owns parsing, required arguments, `--help`, and the
@@ -1296,8 +1299,8 @@ struct HookArgs {
     /// Hook verb: `session-start`, `pre-compact`, `stop`, `flush`, `status`,
     /// `install`, or `remove`.
     verb: String,
-    /// Harness emitting the hook (`claude`, `codex`, `pi`, `tact`, or
-    /// `deepseek`).
+    /// Harness emitting the hook (`claude`, `codex`, `pi`, `tact`, `deepseek`,
+    /// or `antigravity`).
     #[arg(long, value_name = "NAME")]
     harness: Option<String>,
     /// Index database (defaults to `AUTO_MEMORY_INDEX`, the user config file, then
@@ -1805,8 +1808,8 @@ async fn hook_command(args: HookArgs) -> ExitCode {
                 // (see `init_tracing`), so an extra `eprintln!` would print the
                 // same sentence twice.
                 tracing::warn!(
-                    "hook {}: unknown harness: {value} (expected claude, codex, pi, tact, or \
-                     deepseek)",
+                    "hook {}: unknown harness: {value} (expected claude, codex, pi, tact, \
+                     deepseek, or antigravity)",
                     args.verb
                 );
                 return ExitCode::SUCCESS;
@@ -1870,8 +1873,9 @@ async fn run_hook(verb: &str, harness: Harness, args: &HookArgs) -> Result<(), S
     // Codex, Tact, and the DeepSeek Harness ignore PreCompact stdout and ask for
     // the checkpoint from the post-compaction SessionStart instead, so there is
     // nothing to print here. Claude and Pi take the extractive checkpoint path.
+    // Antigravity never emits this event at all.
     if matches!(hook_event, HookEvent::CompactionImminent) {
-        if !harness.checkpoint_after_compaction() {
+        if !harness.profile().checkpoint_after_compaction {
             if let Err(message) = auto_checkpoint(harness, args, &event, &settings, &mapping).await
             {
                 tracing::warn!("hook pre-compact checkpoint failed: {message}");
@@ -1907,8 +1911,11 @@ async fn run_hook(verb: &str, harness: Harness, args: &HookArgs) -> Result<(), S
             harness.profile().setup_nudge
         };
         println!(
-            "# Auto Memory\n\n{}",
-            nudge_with_projects(hint, &candidates)
+            "{}",
+            harness.profile().session_start_output.render(&format!(
+                "# Auto Memory\n\n{}",
+                nudge_with_projects(hint, &candidates)
+            ))
         );
         return Ok(());
     };
@@ -1936,8 +1943,9 @@ async fn run_hook(verb: &str, harness: Harness, args: &HookArgs) -> Result<(), S
     };
 
     // Codex, Tact, and DeepSeek deliver the checkpoint request from the
-    // post-compaction SessionStart; Claude and Pi have no checkpoint path.
-    let checkpoint = if harness.checkpoint_after_compaction()
+    // post-compaction SessionStart; Claude and Pi have no checkpoint path, and
+    // Antigravity has no compaction event, so it never sets this.
+    let checkpoint = if harness.profile().checkpoint_after_compaction
         && event.trigger.as_deref() == Some("compact")
         && settings.checkpoint_on_compact
     {
@@ -1958,7 +1966,7 @@ async fn run_hook(verb: &str, harness: Harness, args: &HookArgs) -> Result<(), S
         .chars()
         .take(auto_memory::hooks::profiles::MAX_BRIEF_CHARS)
         .collect();
-    println!("{brief}");
+    println!("{}", harness.profile().session_start_output.render(&brief));
     Ok(())
 }
 
@@ -2730,6 +2738,56 @@ async fn project_default_command(args: ProjectDefaultArgs) -> ExitCode {
     }
 }
 
+/// One `project list` row: the project, its default marker, and either the
+/// index counts or the error that prevented reading them.
+struct ProjectListRow {
+    name: String,
+    permalink: String,
+    path: String,
+    is_default: bool,
+    counts: ProjectListCounts,
+}
+
+/// Counts are best-effort: a failure on one project must not hide the list.
+enum ProjectListCounts {
+    Counted(Counts),
+    Unavailable(String),
+}
+
+impl ProjectListCounts {
+    fn entities(&self) -> i64 {
+        match self {
+            Self::Counted(counts) => counts.entities,
+            Self::Unavailable(_) => 0,
+        }
+    }
+}
+
+impl ProjectListRow {
+    /// Keep the documented `--json` shape: counts on success, `error` in their
+    /// place when the index could not be read.
+    fn to_json(&self) -> Value {
+        match &self.counts {
+            ProjectListCounts::Counted(counts) => json!({
+                "name": self.name.as_str(),
+                "permalink": self.permalink.as_str(),
+                "path": self.path.as_str(),
+                "is_default": self.is_default,
+                "entities": counts.entities,
+                "observations": counts.observations,
+                "relations": counts.relations,
+            }),
+            ProjectListCounts::Unavailable(error) => json!({
+                "name": self.name.as_str(),
+                "permalink": self.permalink.as_str(),
+                "path": self.path.as_str(),
+                "is_default": self.is_default,
+                "error": error.as_str(),
+            }),
+        }
+    }
+}
+
 /// `project list` — every registered project with its index counts.
 async fn project_list_command(args: ProjectListArgs) -> ExitCode {
     let ProjectListArgs { index, json } = args;
@@ -2750,28 +2808,29 @@ async fn project_list_command(args: ProjectListArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let default_project = match auto_memory::config::load_user_config() {
+        auto_memory::config::UserConfig::Loaded { config, .. } => config.default_project,
+        _ => None,
+    };
     // Counts come per project; a failure there should not hide the project list.
-    let mut rows: Vec<Value> = Vec::with_capacity(projects.len());
+    let mut rows: Vec<ProjectListRow> = Vec::with_capacity(projects.len());
     for project in &projects {
-        rows.push(match store.counts(project.id).await {
-            Ok(counts) => json!({
-                "name": project.name,
-                "permalink": project.permalink,
-                "path": project.path,
-                "entities": counts.entities,
-                "observations": counts.observations,
-                "relations": counts.relations,
-            }),
-            Err(error) => json!({
-                "name": project.name,
-                "permalink": project.permalink,
-                "path": project.path,
-                "error": error.to_string(),
-            }),
+        let is_default = default_project.as_deref() == Some(project.permalink.as_str());
+        let counts = match store.counts(project.id).await {
+            Ok(counts) => ProjectListCounts::Counted(counts),
+            Err(error) => ProjectListCounts::Unavailable(error.to_string()),
+        };
+        rows.push(ProjectListRow {
+            name: project.name.clone(),
+            permalink: project.permalink.clone(),
+            path: project.path.clone(),
+            is_default,
+            counts,
         });
     }
 
     if json {
+        let rows: Vec<Value> = rows.iter().map(ProjectListRow::to_json).collect();
         print_json(&json!({ "index": index.to_string_lossy(), "projects": rows }))
     } else {
         if rows.is_empty() {
@@ -2783,34 +2842,23 @@ async fn project_list_command(args: ProjectListArgs) -> ExitCode {
         }
         let width = rows
             .iter()
-            .filter_map(|row| row["name"].as_str())
-            .map(str::len)
+            .map(|row| row.name.len())
             .max()
             .unwrap_or(4)
             .max(4);
-        // Mark the default so `project default` and this table agree on screen;
-        // otherwise the setting is invisible unless you already know to ask.
-        let default_project = match auto_memory::config::load_user_config() {
-            auto_memory::config::UserConfig::Loaded { config, .. } => config.default_project,
-            _ => None,
-        };
         println!(
-            "  {:<width$}  {:>8}  {:<24}  path",
-            "name", "entities", "permalink"
+            "  {:<width$}  {:<7}  {:>8}  {:<24}  path",
+            "name", "default", "entities", "permalink"
         );
         for row in &rows {
-            let permalink = row["permalink"].as_str().unwrap_or_default();
-            let marker = if default_project.as_deref() == Some(permalink) {
-                "*"
-            } else {
-                " "
-            };
+            let marker = if row.is_default { "*" } else { "" };
             println!(
-                "{marker} {:<width$}  {:>8}  {:<24}  {}",
-                row["name"].as_str().unwrap_or_default(),
-                row["entities"].as_i64().unwrap_or_default(),
-                permalink,
-                row["path"].as_str().unwrap_or_default(),
+                "  {:<width$}  {:<7}  {:>8}  {:<24}  {}",
+                row.name,
+                marker,
+                row.counts.entities(),
+                row.permalink,
+                row.path,
             );
         }
         // The whole point of this table for a first-time user is the permalink
@@ -2820,7 +2868,7 @@ async fn project_list_command(args: ProjectListArgs) -> ExitCode {
         println!();
         println!(
             "Read commands and the MCP server's `--project` take the **permalink** \
-             (column 3), not `name`. `*` marks the default project."
+             (column 4), not `name`. `*` in the `default` column marks the default project."
         );
         ExitCode::SUCCESS
     }
@@ -7411,8 +7459,9 @@ async fn search_command(args: SearchArgs) -> ExitCode {
         }
     };
 
+    let query_text = (!query.is_empty()).then(|| query.join(" "));
     let mut search = TextSearchOptions {
-        query: (!query.is_empty()).then(|| query.join(" ")),
+        query: query_text.clone(),
         page: page.unwrap_or(1),
         page_size: page_size.unwrap_or(10),
         ..TextSearchOptions::default()
@@ -7476,28 +7525,22 @@ async fn search_command(args: SearchArgs) -> ExitCode {
         search.after_date = Some(bound);
     }
 
-    // Semantic modes reuse the filter set and embed the query locally.
-    if vector || hybrid {
-        let provider = match embedding_provider(&embed) {
+    // Semantic modes reuse the filter set; the shared retrieval flow embeds the query
+    // and executes the selected mode.
+    let semantic = vector || hybrid;
+    let mut provider = None;
+    let mut reranker = None;
+    if semantic {
+        let loaded = match embedding_provider(&embed) {
             Ok(provider) => provider,
             Err(message) => {
                 eprintln!("Error: {message}");
                 return ExitCode::FAILURE;
             }
         };
-        let Some(query_text) = search.query.clone() else {
-            return usage("semantic search requires a query");
-        };
-        let query_vector = match provider.embed_query(&query_text) {
-            Ok(vector) => vector,
-            Err(error) => {
-                eprintln!("Error: failed to embed the query: {error}");
-                return ExitCode::FAILURE;
-            }
-        };
         // The reranker is opt-in (`--reranker`, or a fixture), like the reference's
         // `reranker_enabled=False` default.
-        let reranker = if rerank.reranker || rerank.reranker_fixture.is_some() {
+        let loaded_reranker = if rerank.reranker || rerank.reranker_fixture.is_some() {
             match rerank_provider(&rerank, &embed) {
                 Ok(provider) => Some(provider),
                 Err(message) => {
@@ -7508,8 +7551,15 @@ async fn search_command(args: SearchArgs) -> ExitCode {
         } else {
             None
         };
-        let rerank_request = reranker.as_ref().map(|provider| RerankRequest {
-            query: &query_text,
+        provider = Some(loaded);
+        reranker = loaded_reranker;
+    }
+
+    let retrieval = if let Some(embedding) = provider.as_deref() {
+        let Some(query) = query_text.as_deref() else {
+            return usage("semantic search requires a query");
+        };
+        let rerank = reranker.as_ref().map(|provider| RerankOptions {
             provider: provider.as_ref(),
             candidates: rerank
                 .reranker_candidates
@@ -7518,66 +7568,31 @@ async fn search_command(args: SearchArgs) -> ExitCode {
                 .reranker_max_chars
                 .unwrap_or(DEFAULT_RERANKER_MAX_DOCUMENT_CHARS),
         });
+        Retrieval::Semantic(SemanticRequest {
+            query,
+            mode: if hybrid {
+                SemanticMode::Hybrid
+            } else {
+                SemanticMode::Vector
+            },
+            min_similarity,
+            embedding: embedding as &dyn EmbeddingProvider,
+            rerank,
+        })
+    } else {
+        Retrieval::Text
+    };
 
-        let vector_options = VectorSearchOptions {
-            min_similarity: min_similarity.unwrap_or(0.55),
-            page: search.page,
-            page_size: search.page_size,
-            entity_types: search.entity_types.clone(),
-            // The semantic legs reuse the text filters: the FTS half applies them
-            // natively and the vector half intersects against a filter-only scan.
-            permalink: search.permalink.clone(),
-            permalink_match: search.permalink_match.clone(),
-            title: search.title.clone(),
-            note_types: search.note_types.clone(),
-            categories: search.categories.clone(),
-            tags: search.tags.clone(),
-            status: search.status.clone(),
-            metadata_filters: search.metadata_filters.clone(),
-            after_date: search.after_date.clone(),
-            valid_at: search.valid_at.clone(),
-            valid_overlaps: search.valid_overlaps.clone(),
-            time_kind: search.time_kind,
-        };
-        let page = if hybrid {
-            search_hybrid(
-                &store,
-                project.id,
-                &query_text,
-                &query_vector,
-                provider.model_name(),
-                &vector_options,
-                rerank_request.as_ref(),
-            )
-            .await
-        } else {
-            search_vector(
-                &store,
-                project.id,
-                &query_vector,
-                provider.model_name(),
-                &vector_options,
-                rerank_request.as_ref(),
-            )
-            .await
-        };
-        return match page {
-            Ok(page) => print_json(&serde_json::json!({
-                "results": page.results,
-                "total": page.total,
-                "total_is_exact": page.total_is_exact,
-                "has_more": page.has_more,
-                "current_page": page.current_page,
-                "page_size": page.page_size,
-            })),
-            Err(error) => {
-                eprintln!("Error: search failed: {error}");
-                ExitCode::FAILURE
-            }
-        };
-    }
-
-    match store.search_text(project.id, &search).await {
+    match search_project(
+        &store,
+        SearchRequest {
+            project_id: project.id,
+            options: search,
+            retrieval,
+        },
+    )
+    .await
+    {
         Ok(page) => print_json(&serde_json::json!({
             "results": page.results,
             "total": page.total,
@@ -7587,7 +7602,13 @@ async fn search_command(args: SearchArgs) -> ExitCode {
             "page_size": page.page_size,
         })),
         Err(error) => {
-            eprintln!("search failed: {error}");
+            // Keep the historical prefix per path; unifying it changes stderr and
+            // is a separate, user-visible decision.
+            if semantic {
+                eprintln!("Error: search failed: {error}");
+            } else {
+                eprintln!("search failed: {error}");
+            }
             ExitCode::FAILURE
         }
     }

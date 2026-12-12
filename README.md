@@ -51,6 +51,7 @@ It serves streamable HTTP MCP on `/mcp`; see [`docs/release-checklist.md`](docs/
 | `.claude-plugin/`, `plugins/claude/` | native Claude Code marketplace and plugin (MCP setup wizard, skills, session/compact hooks) |
 | `plugins/tact/` | the Tact plugin package (same skills/schemas, `.tact/` config, `--harness tact`) |
 | `plugins/deepseek/` | the DeepSeek Harness package (same skills/schemas, `$DSH_HOME`/`.dsh/` config, `--harness deepseek`) |
+| `plugins/antigravity/` | the Antigravity CLI package (same skills/schemas, `.agents/` + `~/.gemini/config/` config, strict `injectSteps` hook, `--harness antigravity`) |
 | `skills/` | the generic, harness-agnostic `memory-*` skill library (local-first subset of the reference's `skills/`) |
 | `dsh-plugin/` | the installable DSH **bundle** (`dsh plugin --profile desktop add …`): skills + MCP row |
 

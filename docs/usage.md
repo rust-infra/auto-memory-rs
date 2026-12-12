@@ -107,8 +107,9 @@ your notes.
 `project ls --name <name> [path]` recursively lists the project's files with sizes and refuses a
 path that escapes the vault. `project info <name> [--json]` reports entities, observations,
 relations, unresolved relations and isolated entities; `--json` carries the same values under
-`statistics`. `project move <name> <new-path>` updates the configured path only — it does not
-move files, matching the reference.
+`statistics`. `project list` prints a `default` column (`*` marks the configured default), and
+its `--json` rows carry `is_default`. `project move <name> <new-path>` updates the configured path
+only — it does not move files, matching the reference.
 
 ### Where `--index` and `--vault` come from
 

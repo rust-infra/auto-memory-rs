@@ -45,7 +45,6 @@ use super::helpers::score_of;
 use super::helpers::text_item;
 use super::helpers::text_result;
 use super::helpers::unwrapped_result;
-use super::helpers::vector_options;
 use super::params::{
     BuildContextParams, CatParams, ChatgptFetchParams, ChatgptSearchParams,
     CreateMemoryProjectParams, DeleteNoteParams, DeleteProjectParams, EditNoteParams, FindParams,
@@ -67,6 +66,9 @@ use crate::application::directory::{
 use crate::application::note::{NoteDocument, NoteMetadata, NoteService};
 use crate::application::schema::SchemaService;
 use crate::application::schema_tools;
+use crate::application::search::{
+    RerankOptions, Retrieval, SearchRequest, SemanticMode, SemanticRequest, search_project,
+};
 use crate::application::search_text::{
     SearchType, no_criteria_guidance, render_search_markdown, search_failed_guidance,
     semantic_disabled_guidance,
@@ -78,11 +80,10 @@ use crate::error::{Error, Result};
 use crate::indexing::{IndexOptions, IndexService};
 use crate::markdown::{EditOperation, EditOptions};
 use crate::runtime::rerank::{
-    DEFAULT_RERANKER_CANDIDATES, DEFAULT_RERANKER_MAX_DOCUMENT_CHARS, RerankProvider, RerankRequest,
+    DEFAULT_RERANKER_CANDIDATES, DEFAULT_RERANKER_MAX_DOCUMENT_CHARS, RerankProvider,
 };
 use crate::search::embedding::EmbeddingProvider;
 use crate::search::text::TextSearchOptions;
-use crate::search::vector::{search_hybrid, search_vector};
 use crate::storage::Store;
 
 /// JSON-RPC protocol version reported in `initialize`.
@@ -488,21 +489,11 @@ pub struct McpServer<'a> {
 }
 
 /// What one `search_notes` call turned into.
-enum SearchOutcome {
+enum SearchToolOutcome {
     /// A search page, rendered as JSON or markdown by the caller.
     Payload(Value),
     /// Guidance text (no criteria, an unknown `search_type`, semantic search disabled).
     Guidance(String),
-}
-
-/// How `search_notes` should retrieve.
-enum SearchMode {
-    /// FTS5 text search.
-    Text,
-    /// Vector-only retrieval.
-    Vector,
-    /// Fused FTS + vector retrieval.
-    Hybrid,
 }
 
 /// The `initialize` `clientInfo` fields that decide client identity.
@@ -2088,7 +2079,7 @@ impl<'a> McpServer<'a> {
         }
         let compact = params.compact.unwrap_or(false);
         match self.search_outcome(params).await? {
-            SearchOutcome::Payload(payload) => {
+            SearchToolOutcome::Payload(payload) => {
                 let payload = if compact {
                     compact_search_payload(payload)
                 } else {
@@ -2112,7 +2103,7 @@ impl<'a> McpServer<'a> {
             }
             // Guidance is returned as text whatever `output_format` asked for: the
             // reference only consults it on the success path.
-            SearchOutcome::Guidance(text) => Ok(text_result(text)),
+            SearchToolOutcome::Guidance(text) => Ok(text_result(text)),
         }
     }
 
@@ -2123,16 +2114,16 @@ impl<'a> McpServer<'a> {
     /// unknown type and a request with no criteria both produce guidance rather than a
     /// payload; and the semantic modes need an embedding runtime, so without one they
     /// say so instead of quietly running a text search.
-    async fn search_outcome(&mut self, params: &SearchNotesParams) -> Result<SearchOutcome> {
+    async fn search_outcome(&mut self, params: &SearchNotesParams) -> Result<SearchToolOutcome> {
         match self.search_outcome_for(self.project_id, params).await? {
-            SearchOutcome::Payload(mut payload) => {
+            SearchToolOutcome::Payload(mut payload) => {
                 stamp_project_fields(
                     &mut payload,
                     self.project_id,
                     &self.project_external_id,
                     None,
                 );
-                Ok(SearchOutcome::Payload(payload))
+                Ok(SearchToolOutcome::Payload(payload))
             }
             guidance => Ok(guidance),
         }
@@ -2218,10 +2209,10 @@ impl<'a> McpServer<'a> {
                 ..params.clone()
             };
             let payload = match self.search_outcome_for(project.id, &request).await? {
-                SearchOutcome::Payload(payload) => payload,
+                SearchToolOutcome::Payload(payload) => payload,
                 // A project that answered with guidance contributes nothing, and the
                 // merged total can no longer claim to be exact.
-                SearchOutcome::Guidance(_) => {
+                SearchToolOutcome::Guidance(_) => {
                     total_is_exact = false;
                     continue;
                 }
@@ -2297,7 +2288,7 @@ impl<'a> McpServer<'a> {
         &mut self,
         project_id: i64,
         params: &SearchNotesParams,
-    ) -> Result<SearchOutcome> {
+    ) -> Result<SearchToolOutcome> {
         let query = params.query.clone();
         let effective_query = query
             .as_deref()
@@ -2325,7 +2316,8 @@ impl<'a> McpServer<'a> {
 
         let supplied_entity_types = params.entity_types();
         let mut options = self.search_options(params)?;
-        let mut mode = SearchMode::Text;
+        // `Some` means the request is semantic; `None` is full-text retrieval.
+        let mut semantic_mode = None;
 
         // The mode only applies when there is an actual query string; a filter-only
         // request ignores `search_type` entirely, which is why the reference never
@@ -2334,7 +2326,7 @@ impl<'a> McpServer<'a> {
             let search_type = match raw_search_type.parse::<SearchType>() {
                 Ok(search_type) => search_type,
                 Err(_) => {
-                    return Ok(SearchOutcome::Guidance(search_failed_guidance(
+                    return Ok(SearchToolOutcome::Guidance(search_failed_guidance(
                         &self.project_name,
                         &effective_query,
                         &format!(
@@ -2348,11 +2340,11 @@ impl<'a> McpServer<'a> {
                 SearchType::Text => options.query = Some(effective_query.clone()),
                 SearchType::Vector | SearchType::Semantic => {
                     options.query = Some(effective_query.clone());
-                    mode = SearchMode::Vector;
+                    semantic_mode = Some(SemanticMode::Vector);
                 }
                 SearchType::Hybrid => {
                     options.query = Some(effective_query.clone());
-                    mode = SearchMode::Hybrid;
+                    semantic_mode = Some(SemanticMode::Hybrid);
                 }
                 // The reference maps the query onto *one* field: a `title`/`permalink`
                 // search leaves `text` empty, so this port does the same. (The two legs
@@ -2381,68 +2373,56 @@ impl<'a> McpServer<'a> {
             && !effective_query.is_empty()
             && crate::search::query::has_boolean_operators(&effective_query)
         {
-            mode = SearchMode::Text;
+            semantic_mode = None;
         }
 
         if !has_search_criteria(&options, supplied_entity_types) {
-            return Ok(SearchOutcome::Guidance(no_criteria_guidance().to_owned()));
+            return Ok(SearchToolOutcome::Guidance(
+                no_criteria_guidance().to_owned(),
+            ));
         }
 
-        let payload = match mode {
-            SearchMode::Text => page_payload(&self.store.search_text(project_id, &options).await?),
-            SearchMode::Vector | SearchMode::Hybrid => {
-                let Some(provider) = self.provider.as_ref() else {
-                    return Ok(SearchOutcome::Guidance(semantic_disabled_guidance(
+        let retrieval = match semantic_mode {
+            Some(mode) => {
+                let Some(provider) = self.provider.as_deref() else {
+                    return Ok(SearchToolOutcome::Guidance(semantic_disabled_guidance(
                         &self.project_name,
                         &effective_query,
                         &raw_search_type,
                     )));
                 };
-                let query_vector = provider.embed_query(&effective_query)?;
-                let rerank_request = self.reranker.as_ref().map(|reranker| RerankRequest {
-                    query: &effective_query,
-                    provider: reranker.as_ref(),
-                    candidates: self.reranker_candidates,
-                    max_document_chars: self.reranker_max_document_chars,
-                });
-                let mut vector_options = vector_options(&options);
-                // A per-query `min_similarity` overrides the configured default.
-                if let Some(min_similarity) = params.min_similarity {
-                    vector_options.min_similarity = min_similarity as f32;
-                }
-                let page = if matches!(mode, SearchMode::Hybrid) {
-                    search_hybrid(
-                        self.store,
-                        project_id,
-                        &effective_query,
-                        &query_vector,
-                        provider.model_name(),
-                        &vector_options,
-                        rerank_request.as_ref(),
-                    )
-                    .await?
-                } else {
-                    search_vector(
-                        self.store,
-                        project_id,
-                        &query_vector,
-                        provider.model_name(),
-                        &vector_options,
-                        rerank_request.as_ref(),
-                    )
-                    .await?
-                };
-                page_payload(&page)
+                Retrieval::Semantic(SemanticRequest {
+                    query: effective_query.as_str(),
+                    mode,
+                    min_similarity: params.min_similarity.map(|value| value as f32),
+                    embedding: provider as &dyn EmbeddingProvider,
+                    rerank: self.reranker.as_ref().map(|provider| RerankOptions {
+                        provider: provider.as_ref(),
+                        candidates: self.reranker_candidates,
+                        max_document_chars: self.reranker_max_document_chars,
+                    }),
+                })
             }
+            None => Retrieval::Text,
         };
-        Ok(SearchOutcome::Payload(payload))
+
+        let page = search_project(
+            self.store,
+            SearchRequest {
+                project_id,
+                options,
+                retrieval,
+            },
+        )
+        .await?;
+        Ok(SearchToolOutcome::Payload(page_payload(&page)))
     }
 
     /// The `search_notes` JSON payload, shared with the ChatGPT `search` adapter.
     async fn search_payload(&mut self, params: &SearchNotesParams) -> Result<Value> {
         match self.search_outcome(params).await? {
-            SearchOutcome::Payload(payload) => Ok(payload),
-            SearchOutcome::Guidance(_) => Ok(json!({
+            SearchToolOutcome::Payload(payload) => Ok(payload),
+            SearchToolOutcome::Guidance(_) => Ok(json!({
                 "results": [],
                 "error": "No search criteria",
             })),
@@ -3186,7 +3166,7 @@ impl<'a> McpServer<'a> {
                 page_size: page_size as u32,
                 ..crate::search::vector::VectorSearchOptions::default()
             };
-            let page = search_hybrid(
+            let page = crate::search::vector::search_hybrid(
                 self.store,
                 scope_project_id,
                 &pattern,

@@ -1,14 +1,14 @@
 # 和 hook 结合
 
 `auto-memory-rs` 不负责启动后台 hook 脚本；它提供 **被 hook 调用的一方**：一个
-内建的 `auto-memory hook` 前端（见 §8）和按 host 分开的插件包（Codex `plugins/agents`、Claude Code `plugins/claude`、Tact `plugins/tact`、DeepSeek Harness `plugins/deepseek`）。可以结合的有四层，
+内建的 `auto-memory hook` 前端（见 §8）和按 host 分开的插件包（Codex `plugins/agents`、Claude Code `plugins/claude`、Tact `plugins/tact`、DeepSeek Harness `plugins/deepseek`、Antigravity CLI `plugins/antigravity`）。可以结合的有四层，
 按"可靠性 / 成本"排序：
 
 | 层 | 谁触发 | 用来做什么 | 代价 |
 |---|---|---|---|
 | 文件系统 | `watch` 守护进程（notify + 1000 ms 去抖） | Obsidian/编辑器一改文件就更新索引 | 已经内建，无需配置 |
 | git | `post-commit` / `post-merge` / `post-checkout` | "提交即索引"，兜住 watch 没跑的场景 | 一行 shell，本地即用 |
-| agent 会话 | 内建 `auto-memory hook` + `plugins/agents`（Codex）/ `plugins/claude`（Claude Code）/ `plugins/tact` / `plugins/deepseek` 的 command hook | SessionStart briefing；compact 后按 host 做 checkpoint | 插件目录；引擎已内建。Claude Code 的 PreCompact 直接写 extractive checkpoint；Codex/Tact/DSH 在 compact 后 SessionStart 请求 authored checkpoint。Tact 的 `SessionStart` 会采纳 `additionalContext`（§1）。DSH 仍没有命令 hook 宿主，见 §4b |
+| agent 会话 | 内建 `auto-memory hook` + `plugins/agents`（Codex）/ `plugins/claude`（Claude Code）/ `plugins/tact` / `plugins/deepseek` / `plugins/antigravity` 的 command hook | SessionStart briefing；compact 后按 host 做 checkpoint | 插件目录；引擎已内建。Claude Code 的 PreCompact 直接写 extractive checkpoint；Codex/Tact/DSH 在 compact 后 SessionStart 请求 authored checkpoint。Tact 的 `SessionStart` 会采纳 `additionalContext`（§1）。DSH 仍没有命令 hook 宿主，见 §4b；Antigravity 有 SessionStart 但没有压缩事件，见 §4c |
 | agent 进程内 | Tact 的 `Hook` trait（Rust） | 同上，但同进程直调，无子进程 | 要改 Tact 代码；要共享句柄得自己捕获 `Arc<Mutex<Store>>`（§6） |
 
 三层可以并存：它们最终都只是"读 vault、写同一个 SQLite 索引"。索引的写由 SQLite
@@ -232,7 +232,7 @@ pnpm 的虚拟 store 布局下只有这种方式是对的。详见
 
 ```bash
 auto-memory project default 1m     # 写 default_project；索引里没有这个 permalink 会拒绝
-auto-memory project list           # 默认项前面有 `*`
+auto-memory project list           # `default` 列里 `*` 标出默认项
 ```
 
 还没注册过 vault 的话一步到位：`auto-memory project add "<名字>" <目录> --default`。
@@ -281,6 +281,86 @@ ln -sfn "$PWD/plugins/deepseek/skills/"* ~/.dsh/skills/
   `true`。
 - `mcp` 启动时会按 `--vault` 做一次 reconcile；vault 路径指错（存在但不对）会把该项目已有索引
   行 prune 掉。接完先看 `auto_memory_diagnostics` 里的 vault 行。
+
+---
+
+## 4c. 接线：Antigravity CLI（`agy`）
+
+Antigravity 的插件是原生的目录包，ABI 和 Codex/Tact 不同；接线前先看差异：
+
+| 能力 | Codex / Tact / DeepSeek | Antigravity |
+|---|---|---|
+| 插件清单 | `.codex-plugin/plugin.json`、`hooks/hooks.json` | 根目录 `plugin.json`、根目录 `hooks.json`、`skills/`、`mcp_config.json` |
+| hook stdin | `session_id`、`transcript_path`、`trigger`、`turn_id`、`model` | `conversationId`、`transcriptPath`、`modelName`（camelCase） |
+| `SessionStart` stdout | 纯文本（或 `hookSpecificOutput`） | 严格 protojson：`{"injectSteps":[{"systemMessage":{"systemMessage":"…"}}]}` |
+| 压缩事件 | `PreCompact` | **没有** |
+| MCP 配置 | 插件清单 / `cordis.patch.yml` | 插件根目录 `mcp_config.json` |
+
+安装（本地插件目录，或 `plugin[@marketplace]` 引用）：
+
+```bash
+agy plugin install /absolute/path/to/auto-memory-rs/plugins/antigravity
+agy plugin list
+agy plugin enable auto-memory-agy        # 或 disable
+```
+
+安装后落在 `~/.gemini/config/plugins/auto-memory-agy`（id 取清单的 `name`）；
+工作区也可以把目录放进 `.agents/plugins/antigravity/`。
+
+`hooks.json` 是**具名分组 + 扁平 SessionStart 数组**（没有 matcher，也没有
+`hooks` 包装），命令的 cwd 就是插件目录：
+
+```json
+{
+  "auto-memory": {
+    "SessionStart": [
+      { "type": "command", "command": "sh ./hooks/session_start.sh", "timeout": 30 }
+    ]
+  }
+}
+```
+
+薄壳只做 `command -v` 兜底再调 `auto-memory hook session-start --harness antigravity`。
+Antigravity 按严格 protojson 解析 stdout，所以脚本在二进制缺失或输出为空时打印 `{}`，
+绝不把半截文本交给宿主。引擎这边由 `SessionStartOutput::InjectSteps` 把 brief 包成
+`injectSteps`——纯文本会被判为非法结果并 fail-open，brief 会静默丢失。
+
+**映射文件**（`autoMemory` 块，项目键覆盖用户键）：
+
+1. `~/.gemini/config/auto-memory.json`（全局定制根）
+2. 最近的 `<root>/.agents/auto-memory.json`（工作区定制根）
+
+`.agents/` 同时是 Antigravity 自己的 skills/plugins/rules 根；只有
+`auto-memory.json` 会被读取，只有其他文件（比如 `.agents/plugins/marketplace.json`）
+的目录不算项目根。
+
+**MCP**：插件根目录的 `mcp_config.json` 随插件启用：
+
+```json
+{ "mcpServers": { "memory": { "command": "auto-memory", "args": ["mcp"] } } }
+```
+
+不带参数时 `auto-memory mcp` 从 `~/.config/auto-memory/config.json` 解析 `index` 和
+`default_project`。**`default_project` 必须设置**（或在插件 `mcp_config.json` 的
+`args` 里传 `--project`），否则服务器起来时没有项目，客户端会“连上但没有工具”。可用
+`auto-memory project default <permalink>` 设置默认项。手工等价写法是
+`agy mcp add memory auto-memory mcp`；GUI 的 PATH 里没有 `auto-memory` 时，把已安装插件里的
+`command` 改成绝对路径。
+
+**验证**（不需要起会话）：
+
+```bash
+echo '{"conversationId":"c1","cwd":"/abs/repo","hookEventName":"SessionStart","modelName":"gemini-4-neon-high","transcriptPath":""}' \
+    | auto-memory hook session-start --harness antigravity --index "$INDEX" --project oracle
+agy plugin validate plugins/antigravity
+```
+
+第一条输出 `{"injectSteps":[{"systemMessage":{"systemMessage":"# Auto Memory — session context…"}}]}`。
+
+**没有 PreCompact**：Antigravity 只有 SessionStart / PreToolUse / PostToolUse /
+PreInvocation / PostInvocation / Stop。因此 `checkpointOnCompact` 在该 host 上不生效，
+`am-checkpoint` 由用户显式触发；`captureEvents` 仍然有效（SessionStart 写一条本地
+envelope，`auto-memory hook flush` 归档，永不进图）。
 
 ---
 
@@ -384,11 +464,12 @@ agent = agent.with_user_prompt_submit(move |_agent, prompt: &mut String| {
 
 ```
 auto-memory hook <session-start|pre-compact|stop|flush|status|install|remove> \
-    [--harness <claude|codex|pi|tact|deepseek>] \
+    [--harness <claude|codex|pi|tact|deepseek|antigravity>] \
     [--index <db>] [--project <permalink>] [--project-dir <dir>]
 ```
 
-契约与 §1 完全一致：stdin 一个 JSON 对象，stdout 只放 brief，**任何失败都 exit 0**
+契约与 §1 完全一致：stdin 一个 JSON 对象，stdout 只放 brief（Antigravity 例外：
+stdout 是 `injectSteps` 包络，见 §4c），**任何失败都 exit 0**
 （fail-open；`install`/`remove` 是操作员命令，配置损坏时 exit 1）。实现分层：
 
 | 文件 | 作用 |
@@ -420,6 +501,14 @@ recall 的 note type 都不同。Tact 会额外 recall `codex_session`（共享 
 `codex_and_tact_ignore_the_deepseek_mapping_file`，以及 `tests/hook.rs` 的
 `cli_deepseek_does_not_inherit_a_codex_mapping`。
 
+`antigravity` 是第四个自定义 harness，但它和前两个不同：stdin 是 camelCase
+（`conversationId` / `transcriptPath` / `modelName`），stdout 是严格 `injectSteps`，
+而且没有压缩事件。它的映射文件是 `~/.gemini/config/auto-memory.json` 和最近的
+`<root>/.agents/auto-memory.json`；引擎用 `SessionStartOutput::InjectSteps` 编码 brief。
+`checkpointOnCompact` 对它只是配置项（没有 PreCompact），`am-checkpoint` 手动触发。
+隔离同样双向钉住：`antigravity_and_the_other_harnesses_keep_their_mappings_apart` 与
+`cli_antigravity_does_not_inherit_a_codex_mapping`。
+
 验证不需要起 TUI：
 
 ```bash
@@ -428,15 +517,20 @@ echo '{"hook_event_name":"SessionStart","cwd":"/abs/repo","source":"startup"}' \
 
 echo '{"hook_event_name":"SessionStart","cwd":"/abs/repo","source":"startup"}' \
     | auto-memory hook session-start --harness deepseek --index "$INDEX" --project oracle
+
+echo '{"conversationId":"c1","cwd":"/abs/repo","hookEventName":"SessionStart","modelName":"gemini-4-neon-high","transcriptPath":""}' \
+    | auto-memory hook session-start --harness antigravity --index "$INDEX" --project oracle
 ```
 
 `plugins/` 下是配套的插件包，**每个 host 一个**：`plugins/agents`（Codex）、
-`plugins/claude`（Claude Code）、`plugins/tact`（Tact）、`plugins/deepseek`（DeepSeek Harness）。
+`plugins/claude`（Claude Code）、`plugins/tact`（Tact）、`plugins/deepseek`（DeepSeek Harness）、
+`plugins/antigravity`（Antigravity CLI）。
 各包共享工作流技能，但分别维护 manifest、hook shim、Claude-specific session schema 和
 host 配置说明；见各包 README。Claude Code 的 PreCompact hook 写 extractive checkpoint；
 Codex/Tact/DSH 忽略 PreCompact stdout，因此 compact 后由 `SessionStart(trigger=compact)` 请求
 `am-checkpoint` 写 authored checkpoint（`codex_session`、`tact_session`、
-`deepseek_session` 或 `coding_session`）。Claude 的 hook 产出 `session`，用
+`deepseek_session` 或 `coding_session`）。Antigravity 没有压缩事件，checkpoint 由
+`am-checkpoint` 手动写入 `antigravity_session`。Claude 的 hook 产出 `session`，用
 `agent: claude-code` 加 `session_id` 标识 extractive checkpoint；旧的
 `claude_session_id` 只作为兼容字段供查询。Claude Code 会把插件的
 `userConfig` 值以 `CLAUDE_PLUGIN_OPTION_<KEY>` 注入钩子进程；`plugins/claude` 的两个
@@ -454,7 +548,8 @@ MCP server 读写同一个索引和项目（`CLAUDE_PLUGIN_OPTION_*` 是 Claude 
 - `flush`：把合法 envelope 归档到 `inbox/processed/`，按 UUIDv7 时间戳清理超过
   `--older-than-days`（默认 30）的归档；损坏或未来版本的 envelope 保留待查。
 - `status`：inbox 深度、上次 flush、映射摘要、版本与 `uv`。
-- `install` / `remove`：只支持 `claude` 与 `codex`，写入 user-level
+- `install` / `remove`：只支持 `claude` 与 `codex`（Antigravity 用
+  `agy plugin install`，见 §4c），写入 user-level
   `~/.claude/settings.json` / `~/.codex/hooks.json`；用 `hook <verb> --harness <name>`
   命令形状做所有权标记，删除时保留用户自己的 hook。原生 Claude Code 插件安装由
   `claude plugin` 管理（见 `plugins/claude/README.md`），不需要 `hook install`。Pi hook engine

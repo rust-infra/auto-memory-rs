@@ -1,11 +1,12 @@
 //! Harness lifecycle hooks (`auto-memory hook ...`).
 //!
-//! Agents (Codex, Claude Code, Pi, Tact) call a hook command at session
-//! boundaries: `SessionStart` on startup/resume/after-compaction, `PreCompact`
-//! before the transcript is summarized. The hook is *advisory*: it reads the
-//! index and prints context, and **every failure path is fail-open** — a hook
-//! must never disrupt a session, so a missing index, malformed stdin, or
-//! unknown project degrades to "no brief" rather than a non-zero exit.
+//! Agents (Codex, Claude Code, Pi, Tact, the DeepSeek Harness, and Antigravity)
+//! call a hook command at session boundaries: `SessionStart` on
+//! startup/resume/after-compaction, `PreCompact` before the transcript is
+//! summarized. The hook is *advisory*: it reads the index and prints context, and
+//! **every failure path is fail-open** — a hook must never disrupt a session, so
+//! a missing index, malformed stdin, or unknown project degrades to "no brief"
+//! rather than a non-zero exit.
 //!
 //! This is a scoped port of the reference hook front door
 //! (`basic_memory.cli.commands.hook` + `basic_memory.hooks.adapters`). The first
@@ -18,13 +19,17 @@
 //! plugin packages themselves remain separate from the binary. See
 //! `docs/hooks.md`.
 //!
-//! Contract (identical for Claude Code, Codex, and Tact plugins):
+//! Contract (identical for Claude Code, Codex, Pi, Tact, and DeepSeek plugins):
 //!
 //! ```text
 //! stdin : one JSON object  (hook_event_name, session_id, cwd, transcript_path, …)
 //! stdout: the brief (plain text, or {"hookSpecificOutput": {…}}); nothing else
 //! exit  : always 0
 //! ```
+//!
+//! Antigravity is the exception on stdout: it parses the hook payload as strict
+//! protojson and reads the brief from `injectSteps[].systemMessage`, which
+//! [`profiles::SessionStartOutput`] renders.
 
 pub mod archive;
 pub mod brief;

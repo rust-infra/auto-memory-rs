@@ -34,7 +34,8 @@ pub const ACTOR_RUNTIME: &str = "runtime";
 pub struct Envelope {
     /// UUIDv7; doubles as the inbox filename and `caused_by` target.
     pub id: String,
-    /// SPEC-55 source id (`claude-code`, `codex`, `pi`, `tact`, `deepseek`).
+    /// SPEC-55 source id (`claude-code`, `codex`, `pi`, `tact`, `deepseek`,
+    /// `antigravity`).
     pub source: String,
     /// One of [`V0_EVENTS`].
     pub event: String,

@@ -33,7 +33,7 @@ dsh plugin --profile desktop add "github:rust-infra/auto-memory-rs#path:/dsh-plu
 
 # 2. tell auto-memory which project to serve
 auto-memory project default 1m
-auto-memory project list         # the default is marked with `*`
+auto-memory project list         # the `default` column marks it with `*`
 ```
 
 ### Why `#path:/dsh-plugin`
