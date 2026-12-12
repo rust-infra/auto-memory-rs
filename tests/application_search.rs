@@ -3,7 +3,7 @@
 mod common;
 
 use auto_memory::application::{
-    RerankOptions, SearchMode, SearchOutcome, SearchRequest, search_project,
+    RerankOptions, Retrieval, SearchRequest, SemanticMode, SemanticRequest, search_project,
 };
 use auto_memory::indexing::{IndexOptions, IndexService};
 use auto_memory::runtime::rerank::DEFAULT_RERANKER_MAX_DOCUMENT_CHARS;
@@ -13,38 +13,36 @@ use auto_memory::search::text::{SearchPage, TextSearchOptions};
 use auto_memory::storage::Store;
 use common::indexed_store;
 
-fn page(outcome: SearchOutcome) -> SearchPage {
-    match outcome {
-        SearchOutcome::Page(page) => page,
-        SearchOutcome::SemanticUnavailable => {
-            panic!("semantic search was unexpectedly unavailable")
-        }
-    }
-}
-
 async fn search(
     store: &Store,
     project_id: i64,
     options: TextSearchOptions,
-    mode: SearchMode,
-    embedding: &dyn EmbeddingProvider,
-    rerank: Option<RerankOptions<'_>>,
+    retrieval: Retrieval<'_>,
 ) -> SearchPage {
-    page(
-        search_project(
-            store,
-            SearchRequest {
-                project_id,
-                options,
-                mode,
-                min_similarity: None,
-                embedding: Some(embedding),
-                rerank,
-            },
-        )
-        .await
-        .expect("shared search"),
+    search_project(
+        store,
+        SearchRequest {
+            project_id,
+            options,
+            retrieval,
+        },
     )
+    .await
+    .expect("shared search")
+}
+
+fn semantic<'a>(
+    mode: SemanticMode,
+    embedding: &'a dyn EmbeddingProvider,
+    rerank: Option<RerankOptions<'a>>,
+) -> Retrieval<'a> {
+    Retrieval::Semantic(SemanticRequest {
+        query: "rust",
+        mode,
+        min_similarity: None,
+        embedding,
+        rerank,
+    })
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -68,24 +66,14 @@ async fn shared_search_runs_every_mode_with_shared_filter_and_paging_rules() {
         query: Some("rust".to_owned()),
         ..TextSearchOptions::default()
     };
-    let text = search(
-        &store,
-        project_id,
-        options.clone(),
-        SearchMode::Text,
-        &provider,
-        None,
-    )
-    .await;
+    let text = search(&store, project_id, options.clone(), Retrieval::Text).await;
     assert!(!text.results.is_empty(), "text mode returns matches");
 
     let vector = search(
         &store,
         project_id,
         options.clone(),
-        SearchMode::Vector,
-        &provider,
-        None,
+        semantic(SemanticMode::Vector, &provider, None),
     )
     .await;
     assert!(!vector.results.is_empty(), "vector mode returns matches");
@@ -101,9 +89,7 @@ async fn shared_search_runs_every_mode_with_shared_filter_and_paging_rules() {
         &store,
         project_id,
         options.clone(),
-        SearchMode::Hybrid,
-        &provider,
-        None,
+        semantic(SemanticMode::Hybrid, &provider, None),
     )
     .await;
     assert!(!hybrid.results.is_empty(), "hybrid mode returns matches");
@@ -115,9 +101,7 @@ async fn shared_search_runs_every_mode_with_shared_filter_and_paging_rules() {
             note_types: vec!["note".to_owned()],
             ..options.clone()
         },
-        SearchMode::Vector,
-        &provider,
-        None,
+        semantic(SemanticMode::Vector, &provider, None),
     )
     .await;
     assert!(!filtered.results.is_empty());
@@ -137,9 +121,7 @@ async fn shared_search_runs_every_mode_with_shared_filter_and_paging_rules() {
             page_size: 1,
             ..TextSearchOptions::default()
         },
-        SearchMode::Text,
-        &provider,
-        None,
+        Retrieval::Text,
     )
     .await;
     assert_eq!(first_page.results.len(), 1);
@@ -155,9 +137,7 @@ async fn shared_search_runs_every_mode_with_shared_filter_and_paging_rules() {
             page_size: 1,
             ..TextSearchOptions::default()
         },
-        SearchMode::Text,
-        &provider,
-        None,
+        Retrieval::Text,
     )
     .await;
     assert_eq!(second_page.current_page, 2);
@@ -186,13 +166,15 @@ async fn shared_search_runs_every_mode_with_shared_filter_and_paging_rules() {
         &store,
         project_id,
         options,
-        SearchMode::Vector,
-        &provider,
-        Some(RerankOptions {
-            provider: &reranker,
-            candidates: 5,
-            max_document_chars: DEFAULT_RERANKER_MAX_DOCUMENT_CHARS,
-        }),
+        semantic(
+            SemanticMode::Vector,
+            &provider,
+            Some(RerankOptions {
+                provider: &reranker,
+                candidates: 5,
+                max_document_chars: DEFAULT_RERANKER_MAX_DOCUMENT_CHARS,
+            }),
+        ),
     )
     .await;
     assert_eq!(

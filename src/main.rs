@@ -31,7 +31,7 @@ use auto_memory::application::context::{ContextOptions, build_context, render_pl
 use auto_memory::application::schema::SchemaService;
 use auto_memory::application::schema_tools;
 use auto_memory::application::search::{
-    RerankOptions, SearchMode, SearchOutcome, SearchRequest, search_project,
+    RerankOptions, Retrieval, SearchRequest, SemanticMode, SemanticRequest, search_project,
 };
 use auto_memory::config::{UserConfig, load_user_config, resolve_index, resolve_project};
 use auto_memory::domain::permalink::generate_permalink;
@@ -7459,8 +7459,9 @@ async fn search_command(args: SearchArgs) -> ExitCode {
         }
     };
 
+    let query_text = (!query.is_empty()).then(|| query.join(" "));
     let mut search = TextSearchOptions {
-        query: (!query.is_empty()).then(|| query.join(" ")),
+        query: query_text.clone(),
         page: page.unwrap_or(1),
         page_size: page_size.unwrap_or(10),
         ..TextSearchOptions::default()
@@ -7526,20 +7527,20 @@ async fn search_command(args: SearchArgs) -> ExitCode {
 
     // Semantic modes reuse the filter set; the shared retrieval flow embeds the query
     // and executes the selected mode.
-    let (mode, embedding, reranker) = if vector || hybrid {
-        let provider = match embedding_provider(&embed) {
+    let semantic = vector || hybrid;
+    let mut provider = None;
+    let mut reranker = None;
+    if semantic {
+        let loaded = match embedding_provider(&embed) {
             Ok(provider) => provider,
             Err(message) => {
                 eprintln!("Error: {message}");
                 return ExitCode::FAILURE;
             }
         };
-        if search.query.is_none() {
-            return usage("semantic search requires a query");
-        }
         // The reranker is opt-in (`--reranker`, or a fixture), like the reference's
         // `reranker_enabled=False` default.
-        let reranker = if rerank.reranker || rerank.reranker_fixture.is_some() {
+        let loaded_reranker = if rerank.reranker || rerank.reranker_fixture.is_some() {
             match rerank_provider(&rerank, &embed) {
                 Ok(provider) => Some(provider),
                 Err(message) => {
@@ -7550,44 +7551,49 @@ async fn search_command(args: SearchArgs) -> ExitCode {
         } else {
             None
         };
-        (
-            if hybrid {
-                SearchMode::Hybrid
+        provider = Some(loaded);
+        reranker = loaded_reranker;
+    }
+
+    let retrieval = if let Some(embedding) = provider.as_deref() {
+        let Some(query) = query_text.as_deref() else {
+            return usage("semantic search requires a query");
+        };
+        let rerank = reranker.as_ref().map(|provider| RerankOptions {
+            provider: provider.as_ref(),
+            candidates: rerank
+                .reranker_candidates
+                .unwrap_or(DEFAULT_RERANKER_CANDIDATES),
+            max_document_chars: rerank
+                .reranker_max_chars
+                .unwrap_or(DEFAULT_RERANKER_MAX_DOCUMENT_CHARS),
+        });
+        Retrieval::Semantic(SemanticRequest {
+            query,
+            mode: if hybrid {
+                SemanticMode::Hybrid
             } else {
-                SearchMode::Vector
+                SemanticMode::Vector
             },
-            Some(provider),
-            reranker,
-        )
+            min_similarity,
+            embedding: embedding as &dyn EmbeddingProvider,
+            rerank,
+        })
     } else {
-        (SearchMode::Text, None, None)
+        Retrieval::Text
     };
 
-    let rerank = reranker.as_ref().map(|provider| RerankOptions {
-        provider: provider.as_ref(),
-        candidates: rerank
-            .reranker_candidates
-            .unwrap_or(DEFAULT_RERANKER_CANDIDATES),
-        max_document_chars: rerank
-            .reranker_max_chars
-            .unwrap_or(DEFAULT_RERANKER_MAX_DOCUMENT_CHARS),
-    });
     match search_project(
         &store,
         SearchRequest {
             project_id: project.id,
             options: search,
-            mode,
-            min_similarity,
-            embedding: embedding
-                .as_deref()
-                .map(|provider| provider as &dyn EmbeddingProvider),
-            rerank,
+            retrieval,
         },
     )
     .await
     {
-        Ok(SearchOutcome::Page(page)) => print_json(&serde_json::json!({
+        Ok(page) => print_json(&serde_json::json!({
             "results": page.results,
             "total": page.total,
             "total_is_exact": page.total_is_exact,
@@ -7595,16 +7601,14 @@ async fn search_command(args: SearchArgs) -> ExitCode {
             "current_page": page.current_page,
             "page_size": page.page_size,
         })),
-        Ok(SearchOutcome::SemanticUnavailable) => {
-            eprintln!("Error: semantic search is unavailable");
-            ExitCode::FAILURE
-        }
-        Err(error) if mode == SearchMode::Text => {
-            eprintln!("search failed: {error}");
-            ExitCode::FAILURE
-        }
         Err(error) => {
-            eprintln!("Error: search failed: {error}");
+            // Keep the historical prefix per path; unifying it changes stderr and
+            // is a separate, user-visible decision.
+            if semantic {
+                eprintln!("Error: search failed: {error}");
+            } else {
+                eprintln!("search failed: {error}");
+            }
             ExitCode::FAILURE
         }
     }

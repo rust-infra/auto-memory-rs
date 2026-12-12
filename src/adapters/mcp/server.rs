@@ -67,7 +67,7 @@ use crate::application::note::{NoteDocument, NoteMetadata, NoteService};
 use crate::application::schema::SchemaService;
 use crate::application::schema_tools;
 use crate::application::search::{
-    RerankOptions, SearchMode, SearchOutcome as ProjectSearchOutcome, SearchRequest, search_project,
+    RerankOptions, Retrieval, SearchRequest, SemanticMode, SemanticRequest, search_project,
 };
 use crate::application::search_text::{
     SearchType, no_criteria_guidance, render_search_markdown, search_failed_guidance,
@@ -2316,7 +2316,8 @@ impl<'a> McpServer<'a> {
 
         let supplied_entity_types = params.entity_types();
         let mut options = self.search_options(params)?;
-        let mut mode = SearchMode::Text;
+        // `Some` means the request is semantic; `None` is full-text retrieval.
+        let mut semantic_mode = None;
 
         // The mode only applies when there is an actual query string; a filter-only
         // request ignores `search_type` entirely, which is why the reference never
@@ -2339,11 +2340,11 @@ impl<'a> McpServer<'a> {
                 SearchType::Text => options.query = Some(effective_query.clone()),
                 SearchType::Vector | SearchType::Semantic => {
                     options.query = Some(effective_query.clone());
-                    mode = SearchMode::Vector;
+                    semantic_mode = Some(SemanticMode::Vector);
                 }
                 SearchType::Hybrid => {
                     options.query = Some(effective_query.clone());
-                    mode = SearchMode::Hybrid;
+                    semantic_mode = Some(SemanticMode::Hybrid);
                 }
                 // The reference maps the query onto *one* field: a `title`/`permalink`
                 // search leaves `text` empty, so this port does the same. (The two legs
@@ -2372,7 +2373,7 @@ impl<'a> McpServer<'a> {
             && !effective_query.is_empty()
             && crate::search::query::has_boolean_operators(&effective_query)
         {
-            mode = SearchMode::Text;
+            semantic_mode = None;
         }
 
         if !has_search_criteria(&options, supplied_entity_types) {
@@ -2381,36 +2382,40 @@ impl<'a> McpServer<'a> {
             ));
         }
 
-        let outcome = search_project(
+        let retrieval = match semantic_mode {
+            Some(mode) => {
+                let Some(provider) = self.provider.as_deref() else {
+                    return Ok(SearchToolOutcome::Guidance(semantic_disabled_guidance(
+                        &self.project_name,
+                        &effective_query,
+                        &raw_search_type,
+                    )));
+                };
+                Retrieval::Semantic(SemanticRequest {
+                    query: effective_query.as_str(),
+                    mode,
+                    min_similarity: params.min_similarity.map(|value| value as f32),
+                    embedding: provider as &dyn EmbeddingProvider,
+                    rerank: self.reranker.as_ref().map(|provider| RerankOptions {
+                        provider: provider.as_ref(),
+                        candidates: self.reranker_candidates,
+                        max_document_chars: self.reranker_max_document_chars,
+                    }),
+                })
+            }
+            None => Retrieval::Text,
+        };
+
+        let page = search_project(
             self.store,
             SearchRequest {
                 project_id,
                 options,
-                mode,
-                min_similarity: params.min_similarity.map(|value| value as f32),
-                embedding: self
-                    .provider
-                    .as_deref()
-                    .map(|provider| provider as &dyn EmbeddingProvider),
-                rerank: self.reranker.as_ref().map(|provider| RerankOptions {
-                    provider: provider.as_ref(),
-                    candidates: self.reranker_candidates,
-                    max_document_chars: self.reranker_max_document_chars,
-                }),
+                retrieval,
             },
         )
         .await?;
-        let payload = match outcome {
-            ProjectSearchOutcome::Page(page) => page_payload(&page),
-            ProjectSearchOutcome::SemanticUnavailable => {
-                return Ok(SearchToolOutcome::Guidance(semantic_disabled_guidance(
-                    &self.project_name,
-                    &effective_query,
-                    &raw_search_type,
-                )));
-            }
-        };
-        Ok(SearchToolOutcome::Payload(payload))
+        Ok(SearchToolOutcome::Payload(page_payload(&page)))
     }
 
     /// The `search_notes` JSON payload, shared with the ChatGPT `search` adapter.

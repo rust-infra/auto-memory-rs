@@ -42,4 +42,6 @@ pub use schema_text::{
     format_drift_report, format_inference_report, format_validation_report, no_notes_guidance,
     no_schema_guidance, no_schemas_defined_guidance,
 };
-pub use search::{RerankOptions, SearchMode, SearchOutcome, SearchRequest, search_project};
+pub use search::{
+    RerankOptions, Retrieval, SearchRequest, SemanticMode, SemanticRequest, search_project,
+};
