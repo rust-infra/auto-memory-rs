@@ -1875,7 +1875,7 @@ async fn run_hook(verb: &str, harness: Harness, args: &HookArgs) -> Result<(), S
     // nothing to print here. Claude and Pi take the extractive checkpoint path.
     // Antigravity never emits this event at all.
     if matches!(hook_event, HookEvent::CompactionImminent) {
-        if !harness.checkpoint_after_compaction() {
+        if !harness.profile().checkpoint_after_compaction {
             if let Err(message) = auto_checkpoint(harness, args, &event, &settings, &mapping).await
             {
                 tracing::warn!("hook pre-compact checkpoint failed: {message}");
@@ -1945,7 +1945,7 @@ async fn run_hook(verb: &str, harness: Harness, args: &HookArgs) -> Result<(), S
     // Codex, Tact, and DeepSeek deliver the checkpoint request from the
     // post-compaction SessionStart; Claude and Pi have no checkpoint path, and
     // Antigravity has no compaction event, so it never sets this.
-    let checkpoint = if harness.checkpoint_after_compaction()
+    let checkpoint = if harness.profile().checkpoint_after_compaction
         && event.trigger.as_deref() == Some("compact")
         && settings.checkpoint_on_compact
     {

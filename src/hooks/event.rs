@@ -73,42 +73,17 @@ pub fn normalize(harness: Harness, event: HookEvent, payload: &Value) -> Normali
             .filter(|text| !text.is_empty())
     };
     let trigger = field("trigger").or_else(|| field("source"));
-    // Pi names its turn id `branch_id` in some payloads; Claude has neither.
-    // Tact's payload is Codex-shaped (`build_payload` in
-    // `crates/tact/src/plugin/hooks.rs` reports `turn_id` as the turn counter
-    // and `model`), with one deliberate difference: `transcript_path` is
-    // `null` rather than a path, which `field` already normalizes to empty.
-    //
-    // The DeepSeek Harness speaks the same dialect: its hook payload carries
-    // `session_id`, `cwd`, `trigger`, `turn_id` and `model`, and no
-    // `transcript_path`. It stays a separate branch from Tact's on purpose —
-    // sharing a match arm is how the two identities would later get merged by
-    // accident.
-    let turn_id = match harness {
-        Harness::Claude => None,
-        Harness::Codex | Harness::Tact | Harness::Deepseek => field("turn_id"),
-        Harness::Pi => field("turn_id").or_else(|| field("branch_id")),
-        // Antigravity has a conversation id, not a turn id.
-        Harness::Antigravity => None,
-    };
-    let model = match harness {
-        Harness::Claude => None,
-        // Antigravity's payload spells the model `modelName`.
-        Harness::Antigravity => field("modelName").or_else(|| field("model")),
-        Harness::Codex | Harness::Pi | Harness::Tact | Harness::Deepseek => field("model"),
-    };
-    // Antigravity is the one camelCase dialect: its session identity is
-    // `conversationId` and its transcript is `transcriptPath`. The snake_case
-    // names stay as fallbacks so a future host that reuses the payload keeps
-    // working, but the documented names are the camelCase ones.
-    let session_id = match harness {
-        Harness::Antigravity => field("conversationId").or_else(|| field("session_id")),
-        _ => field("session_id"),
-    };
-    let transcript_path = match harness {
-        Harness::Antigravity => field("transcriptPath").or_else(|| field("transcript_path")),
-        _ => field("transcript_path"),
-    };
+    // The dialect differences live on the profile: each slice lists the
+    // accepted spellings, most specific first. Pi's turn id is `branch_id` in
+    // some payloads; Antigravity is camelCase (`conversationId`,
+    // `transcriptPath`, `modelName`) with the snake_case names as fallbacks.
+    // Claude sends no turn id or model; Antigravity has no turn id.
+    let profile = harness.profile();
+    let first = |keys: &[&str]| keys.iter().find_map(|key| field(key));
+    let turn_id = first(profile.payload_keys.turn_id);
+    let model = first(profile.payload_keys.model);
+    let session_id = first(profile.payload_keys.session_id);
+    let transcript_path = first(profile.payload_keys.transcript_path);
 
     NormalizedHookEvent {
         source: harness.profile().source,
@@ -330,13 +305,13 @@ mod tests {
     /// after compaction. Claude and Pi have no checkpoint path at all.
     #[test]
     fn only_post_compaction_harnesses_request_a_checkpoint() {
-        assert!(Harness::Codex.checkpoint_after_compaction());
-        assert!(Harness::Tact.checkpoint_after_compaction());
-        assert!(Harness::Deepseek.checkpoint_after_compaction());
-        assert!(!Harness::Claude.checkpoint_after_compaction());
-        assert!(!Harness::Pi.checkpoint_after_compaction());
+        assert!(Harness::Codex.profile().checkpoint_after_compaction);
+        assert!(Harness::Tact.profile().checkpoint_after_compaction);
+        assert!(Harness::Deepseek.profile().checkpoint_after_compaction);
+        assert!(!Harness::Claude.profile().checkpoint_after_compaction);
+        assert!(!Harness::Pi.profile().checkpoint_after_compaction);
         // Antigravity has no compaction event at all, so no automatic request.
-        assert!(!Harness::Antigravity.checkpoint_after_compaction());
+        assert!(!Harness::Antigravity.profile().checkpoint_after_compaction);
     }
 
     /// The wire dialect is data on the profile, so the strict JSON output cannot

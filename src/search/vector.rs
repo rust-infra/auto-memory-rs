@@ -247,6 +247,34 @@ pub struct VectorSearchOptions {
     pub time_kind: Option<crate::domain::valid_time::TimeKind>,
 }
 
+impl From<&TextSearchOptions> for VectorSearchOptions {
+    /// Carry the structured text filters onto the vector legs.
+    ///
+    /// The translation lives on the type boundary so a new filter added to
+    /// [`TextSearchOptions`] has one obvious place to land; the defaults stay
+    /// [`VectorSearchOptions::default`]'s (notably `min_similarity`).
+    fn from(options: &TextSearchOptions) -> Self {
+        Self {
+            page: options.page,
+            page_size: options.page_size,
+            entity_types: options.entity_types.clone(),
+            permalink: options.permalink.clone(),
+            permalink_match: options.permalink_match.clone(),
+            title: options.title.clone(),
+            note_types: options.note_types.clone(),
+            categories: options.categories.clone(),
+            tags: options.tags.clone(),
+            status: options.status.clone(),
+            metadata_filters: options.metadata_filters.clone(),
+            after_date: options.after_date.clone(),
+            valid_at: options.valid_at.clone(),
+            valid_overlaps: options.valid_overlaps.clone(),
+            time_kind: options.time_kind,
+            ..Self::default()
+        }
+    }
+}
+
 impl VectorSearchOptions {
     /// Whether any structured filter narrows the result set.
     ///

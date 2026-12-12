@@ -89,7 +89,7 @@ pub async fn search_project(store: &Store, request: SearchRequest<'_>) -> Result
             message: "semantic search requires a query".to_owned(),
         })?;
     let query_vector = provider.embed_query(query)?;
-    let mut vector_options = vector_options(&options);
+    let mut vector_options = VectorSearchOptions::from(&options);
     if let Some(min_similarity) = min_similarity {
         vector_options.min_similarity = min_similarity;
     }
@@ -128,28 +128,6 @@ pub async fn search_project(store: &Store, request: SearchRequest<'_>) -> Result
     Ok(SearchOutcome::Page(page))
 }
 
-/// Carry the structured text filters onto the vector legs.
-fn vector_options(options: &TextSearchOptions) -> VectorSearchOptions {
-    VectorSearchOptions {
-        page: options.page,
-        page_size: options.page_size,
-        entity_types: options.entity_types.clone(),
-        permalink: options.permalink.clone(),
-        permalink_match: options.permalink_match.clone(),
-        title: options.title.clone(),
-        note_types: options.note_types.clone(),
-        categories: options.categories.clone(),
-        tags: options.tags.clone(),
-        status: options.status.clone(),
-        metadata_filters: options.metadata_filters.clone(),
-        after_date: options.after_date.clone(),
-        valid_at: options.valid_at.clone(),
-        valid_overlaps: options.valid_overlaps.clone(),
-        time_kind: options.time_kind,
-        ..VectorSearchOptions::default()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,7 +153,7 @@ mod tests {
             ..TextSearchOptions::default()
         };
 
-        let vector = vector_options(&options);
+        let vector = VectorSearchOptions::from(&options);
         assert_eq!(vector.page, 2);
         assert_eq!(vector.page_size, 5);
         assert_eq!(vector.permalink, options.permalink);

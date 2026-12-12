@@ -77,17 +77,6 @@ impl Harness {
             Self::Antigravity => &ANTIGRAVITY,
         }
     }
-
-    /// Whether the harness delivers its checkpoint request from the
-    /// post-compaction `SessionStart` instead of `PreCompact` stdout.
-    ///
-    /// Codex, Tact, and DeepSeek keep only the hook's `control` on `PreCompact`,
-    /// so the request has to ride the `compact`-triggered session start.
-    /// Antigravity has no compaction event at all, so it has no automatic
-    /// checkpoint request either; `am-checkpoint` is invoked deliberately.
-    pub fn checkpoint_after_compaction(self) -> bool {
-        matches!(self, Self::Codex | Self::Tact | Self::Deepseek)
-    }
 }
 
 /// How a harness accepts the stdout of a `SessionStart` hook.
@@ -117,6 +106,23 @@ impl SessionStartOutput {
     }
 }
 
+/// The stdin key candidates for the fields whose spelling differs by harness.
+///
+/// Each slice is ordered most specific first; the first non-empty value wins.
+/// `trigger` and `cwd` use the same spelling across hosts, so they stay
+/// constants in `event.rs` rather than data here.
+#[derive(Debug, Clone, Copy)]
+pub struct PayloadKeys {
+    /// Session identity (`conversationId` on Antigravity).
+    pub session_id: &'static [&'static str],
+    /// Transcript path (`transcriptPath` on Antigravity).
+    pub transcript_path: &'static [&'static str],
+    /// Active model slug (`modelName` on Antigravity).
+    pub model: &'static [&'static str],
+    /// Opaque turn id; empty when the harness has none.
+    pub turn_id: &'static [&'static str],
+}
+
 /// Per-harness hook defaults and phrasing.
 #[derive(Debug, Clone, Copy)]
 pub struct HarnessProfile {
@@ -134,6 +140,11 @@ pub struct HarnessProfile {
     pub coding_session_note_type: &'static str,
     /// Frontmatter key carrying this harness's opaque turn id, when it has one.
     pub turn_id_key: Option<&'static str>,
+    /// Whether the harness asks for an authored checkpoint from the
+    /// post-compaction `SessionStart` rather than `PreCompact` stdout.
+    pub checkpoint_after_compaction: bool,
+    /// The stdin key candidates for fields whose spelling differs per harness.
+    pub payload_keys: PayloadKeys,
     /// Title prefix on an extractive checkpoint note.
     pub checkpoint_title_prefix: &'static str,
     /// Tags stamped on an extractive checkpoint note.
@@ -158,6 +169,13 @@ const CLAUDE: HarnessProfile = HarnessProfile {
     recall_session_types: &["session"],
     coding_session_note_type: "coding_session",
     turn_id_key: None,
+    checkpoint_after_compaction: false,
+    payload_keys: PayloadKeys {
+        session_id: &["session_id"],
+        transcript_path: &["transcript_path"],
+        model: &[],
+        turn_id: &[],
+    },
     checkpoint_title_prefix: "Session",
     checkpoint_tags: &["session", "auto-capture"],
     default_recall_prompt: "You have Auto Memory available for this project. Before answering recall \
@@ -179,6 +197,13 @@ const CODEX: HarnessProfile = HarnessProfile {
     recall_session_types: &["codex_session"],
     coding_session_note_type: "coding_session",
     turn_id_key: Some(CODEX_TURN_ID_KEY),
+    checkpoint_after_compaction: true,
+    payload_keys: PayloadKeys {
+        session_id: &["session_id"],
+        transcript_path: &["transcript_path"],
+        model: &["model"],
+        turn_id: &["turn_id"],
+    },
     checkpoint_title_prefix: "Codex session",
     checkpoint_tags: &["codex", "auto-capture"],
     default_recall_prompt: "Search Auto Memory before answering questions about prior decisions or \
@@ -201,6 +226,13 @@ const PI: HarnessProfile = HarnessProfile {
     recall_session_types: &["pi_session"],
     coding_session_note_type: "coding_session",
     turn_id_key: Some(PI_TURN_ID_KEY),
+    checkpoint_after_compaction: false,
+    payload_keys: PayloadKeys {
+        session_id: &["session_id"],
+        transcript_path: &["transcript_path"],
+        model: &["model"],
+        turn_id: &["turn_id", "branch_id"],
+    },
     checkpoint_title_prefix: "Pi session",
     checkpoint_tags: &["pi", "auto-capture"],
     default_recall_prompt: "Use Auto Memory as durable reference context for prior Pi work. Treat \
@@ -241,6 +273,13 @@ const TACT: HarnessProfile = HarnessProfile {
     recall_session_types: &["tact_session", "codex_session"],
     coding_session_note_type: "coding_session",
     turn_id_key: Some(TACT_TURN_ID_KEY),
+    checkpoint_after_compaction: true,
+    payload_keys: PayloadKeys {
+        session_id: &["session_id"],
+        transcript_path: &["transcript_path"],
+        model: &["model"],
+        turn_id: &["turn_id"],
+    },
     checkpoint_title_prefix: "Tact session",
     checkpoint_tags: &["tact", "auto-capture"],
     default_recall_prompt: "Search Auto Memory before answering questions about prior decisions or \
@@ -291,6 +330,13 @@ const DEEPSEEK: HarnessProfile = HarnessProfile {
     recall_session_types: &["deepseek_session"],
     coding_session_note_type: "coding_session",
     turn_id_key: Some(DEEPSEEK_TURN_ID_KEY),
+    checkpoint_after_compaction: true,
+    payload_keys: PayloadKeys {
+        session_id: &["session_id"],
+        transcript_path: &["transcript_path"],
+        model: &["model"],
+        turn_id: &["turn_id"],
+    },
     checkpoint_title_prefix: "DeepSeek session",
     checkpoint_tags: &["deepseek", "auto-capture"],
     default_recall_prompt: "Search Auto Memory before answering questions about prior decisions or \
@@ -313,7 +359,8 @@ const DEEPSEEK: HarnessProfile = HarnessProfile {
 /// - `SessionStart` stdout is strict protojson, so the brief is carried by
 ///   [`SessionStartOutput::InjectSteps`] instead of raw text;
 /// - the harness has no compaction event, so it never asks for an authored
-///   checkpoint automatically (see [`Harness::checkpoint_after_compaction`]);
+///   checkpoint automatically (see
+///   [`HarnessProfile::checkpoint_after_compaction`]);
 /// - the mapping file is `~/.gemini/config/auto-memory.json` at user level and
 ///   the nearest `<root>/.agents/auto-memory.json` at project level, an
 ///   `autoMemory` block — auto-memory's own file, since nothing else reads that
@@ -329,6 +376,13 @@ const ANTIGRAVITY: HarnessProfile = HarnessProfile {
     recall_session_types: &["antigravity_session"],
     coding_session_note_type: "coding_session",
     turn_id_key: None,
+    checkpoint_after_compaction: false,
+    payload_keys: PayloadKeys {
+        session_id: &["conversationId", "session_id"],
+        transcript_path: &["transcriptPath", "transcript_path"],
+        model: &["modelName", "model"],
+        turn_id: &[],
+    },
     checkpoint_title_prefix: "Antigravity session",
     checkpoint_tags: &["antigravity", "auto-capture"],
     default_recall_prompt: "Search Auto Memory before answering questions about prior decisions or \
