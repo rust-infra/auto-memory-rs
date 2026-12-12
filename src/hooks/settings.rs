@@ -11,9 +11,11 @@
 //! mapping files and `autoMemory` block; nothing outside this repository reads
 //! them, so the names are ours rather than upstream's. Claude Code keeps its own
 //! `settings.json` file but also uses the `autoMemory` block. Tact and DeepSeek
-//! each use their own directory and `autoMemory` block. The mapping sources never
-//! overlap, which is what keeps one host's settings from steering another host's
-//! session.
+//! each use their own directory and `autoMemory` block; Antigravity uses
+//! `~/.gemini/config/auto-memory.json` at user level and `.agents/auto-memory.json`
+//! at project level, the same block under different roots. The mapping sources
+//! never overlap, which is what keeps one host's settings from steering another
+//! host's session.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -93,22 +95,46 @@ pub fn load_harness_settings(harness: Harness, directory: &Path) -> (Settings, b
         Harness::Pi => load_pi_settings(directory),
         Harness::Tact => load_tact_settings(directory, home.as_deref()),
         Harness::Deepseek => load_deepseek_settings(directory, home.as_deref()),
+        Harness::Antigravity => load_antigravity_settings(directory, home.as_deref()),
     }
 }
 
-// --- Codex and Tact: the `<dir>/<mapping file>` layout ---
+// --- The `<dir>/<mapping file>` layouts ---
+
+/// Where one harness keeps its project mapping.
+///
+/// The two levels are separate names because Antigravity's user root
+/// (`~/.gemini/config/`) is not the same directory name as its workspace root
+/// (`.agents/`); every other harness here uses one name at both levels.
+#[derive(Clone, Copy)]
+struct MappingLayout<'a> {
+    /// Directory under the user home (e.g. `.codex`).
+    user_dir: &'a str,
+    /// Directory under the nearest project root (e.g. `.agents`).
+    project_dir: &'a str,
+    /// Mapping file name inside both roots.
+    file_name: &'a str,
+    /// JSON key carrying auto-memory's settings; the whole document is read
+    /// when absent.
+    block_key: &'a str,
+    /// Whether the supplied user root already *is* the harness directory.
+    home_is_dir: bool,
+}
 
 fn load_codex_settings(directory: &Path, home: Option<&Path>) -> (Settings, bool) {
     // Auto Memory's Codex package uses its own mapping file and block key, so a
     // reference Basic Memory mapping cannot silently steer this port's session.
     load_agent_dir_settings(
         Harness::Codex.profile(),
-        ".codex",
-        "auto-memory.json",
-        "autoMemory",
+        MappingLayout {
+            user_dir: ".codex",
+            project_dir: ".codex",
+            file_name: "auto-memory.json",
+            block_key: "autoMemory",
+            home_is_dir: false,
+        },
         directory,
         home,
-        false,
     )
 }
 
@@ -122,12 +148,15 @@ fn load_codex_settings(directory: &Path, home: Option<&Path>) -> (Settings, bool
 fn load_tact_settings(directory: &Path, home: Option<&Path>) -> (Settings, bool) {
     load_agent_dir_settings(
         Harness::Tact.profile(),
-        ".tact",
-        "auto-memory.json",
-        "autoMemory",
+        MappingLayout {
+            user_dir: ".tact",
+            project_dir: ".tact",
+            file_name: "auto-memory.json",
+            block_key: "autoMemory",
+            home_is_dir: false,
+        },
         directory,
         home,
-        false,
     )
 }
 
@@ -164,30 +193,54 @@ fn load_deepseek_settings_at(
 ) -> (Settings, bool) {
     load_agent_dir_settings(
         Harness::Deepseek.profile(),
-        ".dsh",
-        "auto-memory.json",
-        "autoMemory",
+        MappingLayout {
+            user_dir: ".dsh",
+            project_dir: ".dsh",
+            file_name: "auto-memory.json",
+            block_key: "autoMemory",
+            home_is_dir: home_is_dsh,
+        },
         directory,
         home,
-        home_is_dsh,
     )
 }
 
-/// Load settings from a `<dir>/<file_name>` pair: a user-level file under
-/// `home` and the nearest ancestor's project file.
+/// Antigravity keeps its user-level customizations under `~/.gemini/config/`
+/// and discovers workspace customizations under `<root>/.agents/`, so the two
+/// roots are different directories — unlike every other harness here, whose
+/// user and project levels share one directory name.
+///
+/// The file is `auto-memory.json` under an `autoMemory` block — auto-memory's
+/// own file, since Antigravity's own configuration lives in `config.json`,
+/// `hooks.json`, `mcp_config.json`, `plugins.json`, and `plugins/`.
+fn load_antigravity_settings(directory: &Path, home: Option<&Path>) -> (Settings, bool) {
+    load_agent_dir_settings(
+        Harness::Antigravity.profile(),
+        MappingLayout {
+            user_dir: ".gemini/config",
+            project_dir: ".agents",
+            file_name: "auto-memory.json",
+            block_key: "autoMemory",
+            home_is_dir: false,
+        },
+        directory,
+        home,
+    )
+}
+
+/// Load settings from a user-level and a nearest-ancestor project file.
 ///
 /// Codex (`.codex/auto-memory.json`), Claude Code (`.claude/settings.json`),
-/// Tact (`.tact/auto-memory.json`), and DeepSeek (`.dsh/auto-memory.json`) share
-/// the user/project precedence layout, but use host-specific block keys and file
-/// shapes. The loaders remain separate where those shapes differ.
+/// Tact (`.tact/auto-memory.json`), DeepSeek (`.dsh/auto-memory.json`), and
+/// Antigravity (`.agents/auto-memory.json` + `~/.gemini/config/auto-memory.json`)
+/// share the user/project precedence layout, but use host-specific block keys
+/// and file shapes. [`MappingLayout`] carries the names; the loaders remain
+/// separate where those shapes differ.
 fn load_agent_dir_settings(
     profile: &HarnessProfile,
-    dir_name: &str,
-    file_name: &str,
-    block_key: &str,
+    layout: MappingLayout<'_>,
     directory: &Path,
     home: Option<&Path>,
-    home_is_dir: bool,
 ) -> (Settings, bool) {
     let mut settings = Settings::defaults(profile, repo_scoped_capture_folder(profile, directory));
     // Lifecycle capture and checkpoint prompting are enabled when omitted.
@@ -200,13 +253,13 @@ fn load_agent_dir_settings(
     // project root is always a checkout, so the harness directory is appended
     // there regardless of where the user level lives.
     let user_file = |root: &Path| {
-        if home_is_dir {
-            root.join(file_name)
+        if layout.home_is_dir {
+            root.join(layout.file_name)
         } else {
-            root.join(dir_name).join(file_name)
+            root.join(layout.user_dir).join(layout.file_name)
         }
     };
-    let project_file = |root: &Path| root.join(dir_name).join(file_name);
+    let project_file = |root: &Path| root.join(layout.project_dir).join(layout.file_name);
     let mut sources: Vec<PathBuf> = Vec::new();
     if let Some(home) = home {
         sources.push(user_file(home));
@@ -229,7 +282,7 @@ fn load_agent_dir_settings(
             }
             Some(Some(data)) => {
                 found = true;
-                if let Some(block) = settings_block(&data, block_key) {
+                if let Some(block) = settings_block(&data, layout.block_key) {
                     apply_block(&mut settings, block);
                 }
             }
@@ -814,6 +867,120 @@ mod tests {
         let (settings, found) = load_deepseek_settings_at(project.path(), Some(home.path()), false);
         assert!(!found);
         assert_eq!(settings.primary_project, None);
+    }
+
+    #[test]
+    fn antigravity_defaults_read_the_expected_profile() {
+        let home = tempfile::tempdir().expect("home");
+        let project = tempfile::tempdir().expect("project");
+        let (settings, found) = load_antigravity_settings(project.path(), Some(home.path()));
+        assert!(!found);
+        assert!(settings.checkpoint_on_compact);
+        assert!(settings.capture_events);
+        assert_eq!(settings.capture_folder, "antigravity");
+        assert_eq!(settings.recall_timeframe, "7d");
+        assert_eq!(settings.primary_project, None);
+    }
+
+    /// The two roots are deliberately different directories: Antigravity's user
+    /// customizations live under `~/.gemini/config/`, while a workspace's live
+    /// under `.agents/`.
+    #[test]
+    fn antigravity_project_file_overrides_the_user_file_under_the_gemini_root() {
+        let home = tempfile::tempdir().expect("home");
+        let project = tempfile::tempdir().expect("project");
+        write(
+            &home.path().join(".gemini/config/auto-memory.json"),
+            r#"{"autoMemory": {"primaryProject": "user", "checkpointOnCompact": false}}"#,
+        );
+        write(
+            &project.path().join(".agents/auto-memory.json"),
+            r#"{"autoMemory": {"primaryProject": "project", "captureFolder": "handoffs"}}"#,
+        );
+        let (settings, found) = load_antigravity_settings(project.path(), Some(home.path()));
+        assert!(found);
+        assert_eq!(settings.primary_project.as_deref(), Some("project"));
+        assert_eq!(settings.capture_folder, "handoffs");
+        // The project file did not mention it, so the user value survives.
+        assert!(!settings.checkpoint_on_compact);
+    }
+
+    #[test]
+    fn antigravity_malformed_source_fails_closed() {
+        let home = tempfile::tempdir().expect("home");
+        let project = tempfile::tempdir().expect("project");
+        write(
+            &project.path().join(".agents/auto-memory.json"),
+            "{ not json",
+        );
+        let (settings, found) = load_antigravity_settings(project.path(), Some(home.path()));
+        assert!(found);
+        assert!(!settings.capture_events);
+        assert!(!settings.checkpoint_on_compact);
+    }
+
+    /// `.agents/` is a shared customization root (this repo keeps a Tact
+    /// marketplace under it), so only auto-memory's own mapping file may count
+    /// as configuration.
+    #[test]
+    fn antigravity_ignores_an_agents_directory_without_a_mapping_file() {
+        let home = tempfile::tempdir().expect("home");
+        let project = tempfile::tempdir().expect("project");
+        write(
+            &project.path().join(".agents/plugins/marketplace.json"),
+            r#"{"name": "auto-memory", "plugins": []}"#,
+        );
+        let (settings, found) = load_antigravity_settings(project.path(), Some(home.path()));
+        assert!(!found);
+        assert_eq!(settings.primary_project, None);
+    }
+
+    /// The isolation contract in both directions: a neighbouring host's mapping
+    /// must not configure an Antigravity session, and `.agents/auto-memory.json`
+    /// must not leak into Codex, Tact, or DeepSeek.
+    #[test]
+    fn antigravity_and_the_other_harnesses_keep_their_mappings_apart() {
+        let home = tempfile::tempdir().expect("home");
+        let project = tempfile::tempdir().expect("project");
+        for path in [
+            ".codex/auto-memory.json",
+            ".tact/auto-memory.json",
+            ".dsh/auto-memory.json",
+        ] {
+            write(
+                &project.path().join(path),
+                r#"{"autoMemory": {"primaryProject": "foreign"}}"#,
+            );
+        }
+        let (settings, found) = load_antigravity_settings(project.path(), Some(home.path()));
+        assert!(
+            !found,
+            "a foreign mapping file must not configure Antigravity"
+        );
+        assert_eq!(settings.primary_project, None);
+
+        let isolated = tempfile::tempdir().expect("isolated");
+        write(
+            &isolated.path().join(".agents/auto-memory.json"),
+            r#"{"autoMemory": {"primaryProject": "antigravity-only"}}"#,
+        );
+        for (label, (settings, found)) in [
+            (
+                "codex",
+                load_codex_settings(isolated.path(), Some(home.path())),
+            ),
+            (
+                "tact",
+                load_tact_settings(isolated.path(), Some(home.path())),
+            ),
+            (
+                "deepseek",
+                load_deepseek_settings_at(isolated.path(), Some(home.path()), false),
+            ),
+        ] {
+            assert!(!found, "{label} treated .agents/ as configured");
+            assert_eq!(settings.primary_project, None, "{label} read .agents/");
+        }
     }
 
     #[test]

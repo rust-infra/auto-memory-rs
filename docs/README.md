@@ -156,6 +156,20 @@ Project specs and plans are stored outside the user-documentation tree in `../sp
     skills/schemas from `plugins/deepseek` (`--check` guards drift in CI).
   - **CLI surface inventoried** against the reference's 19 verbs in
     `docs/release-checklist.md` §6a.
+- Antigravity CLI pass (2026-12-12) — a fourth harness with its own wire dialect:
+  - **`Harness::Antigravity`** (`--harness antigravity`, source id `antigravity`) with its own profile,
+    capture folder (`antigravity`), note type (`antigravity_session`), and
+    `SessionStartOutput::InjectSteps`: Antigravity parses hook stdout as strict protojson, so the
+    brief rides `injectSteps[].systemMessage` instead of raw text.
+  - Its stdin is camelCase (`conversationId`, `transcriptPath`, `modelName`); it has **no
+    compaction event**, so `checkpointOnCompact` is configuration-only and `am-checkpoint` is
+    deliberate.
+  - Mapping files are `~/.gemini/config/auto-memory.json` and the nearest
+    `<root>/.agents/auto-memory.json` (an `autoMemory` block), isolated from the other hosts in both
+    directions — tests pin both halves.
+  - **`plugins/antigravity/`** is a native Antigravity package (root `plugin.json`, root
+    `hooks.json`, `mcp_config.json`) installed with `agy plugin install …`;
+    `docs/hooks.md` §4c and `docs/integration-guide.md` §7.4c document the wiring.
 - **Final local-surface sweep:** `recent`, every `import` format, `project ls/info/move/reset`,
   `format` (external `formatter_command`/`formatters.<ext>`), `orphans`, `inspect chunks/query`,
   the reference's named `tool` wrappers plus a generic `tool call`, `man install`, and

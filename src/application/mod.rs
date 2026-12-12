@@ -15,6 +15,7 @@ pub mod posix;
 pub mod schema;
 pub mod schema_text;
 pub mod schema_tools;
+pub mod search;
 pub mod search_text;
 pub mod wiki;
 
@@ -41,3 +42,4 @@ pub use schema_text::{
     format_drift_report, format_inference_report, format_validation_report, no_notes_guidance,
     no_schema_guidance, no_schemas_defined_guidance,
 };
+pub use search::{RerankOptions, SearchMode, SearchOutcome, SearchRequest, search_project};

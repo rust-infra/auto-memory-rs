@@ -1,0 +1,20 @@
+{
+  "name": "auto-memory-agy",
+  "version": "0.1.0",
+  "description": "An Antigravity-native bridge to a local auto-memory-rs index for durable engineering context and resumable checkpoints.",
+  "author": {
+    "name": "auto-memory-rs"
+  },
+  "homepage": "https://github.com/rust-infra/auto-memory-rs",
+  "repository": "https://github.com/rust-infra/auto-memory-rs",
+  "license": "AGPL-3.0-or-later",
+  "keywords": [
+    "auto-memory",
+    "antigravity",
+    "agy",
+    "memory",
+    "knowledge-graph",
+    "mcp",
+    "checkpoints"
+  ]
+}

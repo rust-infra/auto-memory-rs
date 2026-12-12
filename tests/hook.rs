@@ -439,6 +439,129 @@ fn cli_pre_compact_prints_nothing_for_deepseek() {
     );
 }
 
+/// Antigravity parses hook stdout as strict protojson. The brief must arrive as
+/// `injectSteps[].systemMessage`, not as raw text (raw text would be parsed as
+/// an invalid message and the hook would fail open, silently injecting nothing).
+#[test]
+fn cli_session_start_prints_inject_steps_for_antigravity() {
+    let (scratch, index) = file_index("hook-cli-antigravity");
+    let home = scratch.join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    // The real payload captured from `agy` on 2026-12-12.
+    let stdin = format!(
+        r#"{{"artifactDirectoryPath":"/home/me/.gemini/antigravity-cli/brain/c1","conversationId":"c1","cwd":"{}","hookEventName":"SessionStart","lastUserInput":"Fix the failing test","modelName":"gemini-4-neon-high","rootConversationId":"c1","transcriptPath":"","workspacePaths":["{}"]}}"#,
+        scratch.path().display(),
+        scratch.path().display()
+    );
+    let (code, stdout, stderr) = run_hook(
+        &[
+            "hook",
+            "session-start",
+            "--harness",
+            "antigravity",
+            "--index",
+            index.to_str().expect("utf8"),
+            "--project",
+            "oracle",
+        ],
+        &stdin,
+        &home,
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let payload: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("Antigravity stdout must be JSON");
+    let brief = payload["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .expect("systemMessage");
+    assert!(brief.contains("**Project:** oracle"), "{brief}");
+    assert!(brief.contains("Auto Memory — session context"), "{brief}");
+    assert!(!brief.contains(".codex/"), "{brief}");
+    assert!(!brief.contains(".tact/"), "{brief}");
+    // The raw brief is never printed beside the JSON wrapper.
+    assert!(
+        !stdout.trim_start().starts_with("# Auto Memory"),
+        "{stdout}"
+    );
+}
+
+/// The first-run nudge rides the same strict shape: a host that fails to parse
+/// stdout would drop the one message that tells the user how to configure it.
+#[test]
+fn cli_antigravity_nudge_is_wrapped_in_inject_steps() {
+    let (scratch, index) = file_index("hook-cli-antigravity-nudge");
+    let home = scratch.join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    let stdin = format!(
+        r#"{{"conversationId":"c2","cwd":"{}","hookEventName":"SessionStart","modelName":"gemini-4-neon-high","transcriptPath":""}}"#,
+        scratch.path().display()
+    );
+    let (code, stdout, stderr) = run_hook(
+        &[
+            "hook",
+            "session-start",
+            "--harness",
+            "antigravity",
+            "--index",
+            index.to_str().expect("utf8"),
+        ],
+        &stdin,
+        &home,
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let payload: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("Antigravity stdout must be JSON");
+    let nudge = payload["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .expect("systemMessage");
+    assert!(nudge.contains("not configured"), "{nudge}");
+    assert!(nudge.contains(".agents/auto-memory.json"), "{nudge}");
+    assert!(
+        nudge.contains("Registered projects in this index: oracle"),
+        "the nudge must name what could be used: {nudge}"
+    );
+}
+
+/// With a Codex mapping present but no `.agents/auto-memory.json`, an
+/// Antigravity hook is unconfigured and must not inherit the Codex project.
+#[test]
+fn cli_antigravity_does_not_inherit_a_codex_mapping() {
+    let (scratch, index) = file_index("hook-cli-antigravity-isolation");
+    let home = scratch.join("home");
+    std::fs::create_dir_all(home.join(".codex")).expect("codex dir");
+    std::fs::write(
+        home.join(".codex/auto-memory.json"),
+        r#"{"autoMemory": {"primaryProject": "codex-only"}}"#,
+    )
+    .expect("write mapping");
+    let stdin = format!(
+        r#"{{"conversationId":"c3","cwd":"{}","hookEventName":"SessionStart","modelName":"gemini-4-neon-high","transcriptPath":""}}"#,
+        scratch.path().display()
+    );
+    let (code, stdout, _stderr) = run_hook(
+        &[
+            "hook",
+            "session-start",
+            "--harness",
+            "antigravity",
+            "--index",
+            index.to_str().expect("utf8"),
+        ],
+        &stdin,
+        &home,
+    );
+    assert_eq!(code, 0);
+    let payload: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("Antigravity stdout must be JSON");
+    let nudge = payload["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .expect("systemMessage");
+    assert!(nudge.contains(".agents/auto-memory.json"), "{nudge}");
+    assert!(
+        !nudge.contains("codex-only"),
+        "a Codex mapping must not steer an Antigravity session: {nudge}"
+    );
+}
+
 /// A host that asks for a harness this build does not know gets "no brief", not
 /// a usage error: the documented contract is that a hook never fails its caller,
 /// and `--harness` used to be the one path that exited 2.

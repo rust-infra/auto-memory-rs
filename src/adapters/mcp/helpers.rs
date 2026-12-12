@@ -11,7 +11,6 @@ use crate::domain::search::SearchItemType;
 use crate::error::{Error, Result};
 use crate::search::text::SearchPage as SearchPageAlias;
 use crate::search::text::TextSearchOptions;
-use crate::search::vector::VectorSearchOptions;
 
 use super::server::OutputFormat;
 
@@ -233,30 +232,6 @@ pub(crate) fn compact_context_payload(mut payload: Value) -> Value {
         }
     }
     payload
-}
-
-/// Carry a `search_notes` filter set over to the semantic legs.
-pub(crate) fn vector_options(options: &TextSearchOptions) -> VectorSearchOptions {
-    VectorSearchOptions {
-        page: options.page,
-        page_size: options.page_size,
-        entity_types: options.entity_types.clone(),
-        permalink: options.permalink.clone(),
-        permalink_match: options.permalink_match.clone(),
-        title: options.title.clone(),
-        note_types: options.note_types.clone(),
-        categories: options.categories.clone(),
-        tags: options.tags.clone(),
-        status: options.status.clone(),
-        metadata_filters: options.metadata_filters.clone(),
-        // The vector legs re-apply the same filters through the SQL path, so the
-        // typed filters travel with the options instead of being flattened here.
-        after_date: options.after_date.clone(),
-        valid_at: options.valid_at.clone(),
-        valid_overlaps: options.valid_overlaps.clone(),
-        time_kind: options.time_kind,
-        ..VectorSearchOptions::default()
-    }
 }
 
 /// The reference's `SearchQuery.no_criteria`, i.e. "this request asks for nothing".
@@ -783,7 +758,7 @@ mod tests {
     use crate::search::text::TextSearchOptions;
 
     #[test]
-    fn valid_time_filters_reach_the_semantic_legs_and_count_as_criteria() {
+    fn valid_time_filters_count_as_search_criteria() {
         let mut options = TextSearchOptions {
             valid_at: Some("2026-06-10".to_owned()),
             valid_overlaps: Some(("2026-06-01".to_owned(), "2026-07-01".to_owned())),
@@ -791,12 +766,6 @@ mod tests {
             ..TextSearchOptions::default()
         };
         assert!(has_search_criteria(&options, &[]));
-
-        let vector = vector_options(&options);
-        assert_eq!(vector.valid_at, options.valid_at);
-        assert_eq!(vector.valid_overlaps, options.valid_overlaps);
-        assert_eq!(vector.time_kind, options.time_kind);
-        assert!(vector.filter_requested());
 
         options.query = None;
         options.valid_at = None;

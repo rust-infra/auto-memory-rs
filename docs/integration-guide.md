@@ -441,7 +441,7 @@ DSH 没有 `mcpServers` 配置文件，MCP server 是 profile 里的一条插件
 - `failOnStartupError` 默认 `false`：连不上只是"没有工具"，不报错。第一次调试建议设 `true`；
 - 包内 row 不带 `--project`/`--vault`/`--index`，`auto-memory mcp` 自己从
   `~/.config/auto-memory/config.json` 解析。要固定下来用
-  `auto-memory project default 1m`（`project list` 里默认项带 `*`）。
+  `auto-memory project default 1m`（`project list` 的 `default` 列里带 `*`）。
   `default_project` 填 **permalink**
   （`auto-memory project list` 的 `permalink` 列，不是 `name` 列）；列表为空说明还没索引过
   任何 vault，先 `auto-memory project add "<名字>" <vault目录>`。这是第一次接入最常见的失败：
@@ -456,6 +456,50 @@ ln -sfn "$PWD/plugins/deepseek/skills/"* ~/.dsh/skills/
 DSH 目前**没有命令 hook 宿主**（`dsh-mcp-client` 只桥接 MCP tools），所以会话启动不会自动注入
 brief——用 `am-orient` 按需拉。详见 [hooks.md](hooks.md) §4b 与
 [`plugins/deepseek/README.md`](../plugins/deepseek/README.md)。
+
+### 7.4c Antigravity CLI（`agy`）
+
+Antigravity 是原生插件宿主：插件目录里放 `plugin.json`、根目录 `hooks.json`、`skills/`
+和 `mcp_config.json`。安装：
+
+```bash
+agy plugin install /absolute/path/to/auto-memory-rs/plugins/antigravity
+agy plugin list                 # auto-memory-agy
+```
+
+`mcp_config.json` 随插件启用，等价于手工：
+
+```bash
+agy mcp add memory auto-memory mcp
+agy mcp list
+```
+
+不带参数的 `auto-memory mcp` 从 `~/.config/auto-memory/config.json` 解析 `index` 和
+`default_project`（填 permalink）。**`default_project` 必须设置**（或给
+`mcp_config.json` 的 `args` 传 `--project`），否则客户端会“连上但没有工具”；用
+`auto-memory project default <permalink>` 设置。如果是 GUI 启动、PATH 里找不到
+`auto-memory`，把 `~/.gemini/config/plugins/auto-memory-agy/mcp_config.json` 的
+`command` 改成绝对路径。
+
+**映射文件**（`autoMemory` 块，项目键覆盖用户键）：
+
+- `~/.gemini/config/auto-memory.json`
+- 最近的 `<root>/.agents/auto-memory.json`
+
+SessionStart 的 brief 由插件 hook 注入。Antigravity 严格按 protojson 解析 stdout，所以
+`auto-memory hook session-start --harness antigravity` 输出的是
+`{"injectSteps":[{"systemMessage":{"systemMessage":"…"}}]}`，不是纯文本。它**没有**
+PreCompact 事件，`checkpointOnCompact` 不生效；checkpoint 用 `am-checkpoint` 手动写
+`antigravity_session`。验证：
+
+```bash
+echo '{"conversationId":"c1","cwd":"/abs/repo","hookEventName":"SessionStart","modelName":"gemini-4-neon-high","transcriptPath":""}' \
+    | auto-memory hook session-start --harness antigravity --index "$INDEX" --project "$PROJECT"
+agy plugin validate plugins/antigravity
+```
+
+详见 [hooks.md](hooks.md) §4c 与
+[`plugins/antigravity/README.md`](../plugins/antigravity/README.md)。
 
 ### 7.5 语义检索（可选）
 

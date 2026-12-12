@@ -5,10 +5,13 @@
 //! different hook stdin dialect and different recall defaults; the profile keeps
 //! the differences in data so the engine stays harness-agnostic.
 //!
-//! [`Harness::Tact`] and [`Harness::Deepseek`] are this port's own additions —
-//! the reference has neither entry. Both speak a Codex-compatible hook contract
-//! (`docs/hooks.md` §1), so each profile mirrors the Codex one and differs in the
-//! identity it stamps, the config file it reads, and the phrasing it prints.
+//! [`Harness::Tact`], [`Harness::Deepseek`], and [`Harness::Antigravity`] are
+//! this port's own additions — the reference has none of them. Tact and DeepSeek
+//! speak a Codex-compatible hook contract (`docs/hooks.md` §1), so those profiles
+//! mirror the Codex one. Antigravity speaks a different wire dialect: camelCase
+//! stdin and a strict `injectSteps` stdout, carried by
+//! [`SessionStartOutput::InjectSteps`]. Each profile differs in the identity it
+//! stamps, the config file it reads, and the phrasing it prints.
 //!
 //! DeepSeek Harness is deliberately a *separate* harness rather than another
 //! spelling of Codex: it reads its own mapping file (`~/.dsh/auto-memory.json`
@@ -31,6 +34,9 @@ pub enum Harness {
     /// DeepSeek Harness (`deepseek` source id). Not in the reference; see the
     /// module docs.
     Deepseek,
+    /// Antigravity CLI (`antigravity` source id). Not in the reference; see the
+    /// module docs.
+    Antigravity,
 }
 
 impl Harness {
@@ -43,6 +49,7 @@ impl Harness {
             "pi" => Some(Self::Pi),
             "tact" => Some(Self::Tact),
             "deepseek" => Some(Self::Deepseek),
+            "antigravity" => Some(Self::Antigravity),
             _ => None,
         }
     }
@@ -55,6 +62,7 @@ impl Harness {
             Self::Pi => "pi",
             Self::Tact => "tact",
             Self::Deepseek => "deepseek",
+            Self::Antigravity => "antigravity",
         }
     }
 
@@ -66,6 +74,7 @@ impl Harness {
             Self::Pi => &PI,
             Self::Tact => &TACT,
             Self::Deepseek => &DEEPSEEK,
+            Self::Antigravity => &ANTIGRAVITY,
         }
     }
 
@@ -74,8 +83,37 @@ impl Harness {
     ///
     /// Codex, Tact, and DeepSeek keep only the hook's `control` on `PreCompact`,
     /// so the request has to ride the `compact`-triggered session start.
+    /// Antigravity has no compaction event at all, so it has no automatic
+    /// checkpoint request either; `am-checkpoint` is invoked deliberately.
     pub fn checkpoint_after_compaction(self) -> bool {
         matches!(self, Self::Codex | Self::Tact | Self::Deepseek)
+    }
+}
+
+/// How a harness accepts the stdout of a `SessionStart` hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionStartOutput {
+    /// The hook's stdout is the context itself (Claude Code, Codex, Pi, Tact,
+    /// and the DeepSeek Harness).
+    PlainText,
+    /// Antigravity parses stdout as a strict `SessionStartHookResult`: the
+    /// context must ride `injectSteps[].systemMessage`. Unknown keys fail the
+    /// whole payload open, so raw text would be dropped.
+    InjectSteps,
+}
+
+impl SessionStartOutput {
+    /// Render one session-start context in this harness's stdout dialect.
+    pub fn render(self, context: &str) -> String {
+        match self {
+            Self::PlainText => context.to_owned(),
+            Self::InjectSteps => serde_json::json!({
+                "injectSteps": [{
+                    "systemMessage": { "systemMessage": context }
+                }]
+            })
+            .to_string(),
+        }
     }
 }
 
@@ -108,6 +146,8 @@ pub struct HarnessProfile {
     pub pin_tip: &'static str,
     /// One-line pointer at the harness's status command.
     pub status_hint: &'static str,
+    /// How this harness accepts a `SessionStart` hook's stdout.
+    pub session_start_output: SessionStartOutput,
 }
 
 const CLAUDE: HarnessProfile = HarnessProfile {
@@ -128,6 +168,7 @@ const CLAUDE: HarnessProfile = HarnessProfile {
         (~2 min) to configure session briefings and checkpoints._",
     pin_tip: "_Tip: set `autoMemory.primaryProject` in Claude Code's `settings.json` to pin this project._",
     status_hint: "Run `auto-memory status --project <name>` to check.",
+    session_start_output: SessionStartOutput::PlainText,
 };
 
 const CODEX: HarnessProfile = HarnessProfile {
@@ -149,6 +190,7 @@ const CODEX: HarnessProfile = HarnessProfile {
     pin_tip: "_Tip: set `autoMemory.primaryProject` in `.codex/auto-memory.json` to pin this \
         project._",
     status_hint: "Run `Use am-status` to check the Auto Memory project mapping.",
+    session_start_output: SessionStartOutput::PlainText,
 };
 
 const PI: HarnessProfile = HarnessProfile {
@@ -169,6 +211,7 @@ const PI: HarnessProfile = HarnessProfile {
         hook-backed continuity._",
     pin_tip: "_Tip: set `project` or `projectId` in `.pi/auto-memory.json` to pin this workspace._",
     status_hint: "Run `/am-status` in Pi to check the Auto Memory project mapping.",
+    session_start_output: SessionStartOutput::PlainText,
 };
 
 /// Tact's profile. Deliberately a near-copy of [`CODEX`]: Tact reports the same
@@ -209,6 +252,7 @@ const TACT: HarnessProfile = HarnessProfile {
     pin_tip: "_Tip: set `autoMemory.primaryProject` in `.tact/auto-memory.json` to pin this \
         project._",
     status_hint: "Run `auto-memory project list` to check the Auto Memory project mapping.",
+    session_start_output: SessionStartOutput::PlainText,
 };
 
 /// The checkpoint-on-compaction prompt for Tact, told to the resumed agent when
@@ -258,6 +302,46 @@ const DEEPSEEK: HarnessProfile = HarnessProfile {
     pin_tip: "_Tip: set `autoMemory.primaryProject` in `.dsh/auto-memory.json` to pin this \
         project._",
     status_hint: "Run `auto-memory project list` to check the Auto Memory project mapping.",
+    session_start_output: SessionStartOutput::PlainText,
+};
+
+/// Antigravity's profile. Antigravity is a separate host with a different wire
+/// dialect, so its profile is not a Codex alias:
+///
+/// - stdin fields are camelCase (`conversationId`, `transcriptPath`,
+///   `modelName`) and there is no trigger or turn id;
+/// - `SessionStart` stdout is strict protojson, so the brief is carried by
+///   [`SessionStartOutput::InjectSteps`] instead of raw text;
+/// - the harness has no compaction event, so it never asks for an authored
+///   checkpoint automatically (see [`Harness::checkpoint_after_compaction`]);
+/// - the mapping file is `~/.gemini/config/auto-memory.json` at user level and
+///   the nearest `<root>/.agents/auto-memory.json` at project level, an
+///   `autoMemory` block — auto-memory's own file, since nothing else reads that
+///   filename;
+/// - the note type is `antigravity_session`, and recall stays within what this
+///   harness writes, so "which host wrote this context" is answerable from the
+///   brief alone.
+const ANTIGRAVITY: HarnessProfile = HarnessProfile {
+    source: "antigravity",
+    default_recall_timeframe: "7d",
+    default_capture_folder: "antigravity",
+    session_note_type: "antigravity_session",
+    recall_session_types: &["antigravity_session"],
+    coding_session_note_type: "coding_session",
+    turn_id_key: None,
+    checkpoint_title_prefix: "Antigravity session",
+    checkpoint_tags: &["antigravity", "auto-capture"],
+    default_recall_prompt: "Search Auto Memory before answering questions about prior decisions or \
+        status. Capture durable engineering decisions as typed decision notes. Use Auto Memory as \
+        durable context, but keep required repo rules in AGENTS.md or GEMINI.md.",
+    setup_nudge: "_This workspace is not configured for Auto Memory yet. Add \
+        `.agents/auto-memory.json` (project) or `~/.gemini/config/auto-memory.json` (user) with an \
+        `autoMemory.primaryProject` naming the project permalink to turn on session briefings._",
+    pin_tip: "_Tip: set `autoMemory.primaryProject` in `.agents/auto-memory.json` to pin this \
+        project._",
+    status_hint: "Run `auto-memory hook status --harness antigravity --project-dir <repo-root>` to \
+        check the Auto Memory project mapping.",
+    session_start_output: SessionStartOutput::InjectSteps,
 };
 
 /// The checkpoint-on-compaction prompt for the DeepSeek Harness. Same request as

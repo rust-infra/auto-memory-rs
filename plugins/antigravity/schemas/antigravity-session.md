@@ -1,0 +1,52 @@
+---
+title: Antigravity Session
+type: schema
+entity: AntigravitySession
+version: 1
+schema:
+  summary?: string, one-paragraph what happened in this Antigravity thread
+  changed_file?(array): string, files created, edited, deleted, or inspected
+  verification?(array): string, checks run and their result
+  decision?(array): string, decisions surfaced or created during the thread
+  blocker?(array): string, unresolved blockers or failed approaches
+  next_step?(array): string, explicit cursor for the next Antigravity thread
+  produced?(array): Entity, notes or artifacts created or updated
+settings:
+  validation: warn
+  frontmatter:
+    project: string, the Auto Memory project this session belongs to
+    started: string, when the session began or checkpoint was created
+    ended?: string, when the session was checkpointed
+    status?(enum, lifecycle of the checkpoint): [open, resumed, closed]
+    cwd?: string, working directory for the Antigravity thread
+    username?: string, operating-system user that created the checkpoint
+    hostname?: string, host that created the checkpoint
+    session_id?: string, exact host-provided conversation identifier (pair with agent)
+    agent?: string, agent harness identifier (antigravity for this host)
+    model?: string, active Antigravity model slug when known
+    capture?(enum, how this checkpoint was produced): [extractive, deliberate, summarized]
+---
+
+# Antigravity Session
+
+An **AntigravitySession** note is a resumable general checkpoint. It captures the
+thread cursor: what changed, what was verified, what decisions matter, and what
+the next Antigravity thread should do first.
+
+Antigravity sessions are found by structured recall:
+`search_notes(metadata_filters={"type": "antigravity_session"}, after_date="7d")`.
+
+New checkpoints from one Antigravity chat share `agent: antigravity` and `session_id`.
+Each new immutable checkpoint can use `continues [[Previous checkpoint title]]` to
+form a navigable lineage without rewriting its predecessor.
+
+## What Goes In An AntigravitySession
+
+- **summary** - what happened.
+- **changed_file** - changed or inspected paths that matter to resume.
+- **verification** - commands actually run and their outcome.
+- **decision** - choices made or surfaced.
+- **blocker** - open failures, constraints, or rejected approaches.
+- **next_step** - the next concrete action.
+
+Validation is `warn` so checkpointing never blocks the user's flow.
