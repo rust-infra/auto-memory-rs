@@ -47,6 +47,12 @@ sh scripts/check-dsh-plugin.sh
 echo "==> scripts/check-claude-plugin.sh"
 sh scripts/check-claude-plugin.sh
 
+# The five host packages are near-copies of the same skills and schemas, and
+# cargo never compiles them. This catches a copy that kept another host's
+# harness, mapping path, note type, or environment token.
+echo "==> scripts/check-agent-plugins.sh"
+sh scripts/check-agent-plugins.sh
+
 # The generic skills are plain files, not Rust: their contract is frontmatter
 # whose name matches its directory and an inventory in skills/README.md.
 echo "==> scripts/check-skills.sh"

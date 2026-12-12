@@ -839,6 +839,25 @@ fn project_list_has_a_default_column() {
         .iter()
         .find(|project| project["permalink"] == "other")
         .expect("other");
+    let keys: Vec<&str> = oracle
+        .as_object()
+        .expect("project row object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "name",
+            "permalink",
+            "path",
+            "is_default",
+            "entities",
+            "observations",
+            "relations"
+        ],
+        "the --json row shape is part of the CLI contract"
+    );
     assert_eq!(oracle["is_default"], true);
     assert_eq!(other["is_default"], false);
 }

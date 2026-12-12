@@ -55,7 +55,7 @@ use auto_memory::search::embedding::{EmbeddingProvider, FixtureEmbeddingProvider
 use auto_memory::search::rerank::FixtureRerankProvider;
 use auto_memory::search::text::TextSearchOptions;
 use auto_memory::search::vector::{VectorSearchOptions, search_hybrid, search_vector};
-use auto_memory::storage::Store;
+use auto_memory::storage::{Counts, Store};
 use tracing_subscriber::EnvFilter;
 
 // One subcommand per verb. `clap` owns parsing, required arguments, `--help`, and the
@@ -2738,6 +2738,56 @@ async fn project_default_command(args: ProjectDefaultArgs) -> ExitCode {
     }
 }
 
+/// One `project list` row: the project, its default marker, and either the
+/// index counts or the error that prevented reading them.
+struct ProjectListRow {
+    name: String,
+    permalink: String,
+    path: String,
+    is_default: bool,
+    counts: ProjectListCounts,
+}
+
+/// Counts are best-effort: a failure on one project must not hide the list.
+enum ProjectListCounts {
+    Counted(Counts),
+    Unavailable(String),
+}
+
+impl ProjectListCounts {
+    fn entities(&self) -> i64 {
+        match self {
+            Self::Counted(counts) => counts.entities,
+            Self::Unavailable(_) => 0,
+        }
+    }
+}
+
+impl ProjectListRow {
+    /// Keep the documented `--json` shape: counts on success, `error` in their
+    /// place when the index could not be read.
+    fn to_json(&self) -> Value {
+        match &self.counts {
+            ProjectListCounts::Counted(counts) => json!({
+                "name": self.name.as_str(),
+                "permalink": self.permalink.as_str(),
+                "path": self.path.as_str(),
+                "is_default": self.is_default,
+                "entities": counts.entities,
+                "observations": counts.observations,
+                "relations": counts.relations,
+            }),
+            ProjectListCounts::Unavailable(error) => json!({
+                "name": self.name.as_str(),
+                "permalink": self.permalink.as_str(),
+                "path": self.path.as_str(),
+                "is_default": self.is_default,
+                "error": error.as_str(),
+            }),
+        }
+    }
+}
+
 /// `project list` — every registered project with its index counts.
 async fn project_list_command(args: ProjectListArgs) -> ExitCode {
     let ProjectListArgs { index, json } = args;
@@ -2763,30 +2813,24 @@ async fn project_list_command(args: ProjectListArgs) -> ExitCode {
         _ => None,
     };
     // Counts come per project; a failure there should not hide the project list.
-    let mut rows: Vec<Value> = Vec::with_capacity(projects.len());
+    let mut rows: Vec<ProjectListRow> = Vec::with_capacity(projects.len());
     for project in &projects {
         let is_default = default_project.as_deref() == Some(project.permalink.as_str());
-        rows.push(match store.counts(project.id).await {
-            Ok(counts) => json!({
-                "name": project.name,
-                "permalink": project.permalink,
-                "path": project.path,
-                "is_default": is_default,
-                "entities": counts.entities,
-                "observations": counts.observations,
-                "relations": counts.relations,
-            }),
-            Err(error) => json!({
-                "name": project.name,
-                "permalink": project.permalink,
-                "path": project.path,
-                "is_default": is_default,
-                "error": error.to_string(),
-            }),
+        let counts = match store.counts(project.id).await {
+            Ok(counts) => ProjectListCounts::Counted(counts),
+            Err(error) => ProjectListCounts::Unavailable(error.to_string()),
+        };
+        rows.push(ProjectListRow {
+            name: project.name.clone(),
+            permalink: project.permalink.clone(),
+            path: project.path.clone(),
+            is_default,
+            counts,
         });
     }
 
     if json {
+        let rows: Vec<Value> = rows.iter().map(ProjectListRow::to_json).collect();
         print_json(&json!({ "index": index.to_string_lossy(), "projects": rows }))
     } else {
         if rows.is_empty() {
@@ -2798,8 +2842,7 @@ async fn project_list_command(args: ProjectListArgs) -> ExitCode {
         }
         let width = rows
             .iter()
-            .filter_map(|row| row["name"].as_str())
-            .map(str::len)
+            .map(|row| row.name.len())
             .max()
             .unwrap_or(4)
             .max(4);
@@ -2808,19 +2851,14 @@ async fn project_list_command(args: ProjectListArgs) -> ExitCode {
             "name", "default", "entities", "permalink"
         );
         for row in &rows {
-            let permalink = row["permalink"].as_str().unwrap_or_default();
-            let marker = if row["is_default"].as_bool().unwrap_or(false) {
-                "*"
-            } else {
-                ""
-            };
+            let marker = if row.is_default { "*" } else { "" };
             println!(
                 "  {:<width$}  {:<7}  {:>8}  {:<24}  {}",
-                row["name"].as_str().unwrap_or_default(),
+                row.name,
                 marker,
-                row["entities"].as_i64().unwrap_or_default(),
-                permalink,
-                row["path"].as_str().unwrap_or_default(),
+                row.counts.entities(),
+                row.permalink,
+                row.path,
             );
         }
         // The whole point of this table for a first-time user is the permalink

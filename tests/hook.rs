@@ -253,135 +253,113 @@ fn cli_is_fail_open_when_the_index_is_missing() {
     );
 }
 
-#[test]
-fn cli_session_start_prints_a_brief_for_the_project() {
-    let (scratch, index) = file_index("hook-cli");
-    let home = scratch.join("home");
-    std::fs::create_dir_all(&home).expect("home");
-    let stdin = format!(
-        r#"{{"hook_event_name":"SessionStart","cwd":"{}","session_id":"s1","source":"startup"}}"#,
-        scratch.path().display()
-    );
-    let (code, stdout, _stderr) = run_hook(
-        &[
-            "hook",
-            "session-start",
-            "--harness",
-            "codex",
-            "--index",
-            index.to_str().expect("utf8"),
-            "--project",
-            "oracle",
-        ],
-        &stdin,
-        &home,
-    );
-    assert_eq!(code, 0);
-    assert!(stdout.contains("**Project:** oracle"), "{stdout}");
-    assert!(stdout.contains("Auto Memory — session context"), "{stdout}");
+/// One Codex-shaped host, exercised through the shared CLI contract.
+struct SessionStartCase {
+    harness: &'static str,
+    tag: &'static str,
+    payload_fields: &'static str,
+    expected: &'static [&'static str],
+    forbidden: &'static [&'static str],
 }
 
+/// Codex, Tact, and DeepSeek speak the same hook payload dialect and share one
+/// CLI contract: a brief for the pinned project on stdout, exit 0, and their
+/// **own** profile's phrasing. Only the payload fields and the phrasing differ,
+/// so the cases are data here instead of three near-copies.
 #[test]
-fn cli_pre_compact_prints_nothing_for_codex() {
-    let home = tempfile::tempdir().expect("home");
-    let (code, stdout, _stderr) = run_hook(
-        &["hook", "pre-compact", "--harness", "codex"],
-        r#"{"hook_event_name":"PreCompact","cwd":"/tmp","trigger":"auto"}"#,
-        home.path(),
-    );
-    assert_eq!(code, 0);
-    assert!(
-        stdout.is_empty(),
-        "Codex ignores PreCompact stdout: {stdout}"
-    );
+fn cli_session_start_prints_a_brief_for_each_codex_shaped_harness() {
+    let cases = [
+        SessionStartCase {
+            harness: "codex",
+            tag: "hook-cli",
+            payload_fields: r#""session_id":"s1","source":"startup""#,
+            expected: &["**Project:** oracle", "Auto Memory — session context"],
+            forbidden: &[],
+        },
+        SessionStartCase {
+            harness: "tact",
+            tag: "hook-cli-tact",
+            // The real Tact payload (`build_payload` in `crates/tact/src/plugin/hooks.rs`).
+            payload_fields: r#""session_id":"s1","source":"startup","turn_id":"0","model":"gpt-5","permission_mode":"default","transcript_path":null"#,
+            expected: &[
+                "**Project:** oracle",
+                "Auto Memory — session context",
+                "keep required repo rules in AGENTS.md",
+            ],
+            forbidden: &[".codex/"],
+        },
+        SessionStartCase {
+            harness: "deepseek",
+            tag: "hook-cli-deepseek",
+            payload_fields: r#""session_id":"d1","source":"startup","turn_id":"0","model":"deepseek-v4.1-flash""#,
+            expected: &[
+                "**Project:** oracle",
+                "Auto Memory — session context",
+                "keep required repo rules in AGENTS.md",
+            ],
+            forbidden: &[".codex/", ".tact/"],
+        },
+    ];
+
+    for case in cases {
+        let (scratch, index) = file_index(case.tag);
+        let home = scratch.join("home");
+        std::fs::create_dir_all(&home).expect("home");
+        let stdin = format!(
+            r#"{{"hook_event_name":"SessionStart","cwd":"{}",{}}}"#,
+            scratch.path().display(),
+            case.payload_fields
+        );
+        let (code, stdout, stderr) = run_hook(
+            &[
+                "hook",
+                "session-start",
+                "--harness",
+                case.harness,
+                "--index",
+                index.to_str().expect("utf8"),
+                "--project",
+                "oracle",
+            ],
+            &stdin,
+            &home,
+        );
+        assert_eq!(code, 0, "{}: {stderr}", case.harness);
+        for expected in case.expected {
+            assert!(
+                stdout.contains(expected),
+                "{}: expected {expected:?} in: {stdout}",
+                case.harness
+            );
+        }
+        for forbidden in case.forbidden {
+            assert!(
+                !stdout.contains(forbidden),
+                "{}: must not contain {forbidden:?} in: {stdout}",
+                case.harness
+            );
+        }
+    }
 }
 
-/// Tact's `additionalContext` is collected the same way Codex's is, so the CLI
-/// contract is identical: a brief for the project, on stdout, exit 0.
+/// Codex, Tact, and DeepSeek all keep only the hook's `control` on PreCompact;
+/// the checkpoint request rides the post-compaction SessionStart instead. The
+/// CLI contract is therefore identical: exit 0 and empty stdout.
 #[test]
-fn cli_session_start_prints_a_brief_for_a_tact_project() {
-    let (scratch, index) = file_index("hook-cli-tact");
-    let home = scratch.join("home");
-    std::fs::create_dir_all(&home).expect("home");
-    // The real Tact payload (`build_payload` in `crates/tact/src/plugin/hooks.rs`).
-    let stdin = format!(
-        r#"{{"hook_event_name":"SessionStart","cwd":"{}","session_id":"s1","source":"startup","turn_id":"0","model":"gpt-5","permission_mode":"default","transcript_path":null}}"#,
-        scratch.path().display()
-    );
-    let (code, stdout, _stderr) = run_hook(
-        &[
-            "hook",
-            "session-start",
-            "--harness",
-            "tact",
-            "--index",
-            index.to_str().expect("utf8"),
-            "--project",
-            "oracle",
-        ],
-        &stdin,
-        &home,
-    );
-    assert_eq!(code, 0);
-    assert!(stdout.contains("**Project:** oracle"), "{stdout}");
-    assert!(stdout.contains("Auto Memory — session context"), "{stdout}");
-    // The Tact profile's phrasing, not Codex's.
-    assert!(
-        stdout.contains("keep required repo rules in AGENTS.md"),
-        "{stdout}"
-    );
-    assert!(!stdout.contains(".codex/"), "{stdout}");
-}
-
-#[test]
-fn cli_pre_compact_prints_nothing_for_tact() {
-    let home = tempfile::tempdir().expect("home");
-    let (code, stdout, _stderr) = run_hook(
-        &["hook", "pre-compact", "--harness", "tact"],
-        r#"{"hook_event_name":"PreCompact","cwd":"/tmp","trigger":"auto"}"#,
-        home.path(),
-    );
-    assert_eq!(code, 0);
-    assert!(
-        stdout.is_empty(),
-        "Tact keeps only the hook's control, not its stdout: {stdout}"
-    );
-}
-
-/// The DeepSeek Harness gets the same CLI contract as the other hosts: a brief
-/// on stdout for the pinned project, exit 0, and its **own** profile's phrasing.
-#[test]
-fn cli_session_start_prints_a_brief_for_a_deepseek_project() {
-    let (scratch, index) = file_index("hook-cli-deepseek");
-    let home = scratch.join("home");
-    std::fs::create_dir_all(&home).expect("home");
-    let stdin = format!(
-        r#"{{"hook_event_name":"SessionStart","cwd":"{}","session_id":"d1","source":"startup","turn_id":"0","model":"deepseek-v4.1-flash"}}"#,
-        scratch.path().display()
-    );
-    let (code, stdout, stderr) = run_hook(
-        &[
-            "hook",
-            "session-start",
-            "--harness",
-            "deepseek",
-            "--index",
-            index.to_str().expect("utf8"),
-            "--project",
-            "oracle",
-        ],
-        &stdin,
-        &home,
-    );
-    assert_eq!(code, 0, "{stderr}");
-    assert!(stdout.contains("**Project:** oracle"), "{stdout}");
-    assert!(stdout.contains("Auto Memory — session context"), "{stdout}");
-    assert!(
-        stdout.contains("keep required repo rules in AGENTS.md"),
-        "{stdout}"
-    );
-    assert!(!stdout.contains(".codex/"), "{stdout}");
-    assert!(!stdout.contains(".tact/"), "{stdout}");
+fn cli_pre_compact_prints_nothing_for_codex_shaped_harnesses() {
+    for harness in ["codex", "tact", "deepseek"] {
+        let home = tempfile::tempdir().expect("home");
+        let (code, stdout, _stderr) = run_hook(
+            &["hook", "pre-compact", "--harness", harness],
+            r#"{"hook_event_name":"PreCompact","cwd":"/tmp","trigger":"auto"}"#,
+            home.path(),
+        );
+        assert_eq!(code, 0, "{harness}");
+        assert!(
+            stdout.is_empty(),
+            "{harness} keeps only the hook's control, not its stdout: {stdout}"
+        );
+    }
 }
 
 /// The isolation contract at the CLI boundary: with a Codex mapping present but
@@ -421,21 +399,6 @@ fn cli_deepseek_does_not_inherit_a_codex_mapping() {
     assert!(
         !stdout.contains("codex-only"),
         "a Codex mapping must not steer a DeepSeek session: {stdout}"
-    );
-}
-
-#[test]
-fn cli_pre_compact_prints_nothing_for_deepseek() {
-    let home = tempfile::tempdir().expect("home");
-    let (code, stdout, _stderr) = run_hook(
-        &["hook", "pre-compact", "--harness", "deepseek"],
-        r#"{"hook_event_name":"PreCompact","cwd":"/tmp","trigger":"auto"}"#,
-        home.path(),
-    );
-    assert_eq!(code, 0);
-    assert!(
-        stdout.is_empty(),
-        "DeepSeek keeps only the hook's control, not its stdout: {stdout}"
     );
 }
 
