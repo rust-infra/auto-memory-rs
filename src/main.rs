@@ -7142,9 +7142,16 @@ async fn import_document_command(args: ImportDocumentArgs) -> ExitCode {
     } = args;
     // The index handle is needed twice — once to resolve the project, once to refresh it
     // after writing — so the option is cloned rather than moved.
-    let (_store, _project, vault) = match posix_target(index.clone(), project).await {
+    let (store, project_name, vault) = match posix_target(index.clone(), project).await {
         Ok(target) => target,
         Err(message) => return usage(&message),
+    };
+    let project_permalink = match store.projects().await {
+        Ok(projects) => projects
+            .into_iter()
+            .find(|row| row.name == project_name)
+            .map_or(project_name.clone(), |row| row.permalink),
+        Err(error) => return usage(&format!("failed to read projects: {error}")),
     };
     // A relative path resolves against the project root, matching `bm ls` and `bm cat`
     // (upstream 0.24.0 #1704).
@@ -7185,7 +7192,11 @@ async fn import_document_command(args: ImportDocumentArgs) -> ExitCode {
         Ok(bytes) => bytes,
         Err(error) => return usage(&format!("could not read {source_relative}: {error}")),
     };
-    let checksum = auto_memory::storage::checksum_bytes(&source_bytes);
+    let started_at = auto_memory::application::ingest::timestamp();
+    let checksum = format!(
+        "sha256:{}",
+        auto_memory::storage::checksum_bytes(&source_bytes)
+    );
     let extraction =
         match auto_memory::application::ingest::extract_bytes(&absolute, format, &source_bytes) {
             Ok(extraction) => extraction,
@@ -7204,15 +7215,16 @@ async fn import_document_command(args: ImportDocumentArgs) -> ExitCode {
             return usage(&format!("could not re-read {source_relative}: {error}"));
         }
     }
-    let sidecar =
-        auto_memory::application::ingest::build_sidecar(&source_relative, &extraction, &checksum);
-    let run_id = auto_memory::application::ingest::run_id(&source_relative, &checksum, &extraction);
-    let run = auto_memory::application::ingest::build_run_note(
-        &source_relative,
-        &extraction,
-        &checksum,
-        &run_id,
-    );
+    let source = auto_memory::application::ingest::SourceIdentity {
+        project_permalink: &project_permalink,
+        file_path: &source_relative,
+        checksum: &checksum,
+        size_bytes: source_bytes.len(),
+        started_at: &started_at,
+    };
+    let sidecar = auto_memory::application::ingest::build_sidecar(&source, &extraction);
+    let run_id = auto_memory::application::ingest::run_id(&source, &extraction);
+    let run = auto_memory::application::ingest::build_run_note(&source, &extraction, &run_id);
 
     let sidecar_absolute = vault.join(&sidecar.file_path);
     // Re-running is a no-op while the source and extraction identity are unchanged. A

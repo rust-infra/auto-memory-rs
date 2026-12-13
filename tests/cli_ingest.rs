@@ -84,7 +84,8 @@ fn a_csv_becomes_a_searchable_sidecar_and_a_run_note() {
     // The marker that stops the body minting knowledge.
     assert!(sidecar.contains("bm_parse_semantics: false"), "{sidecar}");
     assert!(sidecar.contains("type: extracted_text"), "{sidecar}");
-    assert!(sidecar.contains("source: people.csv"), "{sidecar}");
+    assert!(sidecar.contains("file_path: people.csv"), "{sidecar}");
+    assert!(sidecar.contains("media_type: text/csv"), "{sidecar}");
 
     // The run note records provenance under the folder upstream uses.
     let runs: Vec<_> = fs::read_dir(vault.join("document-ingestion-runs"))
@@ -94,7 +95,9 @@ fn a_csv_becomes_a_searchable_sidecar_and_a_run_note() {
     assert_eq!(runs.len(), 1, "one run note per import");
     let run = fs::read_to_string(runs[0].path()).expect("run note");
     assert!(run.contains("type: document_ingestion_run"), "{run}");
-    assert!(run.contains("status: extracted"), "{run}");
+    assert!(run.contains("schema_version: '1'"), "{run}");
+    assert!(run.contains("stage: raw"), "{run}");
+    assert!(run.contains("kind: raw_extraction"), "{run}");
 }
 
 #[test]

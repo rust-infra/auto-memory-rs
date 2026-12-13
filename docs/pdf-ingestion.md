@@ -155,6 +155,7 @@ For `report.pdf`:
 
 ```yaml
 ---
+schema_version: '1'
 title: report.pdf
 type: extracted_text
 schema: schema/document-extraction
@@ -163,8 +164,14 @@ tags:
 - pdf
 - generated
 bm_parse_semantics: false
-source: report.pdf
-source_checksum: <sha256>
+source:
+  kind: file
+  media_type: application/pdf
+  entity_external_id: <uuid>
+  file_path: report.pdf
+  checksum: sha256:<hex>
+  size_bytes: 867
+  storage_etag: sha256:<hex>
 derived_from: report.pdf
 extraction:
   engine: firecrawl/pdf-inspector
@@ -187,8 +194,8 @@ extraction:
 ingestion:
   stage: raw
   pipeline_version: pdf-inspector-raw-v1
-  run_id: run-<16 hex>
-  input_checksum: <sha256>
+  run_id: <uuid>
+  input_checksum: sha256:<hex>
 document:
   kind: pdf
 ---
@@ -209,10 +216,19 @@ relation.
 The run note repeats the source and extraction records and adds:
 
 ```yaml
+ingestion:
+  run_id: <uuid>
+  stage: raw
+  pipeline_version: pdf-inspector-raw-v1
+  input_checksum: sha256:<hex>
+  started_at: '2026-12-13T16:41:04.852000Z'
 output:
+  document_entity_external_id: <uuid>
   document_file_path: report.pdf.md
   raw:
+    kind: raw_extraction
     checksum: sha256:<sha256 of the sidecar bytes>
+    storage_version_id: sha256:<sha256 of the sidecar bytes>
     created_at: '2026-12-13T16:41:04.862027Z'
 ```
 
@@ -221,9 +237,9 @@ longer match it, the sidecar was edited or enriched after the raw import.
 
 ## 6. Identity, no-op, refresh, and edit protection
 
-The run id is a deterministic SHA-256-derived readable id over:
+The run id is a deterministic UUIDv5 over the reference identity inputs:
 
-- project-relative source path;
+- source entity external id (deterministic from project permalink + source path);
 - source checksum;
 - pipeline version (`pdf-inspector-raw-v1`);
 - engine (`firecrawl/pdf-inspector`);
@@ -320,14 +336,11 @@ the complex fixture with `./scripts/make-complex-pdf-fixture.sh`.
 | Area | Difference |
 |---|---|
 | Process isolation | In-process panic containment instead of a killable child; memory/wall/CPU/concurrency limits are not enforced |
-| Run id encoding | Readable `run-<16 hex>` instead of a reference UUID |
 | Options hash | Covers the three enforced limits; the reference hashes its full worker-limit object |
-| Source envelope | `source` / `source_checksum` strings instead of the reference source object (`kind`, `media_type`, `entity_external_id`, `size_bytes`, `storage_version_id`, `storage_etag`) |
-| Source PDF entity | Not indexed as an entity (H1 deferred) |
-| Sidecar envelope | No `schema_version`; no `sources` citations; `derived_from` is an authored field/line rather than a relation projected from a source entity |
-| Run-note envelope | Missing `schema_version`, `ingestion.started_at`, `output.document_entity_external_id`, `output.raw.kind`, and `output.raw.storage_version_id`; `raw.checksum` covers the sidecar bytes while the reference records a sidecar-Markdown checksum plus a physical storage version, and `raw.created_at` is the acceptance time rather than the extraction time |
-| Run-note body | Status-oriented text instead of the reference's permanent descriptive body with source/document wikilinks |
+| Source PDF entity | The `source` object records the deterministic entity id the indexer would assign, but H1 means the PDF itself is not an entity row; the `derived_from` target remains unresolved |
+| Provenance relation origin | `derived_from` is an authored field/line; the reference projects the relation from `source.entity_external_id` |
 | Page citations | The local import does not run the enrichment pass that emits `locator` / `sources` / footnotes |
 
 The extraction body, page markers, OCR markers, page map semantics, timestamps, duration,
-confidence, layout diagnostics, and sidecar checksum behavior follow the reference.
+confidence, layout diagnostics, source/run-note envelope fields, and sidecar checksum
+behavior follow the reference.

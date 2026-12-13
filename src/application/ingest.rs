@@ -41,12 +41,15 @@
 //!   text rather than knowledge.
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Once;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
 
 use crate::error::{Error, Result};
 
@@ -95,6 +98,70 @@ pub const PDF_EXTRACTION_PROFILE: &str = "pdf-inspector-v2";
 
 /// The raw pipeline version recorded on the ingestion-run note.
 pub const PDF_PIPELINE_VERSION: &str = "pdf-inspector-raw-v1";
+
+/// The reference URL that scopes every document-ingestion UUID.
+const DOCUMENT_INGESTION_NAMESPACE_URL: &str =
+    "https://basicmemory.com/schemas/document-ingestion/v1";
+
+/// One source snapshot recorded in the document envelope.
+///
+/// The checksum is the `sha256:`-prefixed digest of the exact bytes read for
+/// extraction. `started_at` is the run start, not the extraction finish.
+#[derive(Debug, Clone, Copy)]
+pub struct SourceIdentity<'a> {
+    /// Project permalink; part of the deterministic source entity id.
+    pub project_permalink: &'a str,
+    /// Project-relative source path.
+    pub file_path: &'a str,
+    /// `sha256:`-prefixed source checksum.
+    pub checksum: &'a str,
+    /// Source size in bytes.
+    pub size_bytes: usize,
+    /// RFC 3339 UTC timestamp captured before extraction.
+    pub started_at: &'a str,
+}
+
+impl SourceIdentity<'_> {
+    /// The source file's deterministic entity external id.
+    ///
+    /// The PDF itself is not indexed as an entity yet (H1), but this is the id
+    /// the indexer would assign for the same project/path pair.
+    #[must_use]
+    pub fn entity_external_id(&self) -> String {
+        crate::storage::deterministic_uuid(&format!(
+            "{}\u{0}{}",
+            self.project_permalink, self.file_path
+        ))
+    }
+
+    /// The generated document note's deterministic external id.
+    #[must_use]
+    pub fn document_external_id(&self) -> String {
+        document_note_external_id(&self.entity_external_id())
+    }
+}
+
+/// The UUIDv5 namespace the reference uses for document identities.
+fn document_ingestion_namespace() -> Uuid {
+    Uuid::new_v5(
+        &Uuid::NAMESPACE_URL,
+        DOCUMENT_INGESTION_NAMESPACE_URL.as_bytes(),
+    )
+}
+
+fn document_note_external_id(source_entity_external_id: &str) -> String {
+    Uuid::new_v5(
+        &document_ingestion_namespace(),
+        format!("document-note:{source_entity_external_id}").as_bytes(),
+    )
+    .to_string()
+}
+
+/// A fresh RFC 3339 UTC timestamp with microsecond precision.
+#[must_use]
+pub fn timestamp() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+}
 
 /// The format a document was recognised as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,6 +231,69 @@ impl DocumentFormat {
             Self::Pdf => PDF_PIPELINE_VERSION,
             Self::Word | Self::PowerPoint | Self::Excel => "office-raw-v1",
         }
+    }
+
+    /// The media type recorded in the source envelope.
+    #[must_use]
+    pub fn media_type(self) -> &'static str {
+        match self {
+            Self::Csv => "text/csv",
+            Self::Text => "text/plain",
+            Self::Pdf => "application/pdf",
+            Self::Word => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            Self::PowerPoint => {
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            }
+            Self::Excel => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        }
+    }
+
+    /// The extractor name used in the run identity.
+    #[must_use]
+    pub fn extractor_engine(self) -> &'static str {
+        match self {
+            Self::Pdf => PDF_ENGINE,
+            Self::Csv => "auto-memory/csv",
+            Self::Text => "auto-memory/text",
+            Self::Word | Self::PowerPoint | Self::Excel => "auto-memory/office",
+        }
+    }
+
+    /// The extractor version used in the run identity.
+    #[must_use]
+    pub fn extractor_version(self) -> &'static str {
+        match self {
+            Self::Pdf => PDF_ENGINE_VERSION,
+            Self::Csv | Self::Text | Self::Word | Self::PowerPoint | Self::Excel => {
+                env!("CARGO_PKG_VERSION")
+            }
+        }
+    }
+
+    /// The extraction profile used in the run identity.
+    #[must_use]
+    pub fn extraction_profile(self) -> &'static str {
+        match self {
+            Self::Pdf => PDF_EXTRACTION_PROFILE,
+            Self::Csv => "csv-preview-v1",
+            Self::Text => "text-preview-v1",
+            Self::Word | Self::PowerPoint | Self::Excel => "office-external-v1",
+        }
+    }
+
+    /// The canonical hash of the options that shape this format's extraction.
+    #[must_use]
+    pub fn options_hash(self) -> String {
+        let canonical = match self {
+            Self::Pdf => return pdf_options_hash(),
+            Self::Csv => format!("{{\"max_rows\":{CSV_PREVIEW_ROWS}}}"),
+            Self::Text => format!("{{\"max_chars\":{TEXT_PREVIEW_CHARS}}}"),
+            Self::Word | Self::PowerPoint | Self::Excel => "{}".to_owned(),
+        };
+        format!(
+            "sha256:{}",
+            crate::storage::checksum_bytes(canonical.as_bytes())
+        )
     }
 
     /// Whether the port can extract this format's text.
@@ -384,7 +514,7 @@ fn extract_pdf(source: &Path, bytes: &[u8]) -> Result<Extraction> {
             ),
         });
     }
-    let extracted_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+    let extracted_at = timestamp();
     let (processed, pages) =
         contained_pdf_extraction(bytes).map_err(|message| Error::InvalidArgument {
             message: format!("{}: {message}", source.display()),
@@ -700,32 +830,44 @@ pub fn sidecar_path(source: &Path) -> PathBuf {
     source.with_file_name(name)
 }
 
-/// A deterministic run id over every extraction-shaping input.
+/// A deterministic UUIDv5 run id over every extraction-shaping input.
 ///
-/// The source path and checksum identify the input; for PDFs the engine, engine
-/// version, extraction profile, options hash and pipeline version join them, so an
-/// engine upgrade or a limit change starts a new run instead of reusing an older
-/// note whose provenance would no longer be true.
+/// The identity mirrors the reference's `derive_document_ingestion_run_id`:
+/// source entity id, source checksum, pipeline, engine, engine version, profile,
+/// options hash and prompt version. An engine upgrade or a limit change starts a
+/// new run instead of reusing an older provenance record.
 #[must_use]
-pub fn run_id(source_relative: &str, checksum: &str, extraction: &Extraction) -> String {
-    // A short hash is enough to make the id stable and unique per source revision, and
-    // keeps the filename readable.
-    let mut identity = format!(
-        "{source_relative}\u{0}{checksum}\u{0}{}",
-        extraction.format.pipeline_version()
+pub fn run_id(source: &SourceIdentity<'_>, extraction: &Extraction) -> String {
+    let mut identity = BTreeMap::new();
+    let options_hash = extraction.pdf.as_ref().map_or_else(
+        || extraction.format.options_hash(),
+        |pdf| pdf.options_hash.clone(),
     );
-    if let Some(pdf) = &extraction.pdf {
-        identity.push('\u{0}');
-        identity.push_str(PDF_ENGINE);
-        identity.push('\u{0}');
-        identity.push_str(PDF_ENGINE_VERSION);
-        identity.push('\u{0}');
-        identity.push_str(PDF_EXTRACTION_PROFILE);
-        identity.push('\u{0}');
-        identity.push_str(&pdf.options_hash);
-    }
-    let digest = crate::storage::checksum_bytes(identity.as_bytes());
-    format!("run-{}", &digest[..16])
+    identity.insert("extraction_options_hash", Value::String(options_hash));
+    identity.insert(
+        "extractor_engine",
+        Value::String(extraction.format.extractor_engine().to_owned()),
+    );
+    identity.insert(
+        "extractor_version",
+        Value::String(extraction.format.extractor_version().to_owned()),
+    );
+    identity.insert(
+        "extraction_profile",
+        Value::String(extraction.format.extraction_profile().to_owned()),
+    );
+    identity.insert(
+        "pipeline_version",
+        Value::String(extraction.format.pipeline_version().to_owned()),
+    );
+    identity.insert("prompt_version", Value::Null);
+    identity.insert("source_checksum", Value::String(source.checksum.to_owned()));
+    identity.insert(
+        "source_entity_external_id",
+        Value::String(source.entity_external_id()),
+    );
+    let identity = serde_json::to_string(&identity).expect("run identity is JSON-safe");
+    Uuid::new_v5(&document_ingestion_namespace(), identity.as_bytes()).to_string()
 }
 
 /// The extraction summary the reference records on an extracted-text sidecar.
@@ -846,26 +988,74 @@ fn pdf_extraction_mapping(pdf: &PdfExtraction, include_page_map: bool) -> serde_
     serde_yaml_ng::Value::Mapping(mapping)
 }
 
+/// The source object the reference records on document and run notes.
+fn source_mapping(source: &SourceIdentity<'_>, format: DocumentFormat) -> serde_yaml_ng::Value {
+    let mut mapping = serde_yaml_ng::Mapping::new();
+    let mut insert = |key: &str, value: serde_yaml_ng::Value| {
+        mapping.insert(serde_yaml_ng::Value::String(key.to_owned()), value);
+    };
+    insert("kind", serde_yaml_ng::Value::String("file".to_owned()));
+    insert(
+        "media_type",
+        serde_yaml_ng::Value::String(format.media_type().to_owned()),
+    );
+    insert(
+        "entity_external_id",
+        serde_yaml_ng::Value::String(source.entity_external_id()),
+    );
+    insert(
+        "file_path",
+        serde_yaml_ng::Value::String(source.file_path.to_owned()),
+    );
+    insert(
+        "checksum",
+        serde_yaml_ng::Value::String(source.checksum.to_owned()),
+    );
+    insert("size_bytes", serde_yaml_ng::Value::from(source.size_bytes));
+    // The local reference reader uses the checksum as the storage ETag and has
+    // no separate storage version id.
+    insert(
+        "storage_etag",
+        serde_yaml_ng::Value::String(source.checksum.to_owned()),
+    );
+    serde_yaml_ng::Value::Mapping(mapping)
+}
+
 /// The raw-ingestion state the reference records beside an extraction.
+///
+/// Sidecars carry the `DocumentIngestionV1` shape; run notes add `started_at`
+/// because they use `DocumentIngestionRunStateV1`.
 fn ingestion_mapping(
     run_id: &str,
     source_checksum: &str,
     pipeline_version: &str,
+    started_at: Option<&str>,
 ) -> serde_yaml_ng::Value {
     let mut mapping = serde_yaml_ng::Mapping::new();
     let mut insert = |key: &str, value: serde_yaml_ng::Value| {
         mapping.insert(serde_yaml_ng::Value::String(key.to_owned()), value);
     };
+    if started_at.is_some() {
+        insert("run_id", serde_yaml_ng::Value::String(run_id.to_owned()));
+    }
     insert("stage", serde_yaml_ng::Value::String("raw".to_owned()));
     insert(
         "pipeline_version",
         serde_yaml_ng::Value::String(pipeline_version.to_owned()),
     );
-    insert("run_id", serde_yaml_ng::Value::String(run_id.to_owned()));
+    if started_at.is_none() {
+        insert("run_id", serde_yaml_ng::Value::String(run_id.to_owned()));
+    }
     insert(
         "input_checksum",
         serde_yaml_ng::Value::String(source_checksum.to_owned()),
     );
+    if let Some(started_at) = started_at {
+        insert(
+            "started_at",
+            serde_yaml_ng::Value::String(started_at.to_owned()),
+        );
+    }
     serde_yaml_ng::Value::Mapping(mapping)
 }
 
@@ -884,21 +1074,22 @@ pub struct Sidecar {
 /// is extracted text, not authored knowledge, so the import cannot mint observations or
 /// relations from a document's contents.
 #[must_use]
-pub fn build_sidecar(
-    source_relative: &str,
-    extraction: &Extraction,
-    source_checksum: &str,
-) -> Sidecar {
-    let title = source_relative
+pub fn build_sidecar(source: &SourceIdentity<'_>, extraction: &Extraction) -> Sidecar {
+    let title = source
+        .file_path
         .rsplit('/')
         .next()
-        .unwrap_or(source_relative)
+        .unwrap_or(source.file_path)
         .to_owned();
-    let sidecar = format!("{source_relative}.md");
+    let sidecar = format!("{}.md", source.file_path);
     let mut frontmatter = serde_yaml_ng::Mapping::new();
     let mut insert = |key: &str, value: serde_yaml_ng::Value| {
         frontmatter.insert(serde_yaml_ng::Value::String(key.to_owned()), value);
     };
+    insert(
+        "schema_version",
+        serde_yaml_ng::Value::String("1".to_owned()),
+    );
     insert("title", serde_yaml_ng::Value::String(title));
     insert(
         "type",
@@ -917,21 +1108,14 @@ pub fn build_sidecar(
         ]),
     );
     insert("bm_parse_semantics", serde_yaml_ng::Value::Bool(false));
-    insert(
-        "source",
-        serde_yaml_ng::Value::String(source_relative.to_owned()),
-    );
-    insert(
-        "source_checksum",
-        serde_yaml_ng::Value::String(source_checksum.to_owned()),
-    );
+    insert("source", source_mapping(source, extraction.format));
     // Upstream 0.24.0 (#1744): the sidecar is linked to the file it came from by a
     // `derived_from` relation, so the graph answers "what was extracted from this?".
     // The relation is authored in the body, which is where the parser reads relations
     // from; it survives even though the extracted text itself is graph-silent.
     insert(
         "derived_from",
-        serde_yaml_ng::Value::String(source_relative.to_owned()),
+        serde_yaml_ng::Value::String(source.file_path.to_owned()),
     );
     if let Some(pdf) = &extraction.pdf {
         // The sidecar carries the extraction summary; the per-page map stays on the
@@ -941,9 +1125,10 @@ pub fn build_sidecar(
     insert(
         "ingestion",
         ingestion_mapping(
-            &run_id(source_relative, source_checksum, extraction),
-            source_checksum,
+            &run_id(source, extraction),
+            source.checksum,
             extraction.format.pipeline_version(),
+            None,
         ),
     );
     let mut document = serde_yaml_ng::Mapping::new();
@@ -967,15 +1152,16 @@ pub fn build_sidecar(
     // The relation line is authored text, not extracted text, so it belongs above the
     // `bm_parse_semantics: false` boundary: a `derived_from` edge is knowledge about the
     // sidecar, while the document's own words are not.
-    body.push_str(&format!("- derived_from [[{source_relative}]]\n\n"));
+    body.push_str(&format!("- derived_from [[{}]]\n\n", source.file_path));
     if !extraction.extracted
         && let Some(hint) = extraction.format.extractor_hint()
     {
         // Not an empty body: an empty sidecar reads as "this document has no text".
         body.push_str(&format!("> [!warning] Not extracted\n>\n> {hint}\n\n"));
         body.push_str(&format!(
-            "The source file `{source_relative}` was indexed, but its text is not in this \
-             note.\n"
+            "The source file `{}` was indexed, but its text is not in this \
+             note.\n",
+            source.file_path
         ));
     } else {
         body.push_str(&extraction.text);
@@ -995,13 +1181,12 @@ pub fn build_sidecar(
 /// small while the run note carries the detail.
 #[must_use]
 pub fn build_run_note(
-    source_relative: &str,
+    source: &SourceIdentity<'_>,
     extraction: &Extraction,
-    source_checksum: &str,
     run_id: &str,
 ) -> Sidecar {
     let file_path = format!("document-ingestion-runs/{run_id}.md");
-    let sidecar = build_sidecar(source_relative, extraction, source_checksum);
+    let sidecar = build_sidecar(source, extraction);
     let sidecar_checksum = format!(
         "sha256:{}",
         crate::storage::checksum_bytes(sidecar.content.as_bytes())
@@ -1010,6 +1195,10 @@ pub fn build_run_note(
     let mut insert = |key: &str, value: serde_yaml_ng::Value| {
         mapping.insert(serde_yaml_ng::Value::String(key.to_owned()), value);
     };
+    insert(
+        "schema_version",
+        serde_yaml_ng::Value::String("1".to_owned()),
+    );
     insert("title", serde_yaml_ng::Value::String(run_id.to_owned()));
     insert(
         "type",
@@ -1027,18 +1216,7 @@ pub fn build_run_note(
         ]),
     );
     insert("bm_parse_semantics", serde_yaml_ng::Value::Bool(false));
-    insert(
-        "source",
-        serde_yaml_ng::Value::String(source_relative.to_owned()),
-    );
-    insert(
-        "source_checksum",
-        serde_yaml_ng::Value::String(source_checksum.to_owned()),
-    );
-    insert(
-        "format",
-        serde_yaml_ng::Value::String(extraction.format.kind().to_owned()),
-    );
+    insert("source", source_mapping(source, extraction.format));
     if let Some(pdf) = &extraction.pdf {
         // The full record, page map included, lives here and only here.
         insert("extraction", pdf_extraction_mapping(pdf, true));
@@ -1047,22 +1225,33 @@ pub fn build_run_note(
         "ingestion",
         ingestion_mapping(
             run_id,
-            source_checksum,
+            source.checksum,
             extraction.format.pipeline_version(),
+            Some(source.started_at),
         ),
     );
     let mut raw = serde_yaml_ng::Mapping::new();
     raw.insert(
+        serde_yaml_ng::Value::String("kind".to_owned()),
+        serde_yaml_ng::Value::String("raw_extraction".to_owned()),
+    );
+    raw.insert(
         serde_yaml_ng::Value::String("checksum".to_owned()),
+        serde_yaml_ng::Value::String(sidecar_checksum.clone()),
+    );
+    raw.insert(
+        serde_yaml_ng::Value::String("storage_version_id".to_owned()),
         serde_yaml_ng::Value::String(sidecar_checksum),
     );
-    if let Some(pdf) = &extraction.pdf {
-        raw.insert(
-            serde_yaml_ng::Value::String("created_at".to_owned()),
-            serde_yaml_ng::Value::String(pdf.extracted_at.clone()),
-        );
-    }
+    raw.insert(
+        serde_yaml_ng::Value::String("created_at".to_owned()),
+        serde_yaml_ng::Value::String(timestamp()),
+    );
     let mut output = serde_yaml_ng::Mapping::new();
+    output.insert(
+        serde_yaml_ng::Value::String("document_entity_external_id".to_owned()),
+        serde_yaml_ng::Value::String(source.document_external_id()),
+    );
     output.insert(
         serde_yaml_ng::Value::String("document_file_path".to_owned()),
         serde_yaml_ng::Value::String(sidecar.file_path.clone()),
@@ -1072,42 +1261,30 @@ pub fn build_run_note(
         serde_yaml_ng::Value::Mapping(raw),
     );
     insert("output", serde_yaml_ng::Value::Mapping(output));
-    insert(
-        "extracted",
-        serde_yaml_ng::Value::Bool(extraction.extracted),
-    );
-    insert(
-        "truncated",
-        serde_yaml_ng::Value::Bool(extraction.truncated),
-    );
-    if let Some(count) = extraction.line_count {
-        insert("source_lines", serde_yaml_ng::Value::from(count));
-    }
     let mut content = format!(
         "---\n{}---\n\n",
         crate::markdown::serialize::dump_yaml(&mapping)
     );
 
-    content.push_str("# Ingestion run\n\n");
-    content.push_str(&format!("- source: `{source_relative}`\n"));
-    content.push_str(&format!("- sidecar: `{source_relative}.md`\n"));
-    content.push_str(&format!("- checksum: `{source_checksum}`\n"));
-    if !extraction.extracted
-        && let Some(hint) = extraction.format.extractor_hint()
-    {
-        content.push_str(&format!("- status: not extracted\n\n> {hint}\n"));
-    } else {
-        content.push_str("- status: extracted\n");
-        if let Some(pdf) = &extraction.pdf {
-            content.push_str(&format!(
-                "- pages: {} ({} with text, {} need OCR)\n",
-                pdf.page_count,
-                pdf.extracted_page_count,
-                pdf.pages_needing_ocr.len()
-            ));
-        }
-    }
+    content.push_str(&format!(
+        "This note records the text extraction of {}. The extracted text is in {}.\n",
+        run_note_link(source.file_path, "the source file"),
+        run_note_link(&sidecar.file_path, "the document note"),
+    ));
     Sidecar { file_path, content }
+}
+
+/// Link a path from the permanent run-note body, or name it when a wikilink
+/// would break on the path's delimiters.
+fn run_note_link(file_path: &str, description: &str) -> String {
+    if ["[[", "]]", "|", "\n", "\r"]
+        .iter()
+        .any(|token| file_path.contains(token))
+    {
+        format!("{description} (path in frontmatter)")
+    } else {
+        format!("[[{file_path}]]")
+    }
 }
 
 fn yaml_string(mapping: &serde_yaml_ng::Mapping, key: &str) -> Option<String> {
@@ -1140,7 +1317,10 @@ pub fn sidecar_is_unchanged(
     let Ok(Some((frontmatter, _))) = crate::markdown::serialize::split_frontmatter(existing) else {
         return false;
     };
-    if yaml_string(&frontmatter, "source_checksum").as_deref() != Some(source_checksum) {
+    let recorded_source_checksum = yaml_mapping(&frontmatter, "source")
+        .and_then(|source| yaml_string(source, "checksum"))
+        .or_else(|| yaml_string(&frontmatter, "source_checksum"));
+    if recorded_source_checksum.as_deref() != Some(source_checksum) {
         return false;
     }
     let Some(ingestion) = yaml_mapping(&frontmatter, "ingestion") else {
@@ -1176,10 +1356,12 @@ pub fn recorded_run_id(existing: &str) -> Option<String> {
         .ok()
         .flatten()?;
     let run_id = yaml_string(yaml_mapping(&frontmatter, "ingestion")?, "run_id")?;
-    let hex = run_id.strip_prefix("run-")?;
     // Keep a hand-written `run_id` from steering the check at an arbitrary path.
-    (hex.len() == 16 && hex.chars().all(|character| character.is_ascii_hexdigit()))
-        .then_some(run_id)
+    // Accept the reference-shaped UUID and the port's older `run-<hex>` ids.
+    let legacy = run_id
+        .strip_prefix("run-")
+        .is_some_and(|hex| hex.len() == 16 && hex.chars().all(|c| c.is_ascii_hexdigit()));
+    (Uuid::parse_str(&run_id).is_ok() || legacy).then_some(run_id)
 }
 
 /// Whether a run note records the exact sidecar bytes now on disk.
@@ -1208,11 +1390,11 @@ pub fn run_note_records_sidecar(run_note: &str, sidecar: &str) -> bool {
 ///
 /// A file the import did not write — a hand-authored note, or one someone enriched with
 /// observations — is left alone. Only a note this importer produced (recognisable by its
-/// `bm_parse_semantics: false` and `source_checksum`) may be replaced.
+/// `bm_parse_semantics: false` and a source checksum) may be replaced.
 #[must_use]
 pub fn is_replaceable(existing: &str) -> bool {
     existing.contains("bm_parse_semantics: false")
-        && existing.contains("source_checksum:")
+        && (existing.contains("source_checksum:") || existing.contains("source:"))
         && existing.contains("type: extracted_text")
 }
 
@@ -1347,10 +1529,20 @@ mod tests {
         );
     }
 
+    fn source<'a>(file_path: &'a str, checksum: &'a str) -> SourceIdentity<'a> {
+        SourceIdentity {
+            project_permalink: "oracle",
+            file_path,
+            checksum,
+            size_bytes: 123,
+            started_at: "2026-12-13T00:00:00.000000Z",
+        }
+    }
+
     #[test]
     fn a_sidecar_marks_itself_as_not_parseable() {
         let extraction = extract_csv("a,b\n1,2\n");
-        let sidecar = build_sidecar("data/table.csv", &extraction, "abc");
+        let sidecar = build_sidecar(&source("data/table.csv", "sha256:abc"), &extraction);
         assert_eq!(sidecar.file_path, "data/table.csv.md");
         assert!(
             sidecar.content.contains("bm_parse_semantics: false"),
@@ -1361,9 +1553,11 @@ mod tests {
             "the note is still an extracted_text sidecar"
         );
         assert!(
-            sidecar.content.contains("source: data/table.csv"),
+            sidecar.content.contains("file_path: data/table.csv"),
             "the sidecar records its source"
         );
+        assert!(sidecar.content.contains("checksum: sha256:abc"));
+        assert!(sidecar.content.contains("schema_version: '1'"));
         assert!(
             sidecar.content.contains("| a | b |"),
             "the CSV rows must render as a Markdown table"
@@ -1421,7 +1615,7 @@ mod tests {
             extracted: false,
             pdf: None,
         };
-        let sidecar = build_sidecar("docs/report.docx", &extraction, "abc");
+        let sidecar = build_sidecar(&source("docs/report.docx", "sha256:abc"), &extraction);
         assert!(
             sidecar.content.contains("Not extracted"),
             "{}",
@@ -1451,7 +1645,7 @@ mod tests {
     #[test]
     fn an_extracted_pdf_sidecar_carries_the_text_instead_of_the_warning() {
         let extraction = sample_pdf_extraction("page text");
-        let sidecar = build_sidecar("docs/report.pdf", &extraction, "abc");
+        let sidecar = build_sidecar(&source("docs/report.pdf", "sha256:abc"), &extraction);
         assert!(sidecar.content.contains("page text"), "{}", sidecar.content);
         assert!(
             !sidecar.content.contains("Not extracted"),
@@ -1496,13 +1690,16 @@ mod tests {
             sidecar.content
         );
         assert!(sidecar.content.contains("kind: pdf"), "{}", sidecar.content);
+        assert!(sidecar.content.contains("media_type: application/pdf"));
+        assert!(sidecar.content.contains("entity_external_id: "));
     }
 
     #[test]
     fn the_run_note_carries_the_full_pdf_record_and_page_map() {
         let extraction = sample_pdf_extraction("page text");
-        let sidecar = build_sidecar("docs/report.pdf", &extraction, "abc");
-        let run = build_run_note("docs/report.pdf", &extraction, "abc", "run-123");
+        let source = source("docs/report.pdf", "sha256:abc");
+        let sidecar = build_sidecar(&source, &extraction);
+        let run = build_run_note(&source, &extraction, "run-123");
         assert!(
             run.content.contains("page_map:"),
             "the run note is the map's home: {}",
@@ -1524,8 +1721,35 @@ mod tests {
             run.content
         );
         assert!(
-            run.content.contains("input_checksum: abc"),
+            run.content.contains("input_checksum: sha256:abc"),
             "the run note records the source checksum: {}",
+            run.content
+        );
+        assert!(
+            run.content
+                .contains("started_at: '2026-12-13T00:00:00.000000Z'"),
+            "the run state records when extraction started: {}",
+            run.content
+        );
+        assert!(
+            run.content.contains("document_entity_external_id: "),
+            "the run note records the generated document identity: {}",
+            run.content
+        );
+        assert!(
+            run.content.contains("kind: raw_extraction"),
+            "the raw revision declares its kind: {}",
+            run.content
+        );
+        assert!(
+            run.content.contains("storage_version_id: sha256:"),
+            "the raw revision records the physical sidecar checksum: {}",
+            run.content
+        );
+        assert!(
+            run.content
+                .contains("This note records the text extraction of [[docs/report.pdf]]"),
+            "the run-note body links the source: {}",
             run.content
         );
         assert!(
@@ -1772,18 +1996,23 @@ mod tests {
     #[test]
     fn the_run_note_records_provenance() {
         let extraction = extract_csv("a,b\n1,2\n");
-        let run = build_run_note("data/table.csv", &extraction, "abc", "run-123");
+        let source = source("data/table.csv", "sha256:abc");
+        let run = build_run_note(&source, &extraction, "run-123");
         assert_eq!(run.file_path, "document-ingestion-runs/run-123.md");
+        assert!(
+            run.content.contains("schema_version: '1'"),
+            "a run note declares the envelope version"
+        );
         assert!(
             run.content.contains("type: document_ingestion_run"),
             "a run note declares its own type"
         );
         assert!(
-            run.content.contains("status: extracted"),
-            "the run note records that extraction succeeded"
+            run.content.contains("stage: raw"),
+            "the run note records the raw stage"
         );
         assert!(
-            run.content.contains("checksum: `abc`"),
+            run.content.contains("input_checksum: sha256:abc"),
             "the run note records the source checksum"
         );
     }
@@ -1791,22 +2020,29 @@ mod tests {
     #[test]
     fn a_run_id_is_stable_for_one_source_revision() {
         let extraction = extract_csv("a\n1\n");
-        let first = run_id("data/table.csv", "abc", &extraction);
-        let second = run_id("data/table.csv", "abc", &extraction);
+        let identity_source = source("data/table.csv", "sha256:abc");
+        let first = run_id(&identity_source, &extraction);
+        let second = run_id(&identity_source, &extraction);
         assert_eq!(first, second);
         // A changed source gets a new run, so the old one is not silently overwritten.
-        assert_ne!(first, run_id("data/table.csv", "def", &extraction));
+        assert_ne!(
+            first,
+            run_id(&source("data/table.csv", "sha256:def"), &extraction)
+        );
+        assert!(Uuid::parse_str(&first).is_ok(), "{first}");
     }
 
     #[test]
     fn a_pdf_run_id_covers_the_extraction_identity() {
         let extraction = sample_pdf_extraction("page text");
-        let first = run_id("docs/report.pdf", "abc", &extraction);
+        let source = source("docs/report.pdf", "sha256:abc");
+        let first = run_id(&source, &extraction);
+        assert!(Uuid::parse_str(&first).is_ok(), "{first}");
         let mut upgraded = extraction.clone();
         upgraded.pdf.as_mut().expect("pdf").options_hash = format!("sha256:{}", "0".repeat(64));
         assert_ne!(
             first,
-            run_id("docs/report.pdf", "abc", &upgraded),
+            run_id(&source, &upgraded),
             "an options change must start a new run"
         );
         // A different clock reading is not a different extraction identity.
@@ -1814,20 +2050,28 @@ mod tests {
         reextracted.pdf.as_mut().expect("pdf").extracted_at =
             "2026-12-14T00:00:00.000000Z".to_owned();
         reextracted.pdf.as_mut().expect("pdf").duration_ms = 99;
-        assert_eq!(first, run_id("docs/report.pdf", "abc", &reextracted));
+        assert_eq!(first, run_id(&source, &reextracted));
     }
 
     #[test]
     fn a_sidecar_is_unchanged_only_for_the_same_extraction_identity() {
         let extraction = sample_pdf_extraction("page text");
-        let sidecar = build_sidecar("docs/report.pdf", &extraction, "abc");
-        assert!(sidecar_is_unchanged(&sidecar.content, &extraction, "abc"));
-        assert!(!sidecar_is_unchanged(&sidecar.content, &extraction, "def"));
+        let sidecar = build_sidecar(&source("docs/report.pdf", "sha256:abc"), &extraction);
+        assert!(sidecar_is_unchanged(
+            &sidecar.content,
+            &extraction,
+            "sha256:abc"
+        ));
+        assert!(!sidecar_is_unchanged(
+            &sidecar.content,
+            &extraction,
+            "sha256:def"
+        ));
 
         let mut upgraded = extraction.clone();
         upgraded.pdf.as_mut().expect("pdf").options_hash = format!("sha256:{}", "0".repeat(64));
         assert!(
-            !sidecar_is_unchanged(&sidecar.content, &upgraded, "abc"),
+            !sidecar_is_unchanged(&sidecar.content, &upgraded, "sha256:abc"),
             "an engine/options change is not an unchanged re-run"
         );
     }
@@ -1835,9 +2079,9 @@ mod tests {
     #[test]
     fn a_sidecar_names_a_plausible_run_id() {
         let extraction = sample_pdf_extraction("page text");
-        let sidecar = build_sidecar("docs/report.pdf", &extraction, "abc");
+        let sidecar = build_sidecar(&source("docs/report.pdf", "sha256:abc"), &extraction);
         let run_id = recorded_run_id(&sidecar.content).expect("the sidecar names its run");
-        assert!(run_id.starts_with("run-"), "{run_id}");
+        assert!(Uuid::parse_str(&run_id).is_ok(), "{run_id}");
         assert!(
             recorded_run_id("---\ningestion:\n  run_id: ../../etc/passwd\n---\n").is_none(),
             "a hand-written run id must not steer the run-note lookup"
@@ -1846,7 +2090,7 @@ mod tests {
 
     #[test]
     fn only_an_imported_sidecar_is_replaceable() {
-        let imported = build_sidecar("a.csv", &extract_csv("a\n1\n"), "abc");
+        let imported = build_sidecar(&source("a.csv", "sha256:abc"), &extract_csv("a\n1\n"));
         assert!(
             is_replaceable(&imported.content),
             "a note this importer wrote may be replaced"

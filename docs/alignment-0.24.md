@@ -147,10 +147,11 @@ Each of these is a deliberate difference, not a gap:
   sidecar carries the extraction summary, and the run note is the only home of the full
   page map (`unit: unicode_code_point`). The summary records the engine, engine version,
   extraction profile, canonical `options_hash`, classification, status, `extracted_at`,
-  `duration_ms`, page/OCR counts and layout diagnostics. The run id hashes the source
-  checksum and pipeline version plus, for PDFs, the engine, version, profile and options
-  hash, so an engine upgrade or a limit change starts a new run instead of reusing an
-  older provenance record. The map measures the extractor body; the port's authored
+  `duration_ms`, page/OCR counts and layout diagnostics. The run id is a UUIDv5 over the
+  source entity id, source checksum and pipeline version plus, for PDFs, the engine,
+  version, profile and options hash, so an engine upgrade or a limit change starts a new
+  run instead of reusing an older provenance record. The map measures the extractor body;
+  the port's authored
   `derived_from` line sits above it and is not part of a range. Office files still try
   `markitdown`/`pandoc`/`textutil`; when none is installed the sidecar records that
   explicitly, naming the missing tool. An empty sidecar would read as "this document has
@@ -182,13 +183,14 @@ degradations, is in [pdf-ingestion.md](pdf-ingestion.md).
 | Source/page/output bounds | Aligned: 10 MiB, 100 pages, 5 MiB. |
 | Extraction summary (`options_hash`, timestamps, duration, confidence, layout flags) | Aligned. |
 | Page map on the run note only | Aligned: Unicode code-point ranges, body length and SHA-256, OCR markers keep a range. |
-| Deterministic run identity over extraction inputs | Aligned semantically; the port keeps a readable `run-<hex>` id instead of a reference UUID. |
+| Deterministic run identity over extraction inputs | Aligned: UUIDv5 over the reference identity inputs; the source entity id is deterministic for the unindexed PDF. |
 | Unchanged re-import no-op; changed engine/options/source starts a new run | Aligned. |
 | Protect an edited or enriched sidecar | Aligned through the run note checksum; `--replace` is a port-only override. |
 | Process isolation (memory, wall clock, CPU, concurrency) | Difference: in-process panic containment, documented above. |
+| Options hash scope | Difference: hashes the three enforced limits; the reference hashes its full worker-limit object. |
 | Source PDF as an indexed file entity and `derived_from` graph edge | Open: H1 non-Markdown indexing remains deferred; the body link is present but the source file is not an entity. |
-| Source identity object (`source.file_path`, media type, entity id, size) | Partial: the port keeps `source`/`source_checksum` strings; the entity-backed object depends on H1. |
-| Sidecar/run-note envelope (`schema_version`, `started_at`, entity id, raw revision kind, storage version) | Partial: the extraction summary, ingestion input/run id, raw checksum and timestamp are present; the remaining envelope fields depend on the entity-backed source identity. |
+| Source identity object (`source.file_path`, media type, entity id, size) | Aligned shape: the object carries kind, media type, deterministic entity id, path, checksum, size and storage ETag; the entity row itself depends on H1. |
+| Sidecar/run-note envelope (`schema_version`, `started_at`, entity id, raw revision kind, storage version) | Aligned shape: schema version, source object, run state, document id, raw revision kind and storage version are present; citation sources remain open. |
 | Provenance relation origin | Partial: the port writes an authored `derived_from` field/line; the reference projects the relation from `source.entity_external_id`. |
 | Page citations (`locator`, `sources`, footnotes) | Open: the reference path is document enrichment; the local import does not run that pass. |
 | PDF metadata (title/author/subject/keywords) | Not persisted by the reference summary either; the note title is the source file name. |
