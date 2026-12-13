@@ -1612,6 +1612,87 @@ mod tests {
     }
 
     #[test]
+    fn a_complex_pdf_records_layout_diagnostics_and_degrades_predictably() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/documents/complex-report.pdf");
+        let extraction = extract(&path, DocumentFormat::Pdf).expect("the fixture must extract");
+        let pdf = extraction.pdf.expect("PDF provenance");
+
+        assert_eq!(pdf.classification, "text_based");
+        assert_eq!(pdf.page_count, 3);
+        assert_eq!(pdf.extracted_page_count, 3);
+        assert_eq!(pdf.status(), "complete");
+        assert!(pdf.has_tables, "the table must be detected");
+        assert!(pdf.has_columns, "the two-column section must be detected");
+        assert!((pdf.confidence - 1.0).abs() < f32::EPSILON);
+
+        // Headings, inline emphasis and ordinary paragraphs survive.
+        assert!(extraction.text.contains("# Quarterly Platform Report"));
+        assert!(extraction.text.contains("## Metrics"));
+        assert!(extraction.text.contains("**streaming archive**"));
+        assert!(extraction.text.contains("*Scope:*"));
+
+        // Table body rows survive. The header cells are currently emitted as
+        // headings, so this fixture pins a known pdf-inspector degradation.
+        assert!(extraction.text.contains("### Metric Q1"));
+        assert!(extraction.text.contains("### Q2 Q3 Change"));
+        assert!(
+            extraction
+                .text
+                .contains("|Documents ingested|12,400|18,900|27,300|+44.4%|")
+        );
+        assert!(
+            extraction
+                .text
+                .contains("|Search error rate|0.42%|0.31%|0.18%|-41.9%|")
+        );
+
+        // Lists are flattened and code indentation is lost in this layout.
+        assert!(
+            extraction
+                .text
+                .contains("Introduced page-aware PDF extraction")
+        );
+        assert!(!extraction.text.contains("- Introduced"));
+        assert!(extraction.text.contains("```"));
+        assert!(
+            extraction
+                .text
+                .contains("ingest:\npdf:\nengine: firecrawl/pdf-inspector")
+        );
+
+        // Two-column content is linearized rather than tagged with column markers.
+        assert!(
+            extraction
+                .text
+                .contains("Source files are read once and hashed.")
+        );
+        assert!(
+            extraction
+                .text
+                .contains("Extractors run behind a bounded interface")
+        );
+
+        // The page map still covers every page exactly, despite the layout.
+        assert_eq!(pdf.page_map.body_length, 2334);
+        assert_eq!(
+            pdf.page_map
+                .pages
+                .iter()
+                .map(|page| (page.start, page.end))
+                .collect::<Vec<_>>(),
+            vec![(0, 1741), (1741, 1967), (1967, 2334)]
+        );
+        assert_eq!(
+            pdf.page_map.body_checksum,
+            format!(
+                "sha256:{}",
+                crate::storage::checksum_bytes(extraction.text.as_bytes())
+            )
+        );
+    }
+
+    #[test]
     fn a_scanned_page_becomes_an_ocr_marker_not_a_failure() {
         let pages = vec![
             pdf_inspector::PageMarkdown {

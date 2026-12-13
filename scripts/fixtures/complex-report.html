@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  @page { size: A4; margin: 18mm 16mm; }
+  body {
+    font-family: Helvetica, Arial, sans-serif;
+    color: #111;
+    font-size: 10.5pt;
+    line-height: 1.45;
+  }
+  h1 { font-size: 24pt; margin: 0 0 2mm; letter-spacing: -0.02em; }
+  h2 { font-size: 14pt; margin: 7mm 0 2mm; border-bottom: 0.5pt solid #bbb; padding-bottom: 1mm; }
+  h3 { font-size: 11.5pt; margin: 4mm 0 1.5mm; }
+  p { margin: 0 0 3mm; }
+  .meta { color: #555; font-size: 9pt; margin-bottom: 6mm; }
+  table { width: 100%; border-collapse: collapse; margin: 2mm 0 5mm; font-size: 9.5pt; }
+  th, td { border: 0.5pt solid #999; padding: 2mm 2.5mm; text-align: left; }
+  th { background: #eee; font-weight: 700; }
+  ul { margin: 1mm 0 4mm 5mm; padding: 0; }
+  li { margin-bottom: 1.5mm; }
+  pre {
+    background: #f4f4f4;
+    border: 0.5pt solid #ccc;
+    border-radius: 1.5mm;
+    padding: 3mm;
+    font: 8.5pt/1.4 "Courier New", monospace;
+    white-space: pre-wrap;
+  }
+  .columns { column-count: 2; column-gap: 10mm; }
+  .columns p { margin-bottom: 2.5mm; }
+  .page-break { break-before: page; }
+  .caption { color: #555; font-size: 8.5pt; margin-top: -3mm; }
+</style>
+</head>
+<body>
+  <h1>Quarterly Platform Report</h1>
+  <div class="meta">Prepared for the engineering review · Q3 2026 · Internal</div>
+
+  <h2>Overview</h2>
+  <p>
+    The platform migrated its ingestion pipeline to a <strong>streaming archive</strong>.
+    Throughput increased while p95 latency fell. This report summarizes the metrics,
+    notable changes, and the configuration shipped in the release.
+  </p>
+  <p>
+    <em>Scope:</em> document ingestion, indexing, and retrieval. Billing and identity
+    services are covered in a separate report.
+  </p>
+
+  <h2>Metrics</h2>
+  <table>
+    <thead>
+      <tr><th>Metric</th><th>Q1</th><th>Q2</th><th>Q3</th><th>Change</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Documents ingested</td><td>12,400</td><td>18,900</td><td>27,300</td><td>+44.4%</td></tr>
+      <tr><td>p95 ingest latency</td><td>820 ms</td><td>690 ms</td><td>540 ms</td><td>-21.7%</td></tr>
+      <tr><td>Index size</td><td>4.1 GB</td><td>5.8 GB</td><td>7.2 GB</td><td>+24.1%</td></tr>
+      <tr><td>Search error rate</td><td>0.42%</td><td>0.31%</td><td>0.18%</td><td>-41.9%</td></tr>
+    </tbody>
+  </table>
+  <div class="caption">Table 1. Platform metrics by quarter.</div>
+
+  <h2>Highlights</h2>
+  <ul>
+    <li>Introduced page-aware PDF extraction with per-page provenance.</li>
+    <li>Reduced re-indexing work by reusing unchanged source checksums.</li>
+    <li>Added hybrid search evaluation for Chinese and English queries.</li>
+    <li>Retired the legacy batch importer.</li>
+  </ul>
+
+  <h2>Architecture</h2>
+  <div class="columns">
+    <p>
+      Source files are read once and hashed. Extractors run behind a bounded interface
+      and emit canonical Markdown plus structured provenance. The writer records a
+      deterministic run identity before accepting a note.
+    </p>
+    <p>
+      The index remains derived: a rebuild can reconstruct every text and vector row
+      from the vault. Retrieval combines full-text and vector candidates, then applies
+      metadata filters before ranking the merged result set.
+    </p>
+    <p>
+      Generated notes are marked so they cannot mint observations or relations from
+      extracted text. Provenance edges are written explicitly by the ingestion layer.
+    </p>
+    <p>
+      Observability uses structured traces around extraction, write, and index steps;
+      failures leave the source untouched and surface a stable error code.
+    </p>
+  </div>
+
+  <h2>Configuration</h2>
+  <pre>ingest:
+  pdf:
+    engine: firecrawl/pdf-inspector
+    max_source_bytes: 10485760
+    max_pages: 100
+    max_output_bytes: 5242880
+  write:
+    bm_parse_semantics: false
+    protect_edited_sidecars: true</pre>
+
+  <div class="page-break"></div>
+  <h2>Appendix: Rollout Plan</h2>
+  <table>
+    <thead>
+      <tr><th>Stage</th><th>Owner</th><th>Exit criteria</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Canary</td><td>Ingest</td><td>24 hours without a write failure</td></tr>
+      <tr><td>Regional</td><td>Platform</td><td>p95 latency within 10% of baseline</td></tr>
+      <tr><td>Global</td><td>Release</td><td>No increase in search error rate</td></tr>
+    </tbody>
+  </table>
+  <p>
+    Rollback is a configuration flip. The derived index can be rebuilt from the vault
+    if a schema regression is detected.
+  </p>
+</body>
+</html>
