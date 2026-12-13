@@ -7602,13 +7602,7 @@ async fn search_command(args: SearchArgs) -> ExitCode {
             "page_size": page.page_size,
         })),
         Err(error) => {
-            // Keep the historical prefix per path; unifying it changes stderr and
-            // is a separate, user-visible decision.
-            if semantic {
-                eprintln!("Error: search failed: {error}");
-            } else {
-                eprintln!("search failed: {error}");
-            }
+            eprintln!("Error: search failed: {error}");
             ExitCode::FAILURE
         }
     }
