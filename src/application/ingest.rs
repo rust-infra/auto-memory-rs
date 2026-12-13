@@ -5,16 +5,24 @@
 //! note under `document-ingestion-runs/`, so the extracted text is searchable and its
 //! provenance is recorded.
 //!
-//! The port keeps the same contract without shelling out to `pdf-inspector` or
-//! `markitdown`:
+//! The port keeps the same contract:
 //!
 //! - **CSV** renders a bounded preview of its rows, with strict UTF-8.
 //! - **Text-like** formats (`.txt`, `.log`, `.org`) are copied through.
-//! - **PDF, Word, PowerPoint and Excel** are recognised but their text cannot be extracted
-//!   without a converter, so the sidecar records that rather than pretending the file was
-//!   empty. That distinction matters: an empty sidecar reads as "this document has no
-//!   text", which is a lie, while an explicit "not extracted" note tells the caller to
-//!   install the converter.
+//! - **PDF** is extracted in-process by Firecrawl's `pdf-inspector`, the same native
+//!   engine the reference runs in a bounded subprocess. The body keeps the reference's
+//!   page markers: `<!-- Page N -->` before each page with a text layer and
+//!   `<!-- Page N: OCR required -->` for a page that needs OCR. The complete per-page
+//!   map is recorded on the run note; the sidecar carries only a summary, so a
+//!   400-page PDF does not repeat its offsets on every read.
+//! - **Word, PowerPoint and Excel** still need an external converter (`markitdown`,
+//!   `pandoc` or `textutil`). When none is installed the sidecar records that rather
+//!   than pretending the file was empty. An empty sidecar reads as "this document has
+//!   no text", which is a lie, while an explicit "not extracted" note tells the caller
+//!   to install the converter.
+//!
+//! PDF extraction is contained: a malformed file returns an error instead of aborting
+//! the process, and the source, page and output bounds match the reference's.
 //!
 //! Three properties the reference promises and this module keeps:
 //!
@@ -24,8 +32,11 @@
 //!   sidecar's body is marked `bm_parse_semantics: false`, so the parser treats it as
 //!   text rather than knowledge.
 
+use std::cell::Cell;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Once;
 
 use serde::{Deserialize, Serialize};
 
@@ -40,6 +51,30 @@ pub const CSV_PREVIEW_ROWS: usize = 200;
 /// How many characters of a text file the sidecar copies.
 pub const TEXT_PREVIEW_CHARS: usize = 40_000;
 
+/// The reference's bound on one PDF source.
+pub const PDF_MAX_SOURCE_BYTES: usize = 10 * 1024 * 1024;
+
+/// The reference's bound on one PDF extraction.
+pub const PDF_MAX_PAGES: u32 = 100;
+
+/// The reference's bound on the Markdown one PDF extraction may produce.
+pub const PDF_MAX_OUTPUT_BYTES: usize = 5 * 1024 * 1024;
+
+/// The extraction engine recorded on every PDF sidecar and run note.
+pub const PDF_ENGINE: &str = "firecrawl/pdf-inspector";
+
+/// The pinned engine version, kept in step with `Cargo.toml` by a test.
+///
+/// It is part of the note's provenance, so an engine upgrade must be a
+/// deliberate edit rather than a silent `cargo update`.
+pub const PDF_ENGINE_VERSION: &str = "1.27.2";
+
+/// The extraction profile: page map included, matching the reference's v2.
+pub const PDF_EXTRACTION_PROFILE: &str = "pdf-inspector-v2";
+
+/// The raw pipeline version recorded on the ingestion-run note.
+pub const PDF_PIPELINE_VERSION: &str = "pdf-inspector-raw-v1";
+
 /// The format a document was recognised as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -48,7 +83,7 @@ pub enum DocumentFormat {
     Csv,
     /// Plain text or a text-like format.
     Text,
-    /// PDF, which needs an external extractor.
+    /// PDF, read by the bundled `pdf-inspector` engine.
     Pdf,
     /// A Word document.
     Word,
@@ -89,18 +124,16 @@ impl DocumentFormat {
     /// Whether the port can extract this format's text.
     #[must_use]
     pub fn is_extractable(self) -> bool {
-        matches!(self, Self::Csv | Self::Text)
+        // PDF is extracted in-process; the Office formats still need a converter
+        // and report why in their sidecar.
+        matches!(self, Self::Csv | Self::Text | Self::Pdf)
     }
 
     /// Why the format cannot be extracted, for the sidecar's note.
     #[must_use]
     pub fn extractor_hint(self) -> Option<&'static str> {
         match self {
-            Self::Csv | Self::Text => None,
-            Self::Pdf => Some(
-                "PDF text extraction needs `pdf-inspector`, which this build does not \
-                 bundle. Install it and re-run the import to fill this sidecar.",
-            ),
+            Self::Csv | Self::Text | Self::Pdf => None,
             Self::Word | Self::PowerPoint | Self::Excel => Some(
                 "Office text extraction needs Microsoft's `markitdown`, which this build \
                  does not bundle. Install it and re-run the import to fill this sidecar.",
@@ -109,8 +142,68 @@ impl DocumentFormat {
     }
 }
 
-/// One extracted document, ready to be written as a sidecar note.
+/// One half-open range of Unicode code points in the extracted body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageRange {
+    /// One-based physical page number.
+    pub page: u32,
+    /// Start offset, in Unicode code points.
+    pub start: usize,
+    /// End offset (exclusive), in Unicode code points.
+    pub end: usize,
+}
+
+/// The physical pages the extracted body covers, bound to its exact text.
+///
+/// The offsets describe [`Extraction::text`] — the extractor's body — not the
+/// serialized note: the sidecar's provenance line and frontmatter are outside it.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageMap {
+    /// `sha256:<hex>` of the body's UTF-8 bytes.
+    pub body_checksum: String,
+    /// Length of the body in Unicode code points.
+    pub body_length: usize,
+    /// One range per physical page, in page order.
+    pub pages: Vec<PageRange>,
+}
+
+/// What the bundled PDF engine reported about one extraction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PdfExtraction {
+    /// The engine's classification: `text_based`, `scanned`, `image_based` or `mixed`.
+    pub classification: &'static str,
+    /// Physical page count.
+    pub page_count: u32,
+    /// Pages with a usable text layer.
+    pub extracted_page_count: u32,
+    /// One-based pages that need OCR, sorted and unique.
+    pub pages_needing_ocr: Vec<u32>,
+    /// Detection confidence, rounded to four decimal places.
+    pub confidence: f32,
+    /// Whether the engine saw broken font encodings in the text.
+    pub has_encoding_issues: bool,
+    /// Whether the engine detected tables.
+    pub has_tables: bool,
+    /// Whether the engine detected multi-column layouts.
+    pub has_columns: bool,
+    /// The per-page map, stored on the run note.
+    pub page_map: PageMap,
+}
+
+impl PdfExtraction {
+    /// The extraction status: `needs_ocr` when any page lacks a text layer.
+    #[must_use]
+    pub fn status(&self) -> &'static str {
+        if self.pages_needing_ocr.is_empty() {
+            "complete"
+        } else {
+            "needs_ocr"
+        }
+    }
+}
+
+/// One extracted document, ready to be written as a sidecar note.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Extraction {
     /// The recognised format.
     pub format: DocumentFormat,
@@ -120,8 +213,10 @@ pub struct Extraction {
     pub truncated: bool,
     /// Number of lines the source had, when it is line-oriented.
     pub line_count: Option<usize>,
-    /// Whether text was actually produced (a PDF/Office file may need an external tool).
+    /// Whether text was actually produced (an Office file may need an external tool).
     pub extracted: bool,
+    /// PDF provenance, when the bundled engine read the file.
+    pub pdf: Option<PdfExtraction>,
 }
 
 /// Extract `source`'s text.
@@ -147,9 +242,10 @@ pub fn extract(source: &Path, format: DocumentFormat) -> Result<Extraction> {
             let text = String::from_utf8_lossy(&bytes).into_owned();
             Ok(extract_text(&text))
         }
+        DocumentFormat::Pdf => extract_pdf(source, &bytes),
         // Recognised but not extractable here: the sidecar records why, rather than
         // claiming the document was empty.
-        other => {
+        other @ (DocumentFormat::Word | DocumentFormat::PowerPoint | DocumentFormat::Excel) => {
             let extracted = extract_external(source, other);
             Ok(match extracted {
                 Some(text) => {
@@ -165,6 +261,7 @@ pub fn extract(source: &Path, format: DocumentFormat) -> Result<Extraction> {
                         truncated,
                         line_count: Some(line_count),
                         extracted: true,
+                        pdf: None,
                     }
                 }
                 None => Extraction {
@@ -173,6 +270,7 @@ pub fn extract(source: &Path, format: DocumentFormat) -> Result<Extraction> {
                     truncated: false,
                     line_count: None,
                     extracted: false,
+                    pdf: None,
                 },
             })
         }
@@ -185,11 +283,6 @@ pub fn extract(source: &Path, format: DocumentFormat) -> Result<Extraction> {
 fn extract_external(source: &Path, format: DocumentFormat) -> Option<String> {
     let path = source.to_string_lossy();
     let attempts: Vec<(&str, Vec<&str>)> = match format {
-        DocumentFormat::Pdf => vec![
-            ("pdftotext", vec![path.as_ref(), "-"]),
-            ("pdf-inspector", vec![path.as_ref()]),
-            ("pdf_inspector", vec![path.as_ref()]),
-        ],
         DocumentFormat::Word => vec![
             ("markitdown", vec![path.as_ref()]),
             ("pandoc", vec![path.as_ref(), "-t", "plain"]),
@@ -201,7 +294,7 @@ fn extract_external(source: &Path, format: DocumentFormat) -> Option<String> {
         DocumentFormat::PowerPoint | DocumentFormat::Excel => {
             vec![("markitdown", vec![path.as_ref()])]
         }
-        DocumentFormat::Csv | DocumentFormat::Text => Vec::new(),
+        DocumentFormat::Csv | DocumentFormat::Text | DocumentFormat::Pdf => Vec::new(),
     };
     attempts.into_iter().find_map(|(program, args)| {
         let output = Command::new(program).args(args).output().ok()?;
@@ -211,6 +304,228 @@ fn extract_external(source: &Path, format: DocumentFormat) -> Option<String> {
         let text = String::from_utf8_lossy(&output.stdout);
         (!text.trim().is_empty()).then(|| text.into_owned())
     })
+}
+
+/// Read a PDF with the bundled engine.
+///
+/// The reference runs the same engine in a bounded child process because it parses
+/// untrusted bytes. This port links it in, so the equivalent containment is a caught
+/// panic plus the same source, page and output bounds. A scanned page is not a
+/// failure: it becomes an `OCR required` marker, and the run note records the pages
+/// that need OCR.
+fn extract_pdf(source: &Path, bytes: &[u8]) -> Result<Extraction> {
+    if bytes.len() > PDF_MAX_SOURCE_BYTES {
+        return Err(Error::InvalidArgument {
+            message: format!(
+                "{} is {} bytes; the PDF source limit is {} bytes",
+                source.display(),
+                bytes.len(),
+                PDF_MAX_SOURCE_BYTES
+            ),
+        });
+    }
+    let (processed, pages) =
+        contained_pdf_extraction(bytes).map_err(|message| Error::InvalidArgument {
+            message: format!("{}: {message}", source.display()),
+        })?;
+
+    // The same invariants the reference's worker checks: every physical page has
+    // exactly one entry, and the document-level and per-page OCR views agree.
+    if pages.pages.len() != processed.page_count as usize {
+        return Err(Error::InvalidArgument {
+            message: format!(
+                "{}: the PDF engine returned {} page entries for {} pages",
+                source.display(),
+                pages.pages.len(),
+                processed.page_count
+            ),
+        });
+    }
+    for (index, page) in pages.pages.iter().enumerate() {
+        if page.page != index as u32 {
+            return Err(Error::InvalidArgument {
+                message: format!(
+                    "{}: the PDF engine returned pages out of order at index {index}",
+                    source.display()
+                ),
+            });
+        }
+    }
+    let mut flagged: Vec<u32> = pages
+        .pages
+        .iter()
+        .filter(|page| page.needs_ocr)
+        .map(|page| page.page + 1)
+        .collect();
+    flagged.sort_unstable();
+    // The reference trusts the per-page pass's document-level view here; the full
+    // pass's `pages_needing_ocr` uses a different heuristic and is not the one the
+    // worker validates.
+    let mut document_level = pages.pages_needing_ocr.clone();
+    document_level.sort_unstable();
+    document_level.dedup();
+    if flagged != document_level {
+        return Err(Error::InvalidArgument {
+            message: format!(
+                "{}: the PDF engine's per-page and document-level OCR views disagree",
+                source.display()
+            ),
+        });
+    }
+
+    let (body, ranges) = compose_pdf_body(&pages.pages);
+    if body.len() > PDF_MAX_OUTPUT_BYTES {
+        return Err(Error::InvalidArgument {
+            message: format!(
+                "{}: extracted text is {} bytes; the PDF output limit is {} bytes",
+                source.display(),
+                body.len(),
+                PDF_MAX_OUTPUT_BYTES
+            ),
+        });
+    }
+    let body_length = body.chars().count();
+    let page_map = PageMap {
+        body_checksum: format!("sha256:{}", crate::storage::checksum_bytes(body.as_bytes())),
+        body_length,
+        pages: ranges,
+    };
+    // The reference's confidence is a float; rounding it to four decimals keeps
+    // the note byte-identical across runs and platforms.
+    let confidence = (processed.confidence * 10_000.0).round() / 10_000.0;
+    let page_count = processed.page_count;
+    let extracted_page_count = page_count - document_level.len() as u32;
+    Ok(Extraction {
+        format: DocumentFormat::Pdf,
+        text: body,
+        truncated: false,
+        line_count: None,
+        extracted: true,
+        pdf: Some(PdfExtraction {
+            classification: pdf_type_name(processed.pdf_type),
+            page_count,
+            extracted_page_count,
+            pages_needing_ocr: document_level,
+            confidence,
+            has_encoding_issues: processed.has_encoding_issues,
+            has_tables: !pages.pages_with_tables.is_empty(),
+            has_columns: !pages.pages_with_columns.is_empty(),
+            page_map,
+        }),
+    })
+}
+
+/// Run the engine's classify, extract and per-page passes with panics contained. A
+/// malformed file must return an error, never abort the process.
+fn contained_pdf_extraction(
+    bytes: &[u8],
+) -> std::result::Result<
+    (
+        pdf_inspector::PdfProcessResult,
+        pdf_inspector::PagesExtractionResult,
+    ),
+    String,
+> {
+    quiet_panics(|| {
+        // Classify first: it is cheap, and a 400-page PDF is refused before the
+        // expensive extraction pass rather than after it.
+        let classification =
+            pdf_inspector::detect_pdf_mem(bytes).map_err(|error| error.to_string())?;
+        if classification.page_count == 0 {
+            return Err("the PDF has no pages".to_owned());
+        }
+        if classification.page_count > PDF_MAX_PAGES {
+            return Err(format!(
+                "the PDF has {} pages; the extraction limit is {PDF_MAX_PAGES}",
+                classification.page_count
+            ));
+        }
+        let processed = pdf_inspector::process_pdf_mem(bytes).map_err(|error| error.to_string())?;
+        if processed.page_count != classification.page_count {
+            return Err("the PDF engine's two passes disagree about the page count".to_owned());
+        }
+        let pages = pdf_inspector::extract_pages_markdown_mem(bytes, None)
+            .map_err(|error| error.to_string())?;
+        Ok((processed, pages))
+    })
+    .map_err(|_| "the PDF parser failed on this file".to_owned())?
+}
+
+/// Compose the canonical per-page body and its page map.
+///
+/// A page with a text layer becomes `<!-- Page N -->` followed by its Markdown; a
+/// page that needs OCR becomes `<!-- Page N: OCR required -->` and keeps its range.
+/// Separators belong to the preceding page and the last page ends with one newline,
+/// so the map partitions the body exactly.
+fn compose_pdf_body(pages: &[pdf_inspector::PageMarkdown]) -> (String, Vec<PageRange>) {
+    let mut body = String::new();
+    let mut ranges = Vec::with_capacity(pages.len());
+    let mut offset = 0usize;
+    let last = pages.len().saturating_sub(1);
+    for (index, page) in pages.iter().enumerate() {
+        let number = page.page + 1;
+        let part = if page.needs_ocr {
+            format!("<!-- Page {number}: OCR required -->")
+        } else {
+            format!("<!-- Page {number} -->\n\n{}", page.markdown.trim())
+        };
+        // Measure the text the note stores: CRLF and CR are normalized first.
+        let normalized = part.replace("\r\n", "\n").replace('\r', "\n");
+        let normalized = if index < last {
+            format!("{normalized}\n\n")
+        } else {
+            format!("{}\n", normalized.trim_end())
+        };
+        let start = offset;
+        offset += normalized.chars().count();
+        body.push_str(&normalized);
+        ranges.push(PageRange {
+            page: number,
+            start,
+            end: offset,
+        });
+    }
+    (body, ranges)
+}
+
+/// The engine's snake_case classification, matching the reference's values.
+fn pdf_type_name(pdf_type: pdf_inspector::PdfType) -> &'static str {
+    use pdf_inspector::PdfType;
+    match pdf_type {
+        PdfType::TextBased => "text_based",
+        PdfType::Scanned => "scanned",
+        PdfType::ImageBased => "image_based",
+        PdfType::Mixed => "mixed",
+    }
+}
+
+thread_local! {
+    /// Set only on the thread running the bundled PDF parser.
+    static QUIET_PANIC: Cell<bool> = const { Cell::new(false) };
+}
+
+static QUIET_PANIC_HOOK: Once = Once::new();
+
+/// Catch a panic from the PDF parser without printing its panic message.
+///
+/// The hook is installed once and consults a thread-local flag, so a panic on any
+/// other thread still reaches the default reporting path.
+fn quiet_panics<T>(run: impl FnOnce() -> T) -> std::thread::Result<T> {
+    QUIET_PANIC_HOOK.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            // `try_with` keeps a panic during thread-local teardown on the
+            // normal reporting path instead of aborting inside the hook.
+            let quiet = QUIET_PANIC.try_with(Cell::get).unwrap_or(false);
+            if !quiet {
+                previous(info);
+            }
+        }));
+    });
+    QUIET_PANIC.with(|quiet| quiet.set(true));
+    let outcome = catch_unwind(AssertUnwindSafe(run));
+    QUIET_PANIC.with(|quiet| quiet.set(false));
+    outcome
 }
 
 /// Render a bounded CSV preview as a Markdown table.
@@ -247,6 +562,7 @@ fn extract_csv(text: &str) -> Extraction {
         truncated,
         line_count: Some(total),
         extracted: true,
+        pdf: None,
     }
 }
 
@@ -289,6 +605,7 @@ fn extract_text(text: &str) -> Extraction {
         truncated,
         line_count: Some(line_count),
         extracted: true,
+        pdf: None,
     }
 }
 
@@ -312,6 +629,139 @@ pub fn run_id(source_relative: &str, checksum: &str) -> String {
     let digest =
         crate::storage::checksum_bytes(format!("{source_relative}\u{0}{checksum}").as_bytes());
     format!("run-{}", &digest[..16])
+}
+
+/// The extraction summary the reference records on an extracted-text sidecar.
+///
+/// `include_page_map` is `false` for the sidecar and `true` for the run note. The
+/// field names follow the reference's `DocumentExtractionV1` contract so a reader
+/// that understands one understands the other; timestamps and durations are
+/// deliberately absent, because the port's notes stay byte-identical across runs.
+fn pdf_extraction_mapping(pdf: &PdfExtraction, include_page_map: bool) -> serde_yaml_ng::Value {
+    let mut mapping = serde_yaml_ng::Mapping::new();
+    let mut insert = |key: &str, value: serde_yaml_ng::Value| {
+        mapping.insert(serde_yaml_ng::Value::String(key.to_owned()), value);
+    };
+    insert(
+        "engine",
+        serde_yaml_ng::Value::String(PDF_ENGINE.to_owned()),
+    );
+    insert(
+        "engine_version",
+        serde_yaml_ng::Value::String(PDF_ENGINE_VERSION.to_owned()),
+    );
+    insert(
+        "profile",
+        serde_yaml_ng::Value::String(PDF_EXTRACTION_PROFILE.to_owned()),
+    );
+    insert(
+        "classification",
+        serde_yaml_ng::Value::String(pdf.classification.to_owned()),
+    );
+    insert(
+        "status",
+        serde_yaml_ng::Value::String(pdf.status().to_owned()),
+    );
+    insert(
+        "page_count",
+        serde_yaml_ng::Value::from(pdf.page_count as usize),
+    );
+    insert(
+        "extracted_page_count",
+        serde_yaml_ng::Value::from(pdf.extracted_page_count as usize),
+    );
+    insert(
+        "requires_ocr",
+        serde_yaml_ng::Value::Bool(!pdf.pages_needing_ocr.is_empty()),
+    );
+    insert(
+        "ocr_page_count",
+        serde_yaml_ng::Value::from(pdf.pages_needing_ocr.len()),
+    );
+    insert(
+        "pages_needing_ocr",
+        serde_yaml_ng::Value::Sequence(
+            pdf.pages_needing_ocr
+                .iter()
+                .map(|page| serde_yaml_ng::Value::from(*page as usize))
+                .collect(),
+        ),
+    );
+    insert(
+        "confidence",
+        serde_yaml_ng::Value::from(f64::from(pdf.confidence)),
+    );
+    insert(
+        "has_encoding_issues",
+        serde_yaml_ng::Value::Bool(pdf.has_encoding_issues),
+    );
+    insert("has_tables", serde_yaml_ng::Value::Bool(pdf.has_tables));
+    insert("has_columns", serde_yaml_ng::Value::Bool(pdf.has_columns));
+    if include_page_map {
+        let mut page_map = serde_yaml_ng::Mapping::new();
+        let mut insert_map = |key: &str, value: serde_yaml_ng::Value| {
+            page_map.insert(serde_yaml_ng::Value::String(key.to_owned()), value);
+        };
+        insert_map(
+            "unit",
+            serde_yaml_ng::Value::String("unicode_code_point".to_owned()),
+        );
+        insert_map(
+            "body_checksum",
+            serde_yaml_ng::Value::String(pdf.page_map.body_checksum.clone()),
+        );
+        insert_map(
+            "body_length",
+            serde_yaml_ng::Value::from(pdf.page_map.body_length),
+        );
+        let pages = pdf
+            .page_map
+            .pages
+            .iter()
+            .map(|range| {
+                let mut entry = serde_yaml_ng::Mapping::new();
+                entry.insert(
+                    serde_yaml_ng::Value::String("page".to_owned()),
+                    serde_yaml_ng::Value::from(range.page as usize),
+                );
+                entry.insert(
+                    serde_yaml_ng::Value::String("start".to_owned()),
+                    serde_yaml_ng::Value::from(range.start),
+                );
+                entry.insert(
+                    serde_yaml_ng::Value::String("end".to_owned()),
+                    serde_yaml_ng::Value::from(range.end),
+                );
+                serde_yaml_ng::Value::Mapping(entry)
+            })
+            .collect();
+        insert_map("pages", serde_yaml_ng::Value::Sequence(pages));
+        insert("page_map", serde_yaml_ng::Value::Mapping(page_map));
+    }
+    serde_yaml_ng::Value::Mapping(mapping)
+}
+
+/// The raw-ingestion state the reference records beside an extraction.
+fn pdf_ingestion_mapping(
+    run_id: &str,
+    source_checksum: &str,
+    pipeline_version: &str,
+) -> serde_yaml_ng::Value {
+    let mut mapping = serde_yaml_ng::Mapping::new();
+    let mut insert = |key: &str, value: serde_yaml_ng::Value| {
+        mapping.insert(serde_yaml_ng::Value::String(key.to_owned()), value);
+    };
+    insert("stage", serde_yaml_ng::Value::String("raw".to_owned()));
+    insert(
+        "pipeline_version",
+        serde_yaml_ng::Value::String(pipeline_version.to_owned()),
+    );
+    insert("run_id", serde_yaml_ng::Value::String(run_id.to_owned()));
+    insert(
+        "input_checksum",
+        serde_yaml_ng::Value::String(source_checksum.to_owned()),
+    );
+    serde_yaml_ng::Value::Mapping(mapping)
 }
 
 /// The sidecar note's frontmatter and body, ready to write.
@@ -369,6 +819,19 @@ pub fn build_sidecar(
         "derived_from",
         serde_yaml_ng::Value::String(source_relative.to_owned()),
     );
+    if let Some(pdf) = &extraction.pdf {
+        // The sidecar carries the extraction summary; the per-page map stays on the
+        // run note, so a long PDF does not repeat thousands of offsets on every read.
+        insert("extraction", pdf_extraction_mapping(pdf, false));
+        insert(
+            "ingestion",
+            pdf_ingestion_mapping(
+                &run_id(source_relative, source_checksum),
+                source_checksum,
+                PDF_PIPELINE_VERSION,
+            ),
+        );
+    }
     if let Some(count) = extraction.line_count {
         insert("source_lines", serde_yaml_ng::Value::from(count));
     }
@@ -453,6 +916,14 @@ pub fn build_run_note(
             .to_owned(),
         ),
     );
+    if let Some(pdf) = &extraction.pdf {
+        // The full record, page map included, lives here and only here.
+        insert("extraction", pdf_extraction_mapping(pdf, true));
+        insert(
+            "ingestion",
+            pdf_ingestion_mapping(run_id, source_checksum, PDF_PIPELINE_VERSION),
+        );
+    }
     insert(
         "extracted",
         serde_yaml_ng::Value::Bool(extraction.extracted),
@@ -479,6 +950,14 @@ pub fn build_run_note(
         content.push_str(&format!("- status: not extracted\n\n> {hint}\n"));
     } else {
         content.push_str("- status: extracted\n");
+        if let Some(pdf) = &extraction.pdf {
+            content.push_str(&format!(
+                "- pages: {} ({} with text, {} need OCR)\n",
+                pdf.page_count,
+                pdf.extracted_page_count,
+                pdf.pages_needing_ocr.len()
+            ));
+        }
     }
     Sidecar { file_path, content }
 }
@@ -517,7 +996,7 @@ mod tests {
     }
 
     #[test]
-    fn only_csv_and_text_are_extractable_here() {
+    fn csv_text_and_pdf_are_extractable_here() {
         assert!(
             DocumentFormat::Csv.is_extractable(),
             "CSV text is extractable without an external tool"
@@ -527,16 +1006,19 @@ mod tests {
             "plain text is extractable without an external tool"
         );
         assert!(
-            !DocumentFormat::Pdf.is_extractable(),
-            "PDF needs pdf-inspector, which this build does not bundle"
+            DocumentFormat::Pdf.is_extractable(),
+            "PDF text is extracted by the bundled pdf-inspector engine"
         );
         assert!(
             !DocumentFormat::Word.is_extractable(),
             "Word needs markitdown, which this build does not bundle"
         );
+        assert!(
+            DocumentFormat::Pdf.extractor_hint().is_none(),
+            "a bundled extractor has no missing tool to name"
+        );
         // Every non-extractable format explains itself rather than shipping an empty body.
         for format in [
-            DocumentFormat::Pdf,
             DocumentFormat::Word,
             DocumentFormat::PowerPoint,
             DocumentFormat::Excel,
@@ -646,26 +1128,62 @@ mod tests {
         );
     }
 
+    /// One synthetic PDF extraction, for note-format assertions that do not need
+    /// the engine. The real engine is exercised by the fixture tests below.
+    fn sample_pdf_extraction(text: &str) -> Extraction {
+        let body = format!("<!-- Page 1 -->\n\n{text}\n");
+        let body_length = body.chars().count();
+        Extraction {
+            format: DocumentFormat::Pdf,
+            text: body.clone(),
+            truncated: false,
+            line_count: None,
+            extracted: true,
+            pdf: Some(PdfExtraction {
+                classification: "text_based",
+                page_count: 1,
+                extracted_page_count: 1,
+                pages_needing_ocr: Vec::new(),
+                confidence: 0.97,
+                has_encoding_issues: false,
+                has_tables: false,
+                has_columns: false,
+                page_map: PageMap {
+                    body_checksum: format!(
+                        "sha256:{}",
+                        crate::storage::checksum_bytes(body.as_bytes())
+                    ),
+                    body_length,
+                    pages: vec![PageRange {
+                        page: 1,
+                        start: 0,
+                        end: body_length,
+                    }],
+                },
+            }),
+        }
+    }
+
     #[test]
     fn an_unextractable_sidecar_explains_itself() {
-        // The distinction that matters: an empty sidecar reads as "no text here", which is
-        // a lie for a PDF.
-        let extraction =
-            extract(Path::new("does-not-exist.pdf"), DocumentFormat::Pdf).unwrap_or(Extraction {
-                format: DocumentFormat::Pdf,
-                text: String::new(),
-                truncated: false,
-                line_count: None,
-                extracted: false,
-            });
-        let sidecar = build_sidecar("docs/report.pdf", &extraction, "abc");
+        // The distinction that matters: an empty sidecar reads as "no text here", which
+        // would be a lie for a document whose text stayed in the source file.
+        let extraction = Extraction {
+            format: DocumentFormat::Word,
+            text: String::new(),
+            truncated: false,
+            line_count: None,
+            extracted: false,
+            pdf: None,
+        };
+        let sidecar = build_sidecar("docs/report.docx", &extraction, "abc");
         assert!(
             sidecar.content.contains("Not extracted"),
             "{}",
             sidecar.content
         );
         assert!(
-            sidecar.content.contains("pdf-inspector"),
+            sidecar.content.contains("markitdown"),
             "the sidecar must name the missing extractor"
         );
         // The note is still an `extracted_text` sidecar — it records that extraction was
@@ -679,23 +1197,196 @@ mod tests {
             "{}",
             sidecar.content
         );
+        assert!(
+            !sidecar.content.contains("extraction:"),
+            "an unextractable format has no engine summary to record"
+        );
     }
 
     #[test]
     fn an_extracted_pdf_sidecar_carries_the_text_instead_of_the_warning() {
-        let extraction = Extraction {
-            format: DocumentFormat::Pdf,
-            text: "page text\n".to_owned(),
-            truncated: false,
-            line_count: Some(1),
-            extracted: true,
-        };
+        let extraction = sample_pdf_extraction("page text");
         let sidecar = build_sidecar("docs/report.pdf", &extraction, "abc");
         assert!(sidecar.content.contains("page text"), "{}", sidecar.content);
         assert!(
             !sidecar.content.contains("Not extracted"),
             "{}",
             sidecar.content
+        );
+        assert!(
+            sidecar.content.contains("engine: firecrawl/pdf-inspector"),
+            "{}",
+            sidecar.content
+        );
+        assert!(
+            sidecar.content.contains("status: complete"),
+            "{}",
+            sidecar.content
+        );
+        assert!(
+            !sidecar.content.contains("page_map"),
+            "the per-page map belongs to the run note, not the sidecar"
+        );
+    }
+
+    #[test]
+    fn the_run_note_carries_the_full_pdf_record_and_page_map() {
+        let extraction = sample_pdf_extraction("page text");
+        let run = build_run_note("docs/report.pdf", &extraction, "abc", "run-123");
+        assert!(
+            run.content.contains("page_map:"),
+            "the run note is the map's home: {}",
+            run.content
+        );
+        assert!(
+            run.content.contains("body_checksum: sha256:"),
+            "{}",
+            run.content
+        );
+        assert!(
+            run.content.contains("unit: unicode_code_point"),
+            "{}",
+            run.content
+        );
+        assert!(
+            run.content.contains("run_id: run-123"),
+            "the run note names its own id: {}",
+            run.content
+        );
+        assert!(
+            run.content.contains("input_checksum: abc"),
+            "the run note records the source checksum: {}",
+            run.content
+        );
+    }
+
+    #[test]
+    fn a_text_pdf_extracts_with_page_markers_and_provenance() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/documents/hello.pdf");
+        let extraction = extract(&path, DocumentFormat::Pdf).expect("the fixture must extract");
+        assert!(
+            extraction.text.contains("<!-- Page 1 -->"),
+            "{}",
+            extraction.text
+        );
+        assert!(
+            extraction.text.contains("Hello, PDF"),
+            "{}",
+            extraction.text
+        );
+        let pdf = extraction.pdf.expect("PDF provenance");
+        assert_eq!(pdf.page_count, 1);
+        assert_eq!(pdf.extracted_page_count, 1);
+        assert!(pdf.pages_needing_ocr.is_empty());
+        assert_eq!(pdf.status(), "complete");
+        assert_eq!(pdf.classification, "text_based");
+        assert_eq!(pdf.page_map.pages.len(), 1);
+        assert_eq!(pdf.page_map.body_length, extraction.text.chars().count());
+        assert_eq!(
+            pdf.page_map.body_checksum,
+            format!(
+                "sha256:{}",
+                crate::storage::checksum_bytes(extraction.text.as_bytes())
+            )
+        );
+    }
+
+    #[test]
+    fn a_multi_page_pdf_partitions_its_body() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/documents/two-pages.pdf");
+        let extraction = extract(&path, DocumentFormat::Pdf).expect("the fixture must extract");
+        assert!(
+            extraction.text.contains("First page text."),
+            "{}",
+            extraction.text
+        );
+        assert!(
+            extraction.text.contains("Second page text."),
+            "{}",
+            extraction.text
+        );
+        let pdf = extraction.pdf.expect("PDF provenance");
+        assert_eq!(pdf.page_count, 2);
+        assert_eq!(pdf.page_map.pages.len(), 2);
+        let mut expected_start = 0;
+        for (index, range) in pdf.page_map.pages.iter().enumerate() {
+            assert_eq!(range.page, index as u32 + 1);
+            assert_eq!(range.start, expected_start, "pages must be contiguous");
+            assert!(range.end > range.start, "every page has a marker");
+            expected_start = range.end;
+        }
+        assert_eq!(
+            expected_start, pdf.page_map.body_length,
+            "the map must cover the whole body"
+        );
+    }
+
+    #[test]
+    fn a_scanned_page_becomes_an_ocr_marker_not_a_failure() {
+        let pages = vec![
+            pdf_inspector::PageMarkdown {
+                page: 0,
+                markdown: "First".to_owned(),
+                needs_ocr: false,
+                ocr_reason: None,
+            },
+            pdf_inspector::PageMarkdown {
+                page: 1,
+                markdown: String::new(),
+                needs_ocr: true,
+                ocr_reason: Some("scanned".to_owned()),
+            },
+        ];
+        let (body, ranges) = compose_pdf_body(&pages);
+        assert_eq!(
+            body,
+            "<!-- Page 1 -->\n\nFirst\n\n<!-- Page 2: OCR required -->\n"
+        );
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(
+            ranges[1].end,
+            body.chars().count(),
+            "the OCR marker keeps its page range"
+        );
+    }
+
+    #[test]
+    fn an_invalid_pdf_is_an_error_not_a_silent_empty_sidecar() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/documents/hello.pdf");
+        let bytes = std::fs::read(&path).expect("fixture");
+        let result = extract_pdf(Path::new("broken.pdf"), &bytes[..10]);
+        assert!(
+            result.is_err(),
+            "a truncated PDF cannot be reported as an empty document"
+        );
+    }
+
+    #[test]
+    fn an_oversized_pdf_source_is_refused_before_parsing() {
+        let bytes = vec![0u8; PDF_MAX_SOURCE_BYTES + 1];
+        let error = extract_pdf(Path::new("huge.pdf"), &bytes).expect_err("limit");
+        assert!(
+            error.to_string().contains("PDF source limit"),
+            "the error names the bound: {error}"
+        );
+    }
+
+    #[test]
+    fn a_panicking_parser_is_contained() {
+        let outcome = quiet_panics(|| panic!("the parser panicked"));
+        assert!(
+            outcome.is_err(),
+            "the panic must be caught instead of aborting the import"
+        );
+    }
+
+    #[test]
+    fn the_recorded_engine_version_matches_the_pinned_dependency() {
+        let manifest = include_str!("../../Cargo.toml");
+        assert!(
+            manifest.contains(&format!("pdf-inspector = \"={PDF_ENGINE_VERSION}\"")),
+            "bump PDF_ENGINE_VERSION when the pinned engine changes"
         );
     }
 

@@ -43,7 +43,7 @@
 
 ## 1. 前置条件与构建
 
-- Rust 1.85+（`edition = "2024"`）。
+- Rust 1.88+（`edition = "2024"`；PDF 抽取依赖的 `pdf-inspector` 要求 1.88）。
 - 不需要 Python、不需要 `uv`/`uvx`、不需要数据库服务。
 - 语义检索（向量/混合/重排）是可选的，需要 fastembed 模型缓存 + ONNX Runtime；
   文本检索、图上下文、schema、MCP 服务**都不需要**。

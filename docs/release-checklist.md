@@ -214,7 +214,7 @@ outputs.
 | `project index` | yes | Reindexes one project (`--full` to rebuild). |
 | `wiki` | yes | `status`, `validate`, `rebuild`. |
 | `okf` | yes | `export`, `check`. |
-| `import` | yes | `document` extracts CSV/text and opportunistically PDF/Office through `pdftotext`/`pdf-inspector`/`markitdown`/`pandoc`/`textutil`; a missing converter produces the explicit "not extracted" sidecar. `chatgpt`, `memory-json`, `claude conversations` and `claude projects` are ported. |
+| `import` | yes | `document` extracts CSV/text, PDFs through the bundled `pdf-inspector` engine (per-page markers, OCR flags, and a page map on the run note), and Office opportunistically through `markitdown`/`pandoc`/`textutil`; a malformed PDF is an error, and a missing Office converter produces the explicit "not extracted" sidecar. `chatgpt`, `memory-json`, `claude conversations` and `claude projects` are ported. |
 | `reindex` | yes | Same verb. The port adds `--vault`/`--index` and keeps `--full`/`--embeddings`. |
 | `mcp` | yes | stdio, Streamable HTTP, and the legacy SSE transport (`--transport sse`: `GET /sse`, `POST /messages/`). |
 | `project` | partial | Port: `add`, `list`, `remove`, `default`, `index`, `ls`, `info`, `move`. The cloud pair `set-cloud`/`set-local` is out of scope. |

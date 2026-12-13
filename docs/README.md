@@ -175,8 +175,10 @@ Project specs and plans are stored outside the user-documentation tree in `../sp
   the reference's named `tool` wrappers plus a generic `tool call`, `man install`, and
   `status --verbose/--wait/--local` are in. The legacy SSE transport is served at `/sse`, and
   vectors use the bundled sqlite-vec `vec0` backend.
-  PDF/Office extraction is opportunistic through `pdftotext`/`pdf-inspector`/`markitdown`/
-  `pandoc`/`textutil`; missing converters still produce the explicit "not extracted" sidecar.
+  PDFs are extracted in-process by the bundled `pdf-inspector` engine — per-page markers,
+  OCR flags, and a page map on the run note. Office extraction is opportunistic through
+  `markitdown`/`pandoc`/`textutil`; a missing converter still produces the explicit
+  "not extracted" sidecar.
 
 ## Errata
 

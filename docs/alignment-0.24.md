@@ -89,7 +89,7 @@ protecting: the corpus stays authoritative about everything 0.24.0 did not touch
 
 | Upstream | Change |
 |---|---|
-| #1006, #1512 | `import document` extracts CSV and text into a sidecar note plus a run note. |
+| #1006, #1512 | `import document` extracts CSV, text and PDF into a sidecar note plus a run note. |
 | #1422 | `wiki status|validate|rebuild` projects `index.md`/`log.md` navigation pages. |
 | #1550 | `okf export|check` writes and validates an OKF v0.2 bundle. |
 | #1254 | `prune` removes index entries the ignore rules now exclude. |
@@ -139,11 +139,18 @@ by construction rather than by implementing the fix:
 
 Each of these is a deliberate difference, not a gap:
 
-- **PDF/Office extraction is opportunistic.** The reference requires `pdf-inspector` and
-  Microsoft's `markitdown`. This port tries `pdftotext`/`pdf-inspector` for PDFs and
-  `markitdown`/`pandoc`/`textutil` for Office files; when no converter is installed it writes
-  the same explicit "not extracted" sidecar naming the missing tool. An empty sidecar would
-  read as "this document has no text", which is a lie a model would act on.
+- **PDF extraction is bundled; Office extraction is opportunistic.** The reference drives
+  Firecrawl's native `pdf-inspector` in a bounded subprocess. This port links the same engine
+  in and contains it with a caught panic plus the reference's source, page and output limits,
+  so `import document` reads a PDF without installing anything. The body keeps the
+  reference's page markers (`<!-- Page N -->` and `<!-- Page N: OCR required -->`), the
+  sidecar carries the extraction summary, and the run note is the only home of the full
+  page map (`unit: unicode_code_point`). The map measures the extractor body; the port's
+  authored `derived_from` line sits above it and is not part of a range. Timestamps and
+  durations are omitted so re-importing an unchanged source stays byte-identical. Office
+  files still try `markitdown`/`pandoc`/`textutil`; when none is installed the sidecar
+  records that explicitly, naming the missing tool. An empty sidecar would read as "this
+  document has no text", which is a lie a model would act on.
 - **bm25 absolute scores differ from the 0.23.2 capture.** Adding the `cjk_grams` column
   changes FTS5's length normalization. Ranking, membership and `matched_chunk` are still
   pinned exactly; the score assertions now check the invariant that survives a rescale
