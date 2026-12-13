@@ -37,8 +37,9 @@ pub fn checkpoint_prompt(event: &NormalizedHookEvent) -> String {
             "DeepSeek Harness session",
         )
     } else {
-        // Claude and Pi never reach here (`Harness::checkpoint_after_compaction`
-        // is false for them); Codex is the reference spelling and the fallback.
+        // Claude and Pi never reach here
+        // (`HarnessProfile::checkpoint_after_compaction` is false for them);
+        // Codex is the reference spelling and the fallback.
         (CODEX_CHECKPOINT_PROMPT, CODEX_TURN_ID_KEY, "Codex chat")
     };
 

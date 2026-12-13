@@ -1,0 +1,11 @@
+{
+  "auto-memory": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "sh ./hooks/session_start.sh",
+        "timeout": 30
+      }
+    ]
+  }
+}

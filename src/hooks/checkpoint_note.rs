@@ -604,8 +604,8 @@ mod tests {
         // Guard the split: only harnesses with `checkpoint_after_compaction`
         // false write notes here; Codex keeps the prompt path.
         assert!(CODEX_CHECKPOINT_PROMPT.starts_with("Auto Memory checkpoint required"));
-        assert!(Harness::Codex.checkpoint_after_compaction());
-        assert!(!Harness::Claude.checkpoint_after_compaction());
-        assert!(!Harness::Pi.checkpoint_after_compaction());
+        assert!(Harness::Codex.profile().checkpoint_after_compaction);
+        assert!(!Harness::Claude.profile().checkpoint_after_compaction);
+        assert!(!Harness::Pi.profile().checkpoint_after_compaction);
     }
 }

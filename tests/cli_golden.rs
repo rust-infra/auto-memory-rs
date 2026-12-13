@@ -730,3 +730,134 @@ fn project_add_default_flag() {
     let output = run(&["project", "default", "--index", &index_arg]);
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "one");
 }
+
+/// The project table has a named `default` column instead of relying on an
+/// unheaded `*` prefix; JSON exposes the same fact as `is_default`.
+#[test]
+fn project_list_has_a_default_column() {
+    let home = tempfile::tempdir().expect("home");
+    let scratch = tempfile::tempdir().expect("scratch");
+    let index = scratch.path().join("memory.db");
+    let index_arg = index.to_string_lossy().into_owned();
+    let make_vault = |name: &str| {
+        let vault = scratch.path().join(name);
+        fs::create_dir_all(&vault).expect("vault");
+        fs::write(vault.join("n.md"), "# N\n").expect("note");
+        vault
+    };
+
+    let oracle = make_vault("oracle");
+    let output = run_cli_isolated(
+        home.path(),
+        &[
+            "project",
+            "add",
+            "oracle",
+            &oracle.to_string_lossy(),
+            "--index",
+            &index_arg,
+            "--no-index",
+            "--default",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let other = make_vault("other");
+    let output = run_cli_isolated(
+        home.path(),
+        &[
+            "project",
+            "add",
+            "other",
+            &other.to_string_lossy(),
+            "--index",
+            &index_arg,
+            "--no-index",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let output = run_cli_isolated(home.path(), &["project", "list", "--index", &index_arg]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let header = stdout
+        .lines()
+        .find(|line| line.contains("permalink"))
+        .expect("project table header");
+    assert_eq!(
+        header.split_whitespace().collect::<Vec<_>>(),
+        ["name", "default", "entities", "permalink", "path"],
+        "{stdout}"
+    );
+    assert!(
+        stdout.lines().any(|line| {
+            let mut fields = line.split_whitespace();
+            fields.next() == Some("oracle") && fields.next() == Some("*")
+        }),
+        "oracle must carry the default marker: {stdout}"
+    );
+    assert!(
+        !stdout.lines().any(|line| {
+            let mut fields = line.split_whitespace();
+            fields.next() == Some("other") && fields.next() == Some("*")
+        }),
+        "other must not carry the default marker: {stdout}"
+    );
+    assert!(
+        stdout.contains("`default` column marks the default project"),
+        "{stdout}"
+    );
+
+    let output = run_cli_isolated(
+        home.path(),
+        &["project", "list", "--index", &index_arg, "--json"],
+    );
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let payload: Value = serde_json::from_slice(&output.stdout).expect("project list JSON");
+    let projects = payload["projects"].as_array().expect("projects");
+    let oracle = projects
+        .iter()
+        .find(|project| project["permalink"] == "oracle")
+        .expect("oracle");
+    let other = projects
+        .iter()
+        .find(|project| project["permalink"] == "other")
+        .expect("other");
+    let keys: Vec<&str> = oracle
+        .as_object()
+        .expect("project row object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "name",
+            "permalink",
+            "path",
+            "is_default",
+            "entities",
+            "observations",
+            "relations"
+        ],
+        "the --json row shape is part of the CLI contract"
+    );
+    assert_eq!(oracle["is_default"], true);
+    assert_eq!(other["is_default"], false);
+}

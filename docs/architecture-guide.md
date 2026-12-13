@@ -33,6 +33,7 @@ flowchart TB
 
     subgraph APP["application —— 用例编排"]
         NOTE["note<br/>写/改/移/删 + 立即重索引"]
+        SEARCH_APP["search<br/>单项目 text/vector/hybrid 编排<br/>过滤传递 + rerank 请求"]
         STXT["search_text<br/>检索结果 → text / json / markdown"]
         CTX["context<br/>memory:// 上下文"]
         DIR["directory / activity"]
@@ -65,11 +66,13 @@ flowchart TB
     CLI --> APP
     CLI --> HOOKS
     MCPSRV --> APP
+    CLI --> SEARCH_APP
+    MCPSRV --> SEARCH_APP
     HOOKS --> STORE
     HOOKS --> SEARCH
     NOTE --> MDP
     NOTE --> IDX
-    STXT --> SEARCH
+    SEARCH_APP --> SEARCH
     CTX --> GRAPH
     SCHAPP --> SCHEMA
     MDP --> DOM
@@ -88,6 +91,8 @@ flowchart TB
 
 - `search::vector` 复用 `search::text`：混合检索的 FTS 通道、以及向量通道的行过滤，
   都是直接调 `search_text`（`src/search/vector.rs`）。
+- CLI 的 `search` 和 MCP 的 `search_notes` 都经过 `application::search` 的单项目检索编排；
+  MCP 的项目扇出、结果合并与项目字段标记仍留在 adapter。
 - `application::note` 写完文件后回调 `indexing::service`，所以 MCP 的写工具
   不需要外部再跑一次 `reindex`。
 - `indexing` 是唯一"读 vault"的路径（`markdown_files` + `load_indexed_document`）；

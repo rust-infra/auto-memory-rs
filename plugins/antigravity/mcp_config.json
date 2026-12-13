@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "memory": {
+      "command": "auto-memory",
+      "args": ["mcp"]
+    }
+  }
+}

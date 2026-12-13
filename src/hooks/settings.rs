@@ -11,9 +11,11 @@
 //! mapping files and `autoMemory` block; nothing outside this repository reads
 //! them, so the names are ours rather than upstream's. Claude Code keeps its own
 //! `settings.json` file but also uses the `autoMemory` block. Tact and DeepSeek
-//! each use their own directory and `autoMemory` block. The mapping sources never
-//! overlap, which is what keeps one host's settings from steering another host's
-//! session.
+//! each use their own directory and `autoMemory` block; Antigravity uses
+//! `~/.gemini/config/auto-memory.json` at user level and `.agents/auto-memory.json`
+//! at project level, the same block under different roots. The mapping sources
+//! never overlap, which is what keeps one host's settings from steering another
+//! host's session.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -93,22 +95,46 @@ pub fn load_harness_settings(harness: Harness, directory: &Path) -> (Settings, b
         Harness::Pi => load_pi_settings(directory),
         Harness::Tact => load_tact_settings(directory, home.as_deref()),
         Harness::Deepseek => load_deepseek_settings(directory, home.as_deref()),
+        Harness::Antigravity => load_antigravity_settings(directory, home.as_deref()),
     }
 }
 
-// --- Codex and Tact: the `<dir>/<mapping file>` layout ---
+// --- The `<dir>/<mapping file>` layouts ---
+
+/// Where one harness keeps its project mapping.
+///
+/// The two levels are separate names because Antigravity's user root
+/// (`~/.gemini/config/`) is not the same directory name as its workspace root
+/// (`.agents/`); every other harness here uses one name at both levels.
+#[derive(Clone, Copy)]
+struct MappingLayout<'a> {
+    /// Directory under the user home (e.g. `.codex`).
+    user_dir: &'a str,
+    /// Directory under the nearest project root (e.g. `.agents`).
+    project_dir: &'a str,
+    /// Mapping file name inside both roots.
+    file_name: &'a str,
+    /// JSON key carrying auto-memory's settings; the whole document is read
+    /// when absent.
+    block_key: &'a str,
+    /// Whether the supplied user root already *is* the harness directory.
+    home_is_dir: bool,
+}
 
 fn load_codex_settings(directory: &Path, home: Option<&Path>) -> (Settings, bool) {
     // Auto Memory's Codex package uses its own mapping file and block key, so a
     // reference Basic Memory mapping cannot silently steer this port's session.
     load_agent_dir_settings(
         Harness::Codex.profile(),
-        ".codex",
-        "auto-memory.json",
-        "autoMemory",
+        MappingLayout {
+            user_dir: ".codex",
+            project_dir: ".codex",
+            file_name: "auto-memory.json",
+            block_key: "autoMemory",
+            home_is_dir: false,
+        },
         directory,
         home,
-        false,
     )
 }
 
@@ -122,12 +148,15 @@ fn load_codex_settings(directory: &Path, home: Option<&Path>) -> (Settings, bool
 fn load_tact_settings(directory: &Path, home: Option<&Path>) -> (Settings, bool) {
     load_agent_dir_settings(
         Harness::Tact.profile(),
-        ".tact",
-        "auto-memory.json",
-        "autoMemory",
+        MappingLayout {
+            user_dir: ".tact",
+            project_dir: ".tact",
+            file_name: "auto-memory.json",
+            block_key: "autoMemory",
+            home_is_dir: false,
+        },
         directory,
         home,
-        false,
     )
 }
 
@@ -164,30 +193,54 @@ fn load_deepseek_settings_at(
 ) -> (Settings, bool) {
     load_agent_dir_settings(
         Harness::Deepseek.profile(),
-        ".dsh",
-        "auto-memory.json",
-        "autoMemory",
+        MappingLayout {
+            user_dir: ".dsh",
+            project_dir: ".dsh",
+            file_name: "auto-memory.json",
+            block_key: "autoMemory",
+            home_is_dir: home_is_dsh,
+        },
         directory,
         home,
-        home_is_dsh,
     )
 }
 
-/// Load settings from a `<dir>/<file_name>` pair: a user-level file under
-/// `home` and the nearest ancestor's project file.
+/// Antigravity keeps its user-level customizations under `~/.gemini/config/`
+/// and discovers workspace customizations under `<root>/.agents/`, so the two
+/// roots are different directories — unlike every other harness here, whose
+/// user and project levels share one directory name.
+///
+/// The file is `auto-memory.json` under an `autoMemory` block — auto-memory's
+/// own file, since Antigravity's own configuration lives in `config.json`,
+/// `hooks.json`, `mcp_config.json`, `plugins.json`, and `plugins/`.
+fn load_antigravity_settings(directory: &Path, home: Option<&Path>) -> (Settings, bool) {
+    load_agent_dir_settings(
+        Harness::Antigravity.profile(),
+        MappingLayout {
+            user_dir: ".gemini/config",
+            project_dir: ".agents",
+            file_name: "auto-memory.json",
+            block_key: "autoMemory",
+            home_is_dir: false,
+        },
+        directory,
+        home,
+    )
+}
+
+/// Load settings from a user-level and a nearest-ancestor project file.
 ///
 /// Codex (`.codex/auto-memory.json`), Claude Code (`.claude/settings.json`),
-/// Tact (`.tact/auto-memory.json`), and DeepSeek (`.dsh/auto-memory.json`) share
-/// the user/project precedence layout, but use host-specific block keys and file
-/// shapes. The loaders remain separate where those shapes differ.
+/// Tact (`.tact/auto-memory.json`), DeepSeek (`.dsh/auto-memory.json`), and
+/// Antigravity (`.agents/auto-memory.json` + `~/.gemini/config/auto-memory.json`)
+/// share the user/project precedence layout, but use host-specific block keys
+/// and file shapes. [`MappingLayout`] carries the names; the loaders remain
+/// separate where those shapes differ.
 fn load_agent_dir_settings(
     profile: &HarnessProfile,
-    dir_name: &str,
-    file_name: &str,
-    block_key: &str,
+    layout: MappingLayout<'_>,
     directory: &Path,
     home: Option<&Path>,
-    home_is_dir: bool,
 ) -> (Settings, bool) {
     let mut settings = Settings::defaults(profile, repo_scoped_capture_folder(profile, directory));
     // Lifecycle capture and checkpoint prompting are enabled when omitted.
@@ -200,13 +253,13 @@ fn load_agent_dir_settings(
     // project root is always a checkout, so the harness directory is appended
     // there regardless of where the user level lives.
     let user_file = |root: &Path| {
-        if home_is_dir {
-            root.join(file_name)
+        if layout.home_is_dir {
+            root.join(layout.file_name)
         } else {
-            root.join(dir_name).join(file_name)
+            root.join(layout.user_dir).join(layout.file_name)
         }
     };
-    let project_file = |root: &Path| root.join(dir_name).join(file_name);
+    let project_file = |root: &Path| root.join(layout.project_dir).join(layout.file_name);
     let mut sources: Vec<PathBuf> = Vec::new();
     if let Some(home) = home {
         sources.push(user_file(home));
@@ -229,7 +282,7 @@ fn load_agent_dir_settings(
             }
             Some(Some(data)) => {
                 found = true;
-                if let Some(block) = settings_block(&data, block_key) {
+                if let Some(block) = settings_block(&data, layout.block_key) {
                     apply_block(&mut settings, block);
                 }
             }
@@ -485,345 +538,4 @@ fn home_dir() -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn write(path: &Path, contents: &str) {
-        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
-        std::fs::write(path, contents).expect("write");
-    }
-
-    #[test]
-    fn codex_defaults_enable_capture_and_checkpointing() {
-        let home = tempfile::tempdir().expect("home");
-        let project = tempfile::tempdir().expect("project");
-        let (settings, found) = load_codex_settings(project.path(), Some(home.path()));
-        assert!(!found);
-        assert!(settings.checkpoint_on_compact);
-        assert!(settings.capture_events);
-        assert_eq!(settings.capture_folder, "codex");
-        assert_eq!(settings.recall_timeframe, "7d");
-        assert_eq!(settings.primary_project, None);
-    }
-
-    #[test]
-    fn codex_project_file_overrides_user_file() {
-        let home = tempfile::tempdir().expect("home");
-        let project = tempfile::tempdir().expect("project");
-        write(
-            &home.path().join(".codex/auto-memory.json"),
-            r#"{"autoMemory": {"primaryProject": "user", "checkpointOnCompact": false}}"#,
-        );
-        write(
-            &project.path().join(".codex/auto-memory.json"),
-            r#"{"autoMemory": {"primaryProject": "project"}}"#,
-        );
-        let (settings, found) = load_codex_settings(project.path(), Some(home.path()));
-        assert!(found);
-        assert_eq!(settings.primary_project.as_deref(), Some("project"));
-        // The project file did not mention it, so the user value survives.
-        assert!(!settings.checkpoint_on_compact);
-    }
-
-    #[test]
-    fn codex_malformed_source_fails_closed() {
-        let home = tempfile::tempdir().expect("home");
-        let project = tempfile::tempdir().expect("project");
-        write(
-            &project.path().join(".codex/auto-memory.json"),
-            "{ not json",
-        );
-        let (settings, found) = load_codex_settings(project.path(), Some(home.path()));
-        assert!(found);
-        assert!(!settings.capture_events);
-        assert!(!settings.checkpoint_on_compact);
-    }
-
-    #[test]
-    fn tact_defaults_enable_capture_and_checkpointing() {
-        let home = tempfile::tempdir().expect("home");
-        let project = tempfile::tempdir().expect("project");
-        let (settings, found) = load_tact_settings(project.path(), Some(home.path()));
-        assert!(!found);
-        assert!(settings.checkpoint_on_compact);
-        assert!(settings.capture_events);
-        assert_eq!(settings.capture_folder, "tact");
-        assert_eq!(settings.recall_timeframe, "7d");
-        assert_eq!(settings.primary_project, None);
-    }
-
-    #[test]
-    fn tact_project_file_overrides_user_file() {
-        let home = tempfile::tempdir().expect("home");
-        let project = tempfile::tempdir().expect("project");
-        write(
-            &home.path().join(".tact/auto-memory.json"),
-            r#"{"primaryProject": "user", "checkpointOnCompact": false}"#,
-        );
-        write(
-            &project.path().join(".tact/auto-memory.json"),
-            r#"{"autoMemory": {"primaryProject": "project", "captureFolder": "notes"}}"#,
-        );
-        let (settings, found) = load_tact_settings(project.path(), Some(home.path()));
-        assert!(found);
-        assert_eq!(settings.primary_project.as_deref(), Some("project"));
-        assert_eq!(settings.capture_folder, "notes");
-        // The project file did not mention it, so the user value survives.
-        assert!(!settings.checkpoint_on_compact);
-    }
-
-    /// Tact's file is `auto-memory.json`; a differently named mapping file in
-    /// `.tact/` must not be picked up, or a foreign mapping could silently steer
-    /// an auto-memory session.
-    #[test]
-    fn tact_ignores_a_foreign_mapping_file() {
-        let home = tempfile::tempdir().expect("home");
-        let project = tempfile::tempdir().expect("project");
-        write(
-            &project.path().join(".tact/foreign-memory.json"),
-            r#"{"autoMemory": {"primaryProject": "foreign-project"}}"#,
-        );
-        let (settings, found) = load_tact_settings(project.path(), Some(home.path()));
-        assert!(!found);
-        assert_eq!(settings.primary_project, None);
-    }
-
-    /// The block key is per-harness too: an unrelated block inside auto-memory's
-    /// own file is an unknown setting, not a fallback spelling.
-    #[test]
-    fn tact_does_not_read_a_foreign_block_key() {
-        let home = tempfile::tempdir().expect("home");
-        let project = tempfile::tempdir().expect("project");
-        write(
-            &project.path().join(".tact/auto-memory.json"),
-            r#"{"foreignMemory": {"primaryProject": "wrong-key"}}"#,
-        );
-        let (settings, found) = load_tact_settings(project.path(), Some(home.path()));
-        assert!(found);
-        assert_eq!(settings.primary_project, None);
-    }
-
-    #[test]
-    fn tact_malformed_source_fails_closed() {
-        let home = tempfile::tempdir().expect("home");
-        let project = tempfile::tempdir().expect("project");
-        write(&project.path().join(".tact/auto-memory.json"), "{ not json");
-        let (settings, found) = load_tact_settings(project.path(), Some(home.path()));
-        assert!(found);
-        assert!(!settings.capture_events);
-        assert!(!settings.checkpoint_on_compact);
-    }
-
-    /// `.tact/` also holds `tact.db` and `hooks.json`; a mapping file is what
-    /// makes a directory the project root, so a bare `.tact/tact.db` must not.
-    #[test]
-    fn tact_ignores_a_tact_directory_without_a_mapping_file() {
-        let home = tempfile::tempdir().expect("home");
-        let project = tempfile::tempdir().expect("project");
-        std::fs::create_dir_all(project.path().join(".tact")).expect("mkdir");
-        std::fs::write(project.path().join(".tact/tact.db"), b"not a mapping").expect("write");
-        let (settings, found) = load_tact_settings(project.path(), Some(home.path()));
-        assert!(!found);
-        assert_eq!(settings.primary_project, None);
-    }
-
-    #[test]
-    fn claude_reads_auto_memory_block_and_ignores_missing_it() {
-        let home = tempfile::tempdir().expect("home");
-        let project = tempfile::tempdir().expect("project");
-        write(
-            &project.path().join(".claude/settings.json"),
-            r#"{"autoMemory": {"primaryProject": "demo", "recallTimeframe": "3d"}}"#,
-        );
-        let user_dir = home.path().join(".claude");
-        let (settings, found) = load_claude_settings(project.path(), Some(home.path()), &user_dir);
-        assert!(found);
-        assert_eq!(settings.primary_project.as_deref(), Some("demo"));
-        assert_eq!(settings.capture_folder, "sessions");
-        assert_eq!(settings.recall_timeframe, "3d");
-
-        // A settings file without an autoMemory block is "absent", not malformed.
-        let other = tempfile::tempdir().expect("other");
-        write(
-            &other.path().join(".claude/settings.json"),
-            r#"{"permissions": {}}"#,
-        );
-        let (settings, found) = load_claude_settings(other.path(), Some(home.path()), &user_dir);
-        assert!(!found);
-        assert_eq!(settings.primary_project, None);
-    }
-
-    #[test]
-    fn deepseek_defaults_enable_capture_and_checkpointing() {
-        let home = tempfile::tempdir().expect("home");
-        let project = tempfile::tempdir().expect("project");
-        let (settings, found) = load_deepseek_settings_at(project.path(), Some(home.path()), false);
-        assert!(!found);
-        assert!(settings.checkpoint_on_compact);
-        assert!(settings.capture_events);
-        assert_eq!(settings.capture_folder, "deepseek");
-        assert_eq!(settings.recall_timeframe, "7d");
-        assert_eq!(settings.primary_project, None);
-    }
-
-    #[test]
-    fn deepseek_project_file_overrides_user_file() {
-        let home = tempfile::tempdir().expect("home");
-        let project = tempfile::tempdir().expect("project");
-        write(
-            &home.path().join(".dsh/auto-memory.json"),
-            r#"{"primaryProject": "user", "checkpointOnCompact": false}"#,
-        );
-        write(
-            &project.path().join(".dsh/auto-memory.json"),
-            r#"{"autoMemory": {"primaryProject": "project", "captureFolder": "handoffs"}}"#,
-        );
-        let (settings, found) = load_deepseek_settings_at(project.path(), Some(home.path()), false);
-        assert!(found);
-        assert_eq!(settings.primary_project.as_deref(), Some("project"));
-        assert_eq!(settings.capture_folder, "handoffs");
-        // The project file did not mention it, so the user value survives.
-        assert!(!settings.checkpoint_on_compact);
-    }
-
-    #[test]
-    fn deepseek_malformed_source_fails_closed() {
-        let home = tempfile::tempdir().expect("home");
-        let project = tempfile::tempdir().expect("project");
-        write(&project.path().join(".dsh/auto-memory.json"), "{ not json");
-        let (settings, found) = load_deepseek_settings_at(project.path(), Some(home.path()), false);
-        assert!(found);
-        assert!(!settings.capture_events);
-        assert!(!settings.checkpoint_on_compact);
-    }
-
-    /// The isolation contract, from the DeepSeek side: a repo that carries a
-    /// Codex or Tact mapping but no `.dsh/auto-memory.json` is **unconfigured**
-    /// for this harness. Installing the DeepSeek package must not make a session
-    /// inherit a neighbouring host's project, capture folder, or phrasing.
-    #[test]
-    fn deepseek_ignores_the_codex_and_tact_mapping_files() {
-        let home = tempfile::tempdir().expect("home");
-        let project = tempfile::tempdir().expect("project");
-        write(
-            &project.path().join(".codex/auto-memory.json"),
-            r#"{"autoMemory": {"primaryProject": "codex-project"}}"#,
-        );
-        write(
-            &project.path().join(".tact/auto-memory.json"),
-            r#"{"autoMemory": {"primaryProject": "tact-project"}}"#,
-        );
-        let (settings, found) = load_deepseek_settings_at(project.path(), Some(home.path()), false);
-        assert!(
-            !found,
-            "a foreign mapping file must not count as configured"
-        );
-        assert_eq!(settings.primary_project, None);
-        assert_eq!(settings.capture_folder, "deepseek");
-    }
-
-    /// The same contract from the other side: a `.dsh/auto-memory.json` is
-    /// invisible to the Codex and Tact loaders, so adding the DeepSeek package
-    /// cannot change what those hosts recall.
-    #[test]
-    fn codex_and_tact_ignore_the_deepseek_mapping_file() {
-        let home = tempfile::tempdir().expect("home");
-        let project = tempfile::tempdir().expect("project");
-        write(
-            &project.path().join(".dsh/auto-memory.json"),
-            r#"{"autoMemory": {"primaryProject": "deepseek-project"}}"#,
-        );
-        for (label, (settings, found)) in [
-            (
-                "codex",
-                load_codex_settings(project.path(), Some(home.path())),
-            ),
-            (
-                "tact",
-                load_tact_settings(project.path(), Some(home.path())),
-            ),
-        ] {
-            assert!(!found, "{label} treated .dsh/ as configured");
-            assert_eq!(settings.primary_project, None, "{label} read .dsh/");
-        }
-    }
-
-    /// `$DSH_HOME` replaces the user-level root, matching where the harness
-    /// itself looks. `HOME` is the fallback when it is unset or empty.
-    ///
-    /// The two roots are not the same shape: `$DSH_HOME` already **is** the
-    /// `.dsh` directory (`~/.dsh`), while `HOME` contains it. Regression: the
-    /// first cut appended `.dsh` to both, so a real `$DSH_HOME` was looked up as
-    /// `~/.dsh/.dsh/auto-memory.json` and silently found nothing.
-    #[test]
-    fn deepseek_user_root_prefers_dsh_home() {
-        let home = tempfile::tempdir().expect("home");
-        let dsh_home = tempfile::tempdir().expect("dsh home");
-        let project = tempfile::tempdir().expect("project");
-        write(
-            &home.path().join(".dsh/auto-memory.json"),
-            r#"{"autoMemory": {"primaryProject": "from-home"}}"#,
-        );
-        write(
-            &dsh_home.path().join("auto-memory.json"),
-            r#"{"autoMemory": {"primaryProject": "from-dsh-home"}}"#,
-        );
-        // `$DSH_HOME` set: it is the `.dsh` directory itself.
-        let (settings, _) = load_deepseek_settings_at(project.path(), Some(dsh_home.path()), true);
-        assert_eq!(
-            settings.primary_project.as_deref(),
-            Some("from-dsh-home"),
-            "the DSH home wins over HOME, without a second `.dsh` segment"
-        );
-        // `$DSH_HOME` unset: fall back to HOME, which does contain `.dsh`.
-        let (settings, _) = load_deepseek_settings_at(project.path(), Some(home.path()), false);
-        assert_eq!(settings.primary_project.as_deref(), Some("from-home"));
-    }
-
-    /// The project-level file is `.dsh/auto-memory.json` under the checkout, for
-    /// both root shapes — only the user level differs.
-    #[test]
-    fn deepseek_project_file_is_found_under_either_root_shape() {
-        for dsh_home_set in [false, true] {
-            let home = tempfile::tempdir().expect("home");
-            let project = tempfile::tempdir().expect("project");
-            write(
-                &project.path().join(".dsh/auto-memory.json"),
-                r#"{"autoMemory": {"primaryProject": "from-project"}}"#,
-            );
-            let (settings, found) =
-                load_deepseek_settings_at(project.path(), Some(home.path()), dsh_home_set);
-            assert!(found, "dsh_home_set={dsh_home_set}");
-            assert_eq!(
-                settings.primary_project.as_deref(),
-                Some("from-project"),
-                "dsh_home_set={dsh_home_set}"
-            );
-        }
-    }
-
-    /// A `.dsh/` directory without a mapping file is not a project root. The
-    /// harness writes sessions, logs, and storages under `~/.dsh`, so a project
-    /// `.dsh/` holding anything else must not re-anchor the search.
-    #[test]
-    fn deepseek_ignores_a_dsh_directory_without_a_mapping_file() {
-        let home = tempfile::tempdir().expect("home");
-        let project = tempfile::tempdir().expect("project");
-        std::fs::create_dir_all(project.path().join(".dsh")).expect("mkdir");
-        std::fs::write(project.path().join(".dsh/sessions.json"), b"{}").expect("write");
-        let (settings, found) = load_deepseek_settings_at(project.path(), Some(home.path()), false);
-        assert!(!found);
-        assert_eq!(settings.primary_project, None);
-    }
-
-    #[test]
-    fn mapping_dir_prefers_override_then_event_cwd() {
-        let override_dir = PathBuf::from("/override");
-        assert_eq!(
-            mapping_dir(Some(&override_dir), "/event"),
-            PathBuf::from("/override")
-        );
-        assert_eq!(mapping_dir(None, "/event"), PathBuf::from("/event"));
-        assert!(!mapping_dir(None, "").as_os_str().is_empty());
-    }
-}
+mod tests;
