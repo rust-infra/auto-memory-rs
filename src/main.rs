@@ -1875,12 +1875,11 @@ async fn run_hook(verb: &str, harness: Harness, args: &HookArgs) -> Result<(), S
     // nothing to print here. Claude and Pi take the extractive checkpoint path.
     // Antigravity never emits this event at all.
     if matches!(hook_event, HookEvent::CompactionImminent) {
-        if !harness.profile().checkpoint_after_compaction {
-            if let Err(message) = auto_checkpoint(harness, args, &event, &settings, &mapping).await
-            {
-                tracing::warn!("hook pre-compact checkpoint failed: {message}");
-                eprintln!("auto-memory hook pre-compact: checkpoint write failed: {message}");
-            }
+        if !harness.profile().checkpoint_after_compaction
+            && let Err(message) = auto_checkpoint(harness, args, &event, &settings, &mapping).await
+        {
+            tracing::warn!("hook pre-compact checkpoint failed: {message}");
+            eprintln!("auto-memory hook pre-compact: checkpoint write failed: {message}");
         }
         return Ok(());
     }
@@ -2938,18 +2937,16 @@ async fn project_remove_command(args: ProjectRemoveArgs) -> ExitCode {
     match store.delete_project(&permalink).await {
         Ok(true) => {
             let mut files_deleted = false;
-            if delete_notes {
-                if let Some(path) = &project_path {
-                    match std::fs::remove_dir_all(path) {
-                        Ok(()) => files_deleted = true,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => {
-                            eprintln!(
-                                "removed the project, but could not delete {}: {error}",
-                                path.display()
-                            );
-                            return ExitCode::FAILURE;
-                        }
+            if delete_notes && let Some(path) = &project_path {
+                match std::fs::remove_dir_all(path) {
+                    Ok(()) => files_deleted = true,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        eprintln!(
+                            "removed the project, but could not delete {}: {error}",
+                            path.display()
+                        );
+                        return ExitCode::FAILURE;
                     }
                 }
             }
@@ -4173,11 +4170,12 @@ async fn reindex_command(args: ReindexArgs) -> ExitCode {
 
         // An embeddings-only pass still needs current text rows, so reconcile first
         // without reporting that prerequisite pass.
-        if embeddings && !run_text {
-            if let Err(error) = service.reconcile().await {
-                eprintln!("incremental reindex failed for {name}: {error}");
-                return ExitCode::FAILURE;
-            }
+        if embeddings
+            && !run_text
+            && let Err(error) = service.reconcile().await
+        {
+            eprintln!("incremental reindex failed for {name}: {error}");
+            return ExitCode::FAILURE;
         }
 
         let text_report = if run_text {

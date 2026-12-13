@@ -244,12 +244,12 @@ async fn notify_loop_indexes_a_new_file() {
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut indexed = false;
     while Instant::now() < deadline {
-        if let Ok(store) = Store::open(&index_path).await {
-            if let Ok(Some(entity)) = store.entity_by_file_path(1, "note.md").await {
-                indexed = entity.checksum.is_some();
-                if indexed {
-                    break;
-                }
+        if let Ok(store) = Store::open(&index_path).await
+            && let Ok(Some(entity)) = store.entity_by_file_path(1, "note.md").await
+        {
+            indexed = entity.checksum.is_some();
+            if indexed {
+                break;
             }
         }
         std::thread::sleep(Duration::from_millis(100));

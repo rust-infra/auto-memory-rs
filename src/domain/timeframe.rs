@@ -172,10 +172,10 @@ fn resolve(value: &str) -> Result<DateTime<FixedOffset>> {
     if matches!(lowered.as_str(), "yesterday" | "today") {
         return Ok(now - Duration::days(1));
     }
-    if let Some(rest) = lowered.strip_prefix("last ") {
-        if let Some(seconds) = unit_seconds(rest.trim()) {
-            return Ok(now - Duration::seconds(seconds));
-        }
+    if let Some(rest) = lowered.strip_prefix("last ")
+        && let Some(seconds) = unit_seconds(rest.trim())
+    {
+        return Ok(now - Duration::seconds(seconds));
     }
 
     // Absolute ISO values carry date separators; relative expressions do not.

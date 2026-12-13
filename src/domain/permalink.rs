@@ -115,10 +115,10 @@ pub fn generate_permalink(file_path: &str) -> String {
     ];
 
     let mut path = file_path.replace('\\', "/");
-    if let Some((stem, ext)) = path.rsplit_once('.') {
-        if KNOWN_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()) {
-            path = stem.to_owned();
-        }
+    if let Some((stem, ext)) = path.rsplit_once('.')
+        && KNOWN_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
+    {
+        path = stem.to_owned();
     }
 
     let mut out = String::with_capacity(path.len());

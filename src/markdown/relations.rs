@@ -169,11 +169,12 @@ fn parse_line(
         scan,
     } = line;
     let (content, masked, has_directive) = remove_links_to_directive(content, masked, blanked);
-    if in_list && !has_directive {
-        if let Some(relation) = parse_explicit(masked, content) {
-            semantic_relations.push(relation);
-            return;
-        }
+    if in_list
+        && !has_directive
+        && let Some(relation) = parse_explicit(masked, content)
+    {
+        semantic_relations.push(relation);
+        return;
     }
     for (start, end) in find_wikilink_spans(masked) {
         let target = normalize_project_reference(content[start..end].trim());
