@@ -43,9 +43,6 @@ repository, the default project, the current directory, or previous local state.
 - **Remember folder:** default `antigravity/remember`.
 - **Placement conventions:** a short note about where decisions, tasks, and
   research notes go. Default decisions to `antigravity/decisions`.
-- **Checkpoint on compact:** accepted for parity with other hosts but has no
-  effect on Antigravity, which exposes no compaction lifecycle event. Default
-  `true`; checkpoints are written deliberately with `am-checkpoint`.
 - **Capture events:** whether lifecycle envelopes go to the local hook inbox.
   Default `true`; the SessionStart hook writes one per session and envelopes
   stay in the local inbox until `auto-memory hook flush` archives them. They
@@ -75,7 +72,6 @@ Preserve unrelated keys and never overwrite the whole file:
     "sessionProfile": "<general-or-coding>",
     "rememberFolder": "antigravity/remember",
     "recallTimeframe": "7d",
-    "checkpointOnCompact": true,
     "captureEvents": true,
     "placementConventions": "Put decisions in antigravity/decisions/ and work checkpoints in antigravity/<repo-dir>/."
   }
@@ -83,8 +79,9 @@ Preserve unrelated keys and never overwrite the whole file:
 ```
 
 Omit `captureFolder` to use `antigravity/<repo-dir>`; persist it only for an
-explicit override. Persist `checkpointOnCompact` and `captureEvents` as JSON
-booleans.
+explicit override. Persist `captureEvents` as a JSON boolean. Do not write
+`checkpointOnCompact`: Antigravity exposes no compaction event, so the key has
+no effect, and checkpoints are written deliberately with `am-checkpoint`.
 
 For a user-level coding setup, omit `sessionProfile` and `repository` from the
 shared user file and keep both in the project file, so neither affects other
@@ -100,7 +97,7 @@ when the plugin is installed. The shipped row passes no `--project`, so
   `auto-memory project default <permalink>` (or register a new vault with
   `auto-memory project add <name> <vault> --default`);
 - otherwise edit the installed
-  `~/.gemini/config/plugins/auto-memory-agy/mcp_config.json` and add
+  `~/.gemini/config/plugins/auto-memory/mcp_config.json` and add
   `"--project", "<permalink>", "--vault", "<vault-path>"` to the `memory` server's
   `args`.
 
@@ -137,10 +134,11 @@ Before closing, prove the mapping works:
   schema is present.
 - Run `auto-memory hook status --harness antigravity --project-dir <repo-root>` and
   confirm it finds this repository's settings and reports the selected project,
-  session profile, repository, checkpoint-on-compact, and capture-events states.
-  Its inbox fields describe the shared lifecycle trace; Antigravity writes a
-  SessionStart envelope when `captureEvents` is on, but never delivers a
-  post-compaction checkpoint request.
+  session profile, repository, and capture-events states. Its
+  `checkpoint-on-compact` field is always off on this host, and its inbox fields
+  describe the shared lifecycle trace; Antigravity writes a SessionStart
+  envelope when `captureEvents` is on, but never delivers a post-compaction
+  checkpoint request.
 - Run `auto-memory doctor --json` and confirm the `config`, `index`, `projects`,
   and `project` checks; this port has no Antigravity-specific doctor check.
 - Confirm the selected project is the default (`auto-memory project list` marks

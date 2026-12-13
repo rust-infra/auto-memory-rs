@@ -23,8 +23,8 @@ Gather a concise diagnostic for this repository. Do not over-investigate.
    - `recallTimeframe` (default `7d`)
    - `focus`
    - `sessionProfile` (default `general`) and `repository` (coding only)
-   - `checkpointOnCompact` (default on; configuration only — Antigravity has no
-     compaction event)
+   - `checkpointOnCompact` (configuration only — Antigravity has no compaction
+     event, so nothing fires)
    - `captureEvents` (default on; effective for the SessionStart hook)
    - `placementConventions`
 

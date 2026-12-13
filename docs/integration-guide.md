@@ -464,7 +464,7 @@ Antigravity 是原生插件宿主：插件目录里放 `plugin.json`、根目录
 
 ```bash
 agy plugin install /absolute/path/to/auto-memory-rs/plugins/antigravity
-agy plugin list                 # auto-memory-agy
+agy plugin list                 # auto-memory
 ```
 
 `mcp_config.json` 随插件启用，等价于手工：
@@ -478,7 +478,7 @@ agy mcp list
 `default_project`（填 permalink）。**`default_project` 必须设置**（或给
 `mcp_config.json` 的 `args` 传 `--project`），否则客户端会“连上但没有工具”；用
 `auto-memory project default <permalink>` 设置。如果是 GUI 启动、PATH 里找不到
-`auto-memory`，把 `~/.gemini/config/plugins/auto-memory-agy/mcp_config.json` 的
+`auto-memory`，把 `~/.gemini/config/plugins/auto-memory/mcp_config.json` 的
 `command` 改成绝对路径。
 
 **映射文件**（`autoMemory` 块，项目键覆盖用户键）：

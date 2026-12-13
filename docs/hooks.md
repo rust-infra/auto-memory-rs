@@ -301,10 +301,10 @@ Antigravity 的插件是原生的目录包，ABI 和 Codex/Tact 不同；接线�
 ```bash
 agy plugin install /absolute/path/to/auto-memory-rs/plugins/antigravity
 agy plugin list
-agy plugin enable auto-memory-agy        # 或 disable
+agy plugin enable auto-memory            # 或 disable
 ```
 
-安装后落在 `~/.gemini/config/plugins/auto-memory-agy`（id 取清单的 `name`）；
+安装后落在 `~/.gemini/config/plugins/auto-memory`（id 取清单的 `name`）；
 工作区也可以把目录放进 `.agents/plugins/antigravity/`。
 
 `hooks.json` 是**具名分组 + 扁平 SessionStart 数组**（没有 matcher，也没有

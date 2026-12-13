@@ -1,5 +1,5 @@
 {
-  "name": "auto-memory-agy",
+  "name": "auto-memory",
   "version": "0.1.0",
   "description": "An Antigravity-native bridge to a local auto-memory-rs index for durable engineering context and resumable checkpoints.",
   "author": {

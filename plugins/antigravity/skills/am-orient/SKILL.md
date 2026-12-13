@@ -13,8 +13,8 @@ permalink, or topic after `$am-orient`.
 
 Read `~/.gemini/config/auto-memory.json`, then the nearest project
 `.agents/auto-memory.json`; project keys override user keys. Use
-`primaryProject`, `secondaryProjects`, `recallTimeframe`, `sessionProfile`,
-`repository`, and `placementConventions`. If the file is missing, continue
+`primaryProject`, `recallTimeframe`, `sessionProfile`, `repository`, and
+`placementConventions`. If the file is missing, continue
 against the default Auto Memory project and mention that setup has not been
 run.
 

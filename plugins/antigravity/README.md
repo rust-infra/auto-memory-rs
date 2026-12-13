@@ -39,7 +39,7 @@ one lifecycle envelope per session to the local inbox until
 
 ```
 plugins/antigravity/
-├── plugin.json                 # native manifest (name auto-memory-agy)
+├── plugin.json                 # native manifest (name auto-memory)
 ├── hooks.json                  # named SessionStart hook → shim
 ├── hooks/session_start.sh      # → auto-memory hook session-start --harness antigravity
 ├── mcp_config.json             # auto-memory mcp over stdio (server id memory)
@@ -57,11 +57,15 @@ agy plugin install /absolute/path/to/auto-memory-rs/plugins/antigravity
 agy plugin list
 ```
 
-The package is copied to `~/.gemini/config/plugins/auto-memory-agy` (the
+The package is copied to `~/.gemini/config/plugins/auto-memory` (the
 installed id is the manifest `name`). Enable or disable it with
-`agy plugin enable auto-memory-agy` / `agy plugin disable auto-memory-agy`. A
+`agy plugin enable auto-memory` / `agy plugin disable auto-memory`. A
 workspace can instead vendor the directory under
 `.agents/plugins/antigravity/` for the whole team.
+
+The manifest `name` is the install id, and it also prefixes every MCP tool the
+plugin exposes (`mcp_auto-memory_memory_<tool>`), so it stays short and
+host-neutral instead of repeating the directory name.
 
 The shim resolves the engine from `AUTO_MEMORY_BIN` or `auto-memory` on `PATH`.
 The hook is fail-open end to end: the engine exits 0 on every error path, and
@@ -80,7 +84,6 @@ Project mapping is read from JSON, project keys overriding user keys:
     "primaryProject": "my-project",
     "captureFolder": "antigravity/my-repo",
     "recallTimeframe": "7d",
-    "checkpointOnCompact": true,
     "captureEvents": true,
     "placementConventions": "Put decisions in antigravity/decisions/."
   }
@@ -90,8 +93,9 @@ Project mapping is read from JSON, project keys overriding user keys:
 `primaryProject` is the project **permalink**, not the display name. The engine
 reads `primaryProject`, `captureFolder`, `recallTimeframe`, `recallPrompt`,
 `focus`, `placementConventions`, `sessionProfile`, `repository`,
-`checkpointOnCompact`, and `captureEvents`. A malformed file **fails closed**
-(recall and capture disabled) rather than merging a partial route.
+`checkpointOnCompact` (parsed, but inert on this host), and `captureEvents`. A
+malformed file **fails closed** (recall and capture disabled) rather than merging
+a partial route.
 
 The `.agents/` root is shared with Antigravity's own skills, plugins, and rules;
 only `auto-memory.json` is read, and a `.agents/` directory without that file is
@@ -137,7 +141,7 @@ project row. **`default_project` must be set** (or the row must pass
 `--project`), or the server starts with no project and the host lists no tools.
 Set it with `auto-memory project default <permalink>`, or edit the installed
 plugin's `mcp_config.json` (under
-`~/.gemini/config/plugins/auto-memory-agy/`) to add
+`~/.gemini/config/plugins/auto-memory/`) to add
 `"--project", "<permalink>", "--vault", "<vault-path>"` to `args`.
 
 If the app cannot find `auto-memory` on its `PATH`, replace `command` with an
