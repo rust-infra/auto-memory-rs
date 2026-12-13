@@ -176,10 +176,51 @@ fn a_changed_source_rewrites_the_sidecar() {
     assert!(ok, "{stderr}");
 
     fs::write(vault.join("people.csv"), "name,age\nada,37\n").expect("csv");
-    let (ok, _stdout, stderr) = import(&vault, &index, &["people.csv", "--replace"]);
-    assert!(ok, "a changed source needs --replace to rewrite: {stderr}");
+    let (ok, _stdout, stderr) = import(&vault, &index, &["people.csv"]);
+    assert!(
+        ok,
+        "a pristine raw projection is refreshed when its source changes: {stderr}"
+    );
     let sidecar = fs::read_to_string(vault.join("people.csv.md")).expect("sidecar");
     assert!(sidecar.contains("| ada | 37 |"), "{sidecar}");
+}
+
+#[test]
+fn an_edited_pdf_sidecar_is_not_replaced_without_explicit_consent() {
+    let (_dir, vault, index) = project("ingest-pdf-edited");
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/documents/hello.pdf");
+    fs::copy(&fixture, vault.join("report.pdf")).expect("pdf");
+    let (ok, _stdout, stderr) = import(&vault, &index, &["report.pdf"]);
+    assert!(ok, "initial import: {stderr}");
+
+    // A person or an enrichment pass adds knowledge after the raw extraction.
+    let sidecar_path = vault.join("report.pdf.md");
+    let mut sidecar = fs::read_to_string(&sidecar_path).expect("sidecar");
+    sidecar.push_str("\n- [fact] page one says hello\n");
+    fs::write(&sidecar_path, &sidecar).expect("annotated sidecar");
+
+    // Replacing the source changes the run identity; the edited note must still win.
+    let two = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/documents/two-pages.pdf");
+    fs::copy(&two, vault.join("report.pdf")).expect("pdf");
+    let (ok, _stdout, stderr) = import(&vault, &index, &["report.pdf"]);
+    assert!(!ok, "an edited sidecar must block the refresh: {stderr}");
+    assert!(
+        stderr.contains("edited since its ingestion run"),
+        "the error must explain the conflict: {stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&sidecar_path).expect("sidecar"),
+        sidecar,
+        "the edited note is untouched"
+    );
+
+    // `--replace` is this port's explicit escape hatch.
+    let (ok, _stdout, stderr) = import(&vault, &index, &["report.pdf", "--replace"]);
+    assert!(ok, "explicit replacement: {stderr}");
+    let replaced = fs::read_to_string(&sidecar_path).expect("sidecar");
+    assert!(replaced.contains("Second page text."), "{replaced}");
 }
 
 #[test]

@@ -7180,17 +7180,33 @@ async fn import_document_command(args: ImportDocumentArgs) -> ExitCode {
              org, rst, adoc, pdf, docx, pptx, xlsx"
         ));
     };
-    let extraction = match auto_memory::application::ingest::extract(&absolute, format) {
-        Ok(extraction) => extraction,
-        Err(error) => return usage(&error.to_string()),
-    };
-    let checksum = match std::fs::read(&absolute) {
-        Ok(bytes) => auto_memory::storage::checksum_bytes(&bytes),
+    // Read once: the checksum must describe exactly the bytes the extractor saw.
+    let source_bytes = match std::fs::read(&absolute) {
+        Ok(bytes) => bytes,
         Err(error) => return usage(&format!("could not read {source_relative}: {error}")),
     };
+    let checksum = auto_memory::storage::checksum_bytes(&source_bytes);
+    let extraction =
+        match auto_memory::application::ingest::extract_bytes(&absolute, format, &source_bytes) {
+            Ok(extraction) => extraction,
+            Err(error) => return usage(&error.to_string()),
+        };
+    // Extraction can take seconds. A source replaced meanwhile must not be recorded
+    // under the previous snapshot's checksum.
+    match std::fs::read(&absolute) {
+        Ok(after) if after == source_bytes => {}
+        Ok(_) => {
+            return usage(&format!(
+                "{source_relative} changed during extraction; run the import again"
+            ));
+        }
+        Err(error) => {
+            return usage(&format!("could not re-read {source_relative}: {error}"));
+        }
+    }
     let sidecar =
         auto_memory::application::ingest::build_sidecar(&source_relative, &extraction, &checksum);
-    let run_id = auto_memory::application::ingest::run_id(&source_relative, &checksum);
+    let run_id = auto_memory::application::ingest::run_id(&source_relative, &checksum, &extraction);
     let run = auto_memory::application::ingest::build_run_note(
         &source_relative,
         &extraction,
@@ -7199,21 +7215,47 @@ async fn import_document_command(args: ImportDocumentArgs) -> ExitCode {
     );
 
     let sidecar_absolute = vault.join(&sidecar.file_path);
-    // Re-running is a no-op while the source is unchanged, and a hand-written or enriched
-    // note at the sidecar path is never overwritten unless `--replace` says so.
+    // Re-running is a no-op while the source and extraction identity are unchanged. A
+    // hand-written or post-import edited note is never overwritten unless `--replace`
+    // says so, and a pristine raw projection is refreshed automatically when the source
+    // bytes or the extractor identity changed.
     if sidecar_absolute.is_file() {
         let Ok(existing) = std::fs::read_to_string(&sidecar_absolute) else {
             return usage(&format!("could not read {}", sidecar.file_path));
         };
-        let unchanged = existing.contains(&format!("source_checksum: {checksum}"));
+        let pristine = auto_memory::application::ingest::recorded_run_id(&existing)
+            .and_then(|recorded| {
+                std::fs::read_to_string(
+                    vault
+                        .join("document-ingestion-runs")
+                        .join(format!("{recorded}.md")),
+                )
+                .ok()
+            })
+            .is_some_and(|run_note| {
+                auto_memory::application::ingest::run_note_records_sidecar(&run_note, &existing)
+            });
+        let unchanged = auto_memory::application::ingest::sidecar_is_unchanged(
+            &existing,
+            &extraction,
+            &checksum,
+        ) && pristine;
         if unchanged {
             println!("unchanged: {}", sidecar.file_path);
             return ExitCode::SUCCESS;
         }
-        if !auto_memory::application::ingest::is_replaceable(&existing) || !replace {
+        let replaceable = auto_memory::application::ingest::is_replaceable(&existing);
+        if !replaceable && !replace {
             return usage(&format!(
                 "{} already exists and was not written by an import; pass --replace to \
                  overwrite it",
+                sidecar.file_path
+            ));
+        }
+        if replaceable && !pristine && !replace {
+            return usage(&format!(
+                "{} has been edited since its ingestion run; move it aside or pass --replace \
+                 to overwrite it",
                 sidecar.file_path
             ));
         }

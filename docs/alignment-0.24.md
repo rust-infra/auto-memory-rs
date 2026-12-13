@@ -143,14 +143,51 @@ Each of these is a deliberate difference, not a gap:
   Firecrawl's native `pdf-inspector` in a bounded subprocess. This port links the same engine
   in and contains it with a caught panic plus the reference's source, page and output limits,
   so `import document` reads a PDF without installing anything. The body keeps the
-  reference's page markers (`<!-- Page N -->` and `<!-- Page N: OCR required -->`), the
+  reference's page markers (`<!-- Page N -->` and `<!-- Page N: OCR required -->`); the
   sidecar carries the extraction summary, and the run note is the only home of the full
-  page map (`unit: unicode_code_point`). The map measures the extractor body; the port's
-  authored `derived_from` line sits above it and is not part of a range. Timestamps and
-  durations are omitted so re-importing an unchanged source stays byte-identical. Office
-  files still try `markitdown`/`pandoc`/`textutil`; when none is installed the sidecar
-  records that explicitly, naming the missing tool. An empty sidecar would read as "this
-  document has no text", which is a lie a model would act on.
+  page map (`unit: unicode_code_point`). The summary records the engine, engine version,
+  extraction profile, canonical `options_hash`, classification, status, `extracted_at`,
+  `duration_ms`, page/OCR counts and layout diagnostics. The run id hashes the source
+  checksum and pipeline version plus, for PDFs, the engine, version, profile and options
+  hash, so an engine upgrade or a limit change starts a new run instead of reusing an
+  older provenance record. The map measures the extractor body; the port's authored
+  `derived_from` line sits above it and is not part of a range. Office files still try
+  `markitdown`/`pandoc`/`textutil`; when none is installed the sidecar records that
+  explicitly, naming the missing tool. An empty sidecar would read as "this document has
+  no text", which is a lie a model would act on.
+- **Re-import checks the whole identity, and refuses to clobber edits.** A run is a no-op
+  only when the source checksum, pipeline version and PDF extractor identity all still
+  match. A pristine raw projection is refreshed automatically when they change. The run
+  note fingerprints the sidecar bytes (`output.raw.checksum`); a sidecar edited or
+  enriched after its run note was written is refused, matching the reference. This port
+  keeps `--replace` as an explicit escape hatch. The source is read once, extracted from
+  that snapshot, and re-read before anything is written, so a source replaced during
+  extraction is rejected rather than recorded under stale provenance.
+- **PDF process isolation is the remaining extraction difference.** The reference's child
+  process enforces a 512 MiB memory ceiling, a 30 s wall-clock deadline, a 25 s CPU
+  budget and single-extraction concurrency. This port runs in-process, so those four
+  limits have no analogue; a caught panic is not a killable child. The source (10 MiB),
+  page (100) and output (5 MiB) limits are enforced, and changing any of them changes
+  the options hash and therefore the run identity.
+
+### PDF feature checklist
+
+| Feature | Status |
+|---|---|
+| Text/scanned/image/mixed classification | Aligned (`classify_pdf_mem`, then the full pass). |
+| Per-page markers and OCR-required markers | Aligned, including separator ownership and the final newline. |
+| Source/page/output bounds | Aligned: 10 MiB, 100 pages, 5 MiB. |
+| Extraction summary (`options_hash`, timestamps, duration, confidence, layout flags) | Aligned. |
+| Page map on the run note only | Aligned: Unicode code-point ranges, body length and SHA-256, OCR markers keep a range. |
+| Deterministic run identity over extraction inputs | Aligned semantically; the port keeps a readable `run-<hex>` id instead of a reference UUID. |
+| Unchanged re-import no-op; changed engine/options/source starts a new run | Aligned. |
+| Protect an edited or enriched sidecar | Aligned through the run note checksum; `--replace` is a port-only override. |
+| Process isolation (memory, wall clock, CPU, concurrency) | Difference: in-process panic containment, documented above. |
+| Source PDF as an indexed file entity and `derived_from` graph edge | Open: H1 non-Markdown indexing remains deferred; the body link is present but the source file is not an entity. |
+| Source identity object (`source.file_path`, media type, entity id, size) | Partial: the port keeps `source`/`source_checksum` strings; the entity-backed object depends on H1. |
+| Page citations (`locator`, `sources`, footnotes) | Open: the reference path is document enrichment; the local import does not run that pass. |
+| PDF metadata (title/author/subject/keywords) | Not persisted by the reference summary either; the note title is the source file name. |
+| OCR execution | Both mark pages that need OCR; neither performs OCR in the import path. |
 - **bm25 absolute scores differ from the 0.23.2 capture.** Adding the `cjk_grams` column
   changes FTS5's length normalization. Ranking, membership and `matched_chunk` are still
   pinned exactly; the score assertions now check the invariant that survives a rescale
