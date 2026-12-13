@@ -170,6 +170,9 @@ Each of these is a deliberate difference, not a gap:
   page (100) and output (5 MiB) limits are enforced, and changing any of them changes
   the options hash and therefore the run identity.
 
+The full implementation record, including the complex-layout fixture and its pinned
+degradations, is in [pdf-ingestion.md](pdf-ingestion.md).
+
 ### PDF feature checklist
 
 | Feature | Status |

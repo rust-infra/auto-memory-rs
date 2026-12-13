@@ -23,6 +23,7 @@ Project specs and plans are stored outside the user-documentation tree in `../sp
 | [hooks.md](hooks.md) | 中文 hook 接入：四层触发点（watch / git hook / Codex·Claude Code·Tact 插件 hook / Tact 进程内）、命令 hook 契约、`tools/auto-memory-hook.py` 用法与实测 |
 | [tact-ui-integration.md](tact-ui-integration.md) | 中文集成分析：auto-memory 作为**独立产品**接进 tact-ui——两条进程边界（MCP 子进程 / 插件 command hook）、Tact 侧现状对照、产品侧要补的适配（`tact` harness、插件包、配置发现、分发），以及为什么不链接库 |
 | [architecture-guide.md](architecture-guide.md) | 中文架构与数据流：分层图、磁盘布局、SQLite 表关系（ER）、索引/写入流程、检索各路径流程（文本/向量/混合/重排/图遍历）、常量出处 |
+| [pdf-ingestion.md](pdf-ingestion.md) | PDF 导入归档：读取/校验、`pdf-inspector` 提取、页标记与 page map、sidecar/run note、幂等与编辑保护、检索、复杂 fixture 与已知布局退化 |
 | [database-schema.md](database-schema.md) | SQLite 索引库 schema 归档：10 张表的逐字段说明、索引/外键与级联清单、schema 版本迁移，以及 Mermaid ER 关联图 |
 | [knowledge-graph.md](knowledge-graph.md) | 中文入门：实体/观察/关系三个概念、关系从 Markdown 怎么产生、数据库字段、目标解析、图遍历，以及新手常见误解 |
 | [glossary.md](glossary.md) | 术语表：entity / observation / relation / permalink / note_type / `memory://` 等正式名与中文对照，含易混对照表和"不是本项目术语"清单 |
@@ -180,7 +181,8 @@ Project specs and plans are stored outside the user-documentation tree in `../sp
   re-import reuses a run only while that full identity matches; an edited sidecar is
   protected by the checksum its run note records. Office extraction is opportunistic
   through `markitdown`/`pandoc`/`textutil`; a missing converter still produces the
-  explicit "not extracted" sidecar.
+  explicit "not extracted" sidecar. The full process and its fixtures are archived in
+  [pdf-ingestion.md](pdf-ingestion.md).
 
 ## Errata
 
