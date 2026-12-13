@@ -188,6 +188,8 @@ degradations, is in [pdf-ingestion.md](pdf-ingestion.md).
 | Process isolation (memory, wall clock, CPU, concurrency) | Difference: in-process panic containment, documented above. |
 | Source PDF as an indexed file entity and `derived_from` graph edge | Open: H1 non-Markdown indexing remains deferred; the body link is present but the source file is not an entity. |
 | Source identity object (`source.file_path`, media type, entity id, size) | Partial: the port keeps `source`/`source_checksum` strings; the entity-backed object depends on H1. |
+| Sidecar/run-note envelope (`schema_version`, `started_at`, entity id, raw revision kind, storage version) | Partial: the extraction summary, ingestion input/run id, raw checksum and timestamp are present; the remaining envelope fields depend on the entity-backed source identity. |
+| Provenance relation origin | Partial: the port writes an authored `derived_from` field/line; the reference projects the relation from `source.entity_external_id`. |
 | Page citations (`locator`, `sources`, footnotes) | Open: the reference path is document enrichment; the local import does not run that pass. |
 | PDF metadata (title/author/subject/keywords) | Not persisted by the reference summary either; the note title is the source file name. |
 | OCR execution | Both mark pages that need OCR; neither performs OCR in the import path. |

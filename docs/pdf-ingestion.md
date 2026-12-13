@@ -321,10 +321,13 @@ the complex fixture with `./scripts/make-complex-pdf-fixture.sh`.
 |---|---|
 | Process isolation | In-process panic containment instead of a killable child; memory/wall/CPU/concurrency limits are not enforced |
 | Run id encoding | Readable `run-<16 hex>` instead of a reference UUID |
-| Source identity | `source` / `source_checksum` strings instead of the reference source object backed by an indexed entity |
+| Options hash | Covers the three enforced limits; the reference hashes its full worker-limit object |
+| Source envelope | `source` / `source_checksum` strings instead of the reference source object (`kind`, `media_type`, `entity_external_id`, `size_bytes`, `storage_version_id`, `storage_etag`) |
 | Source PDF entity | Not indexed as an entity (H1 deferred) |
+| Sidecar envelope | No `schema_version`; no `sources` citations; `derived_from` is an authored field/line rather than a relation projected from a source entity |
+| Run-note envelope | Missing `schema_version`, `ingestion.started_at`, `output.document_entity_external_id`, `output.raw.kind`, and `output.raw.storage_version_id`; `raw.checksum` covers the sidecar bytes while the reference records a sidecar-Markdown checksum plus a physical storage version, and `raw.created_at` is the acceptance time rather than the extraction time |
+| Run-note body | Status-oriented text instead of the reference's permanent descriptive body with source/document wikilinks |
 | Page citations | The local import does not run the enrichment pass that emits `locator` / `sources` / footnotes |
-| `options_hash` | Covers the three enforced limits; the reference hashes its full worker-limit object |
 
 The extraction body, page markers, OCR markers, page map semantics, timestamps, duration,
 confidence, layout diagnostics, and sidecar checksum behavior follow the reference.
