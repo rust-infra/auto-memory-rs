@@ -338,7 +338,8 @@ auto-memory mcp --vault ~/vault --index ~/.local/share/auto-memory/memory.db --p
 ```
 
 `--host` defaults to `127.0.0.1`, `--port` to `8765`, `--path` to `/mcp`. The host defaults to
-loopback because the endpoint is unauthenticated; pass `--host 0.0.0.0` to expose it. The port
+loopback because the endpoint is unauthenticated by default; pass `--host 0.0.0.0` to expose it,
+and `--auth-token`/`--auth-token-file` to require a bearer token. The port
 is deliberately not the reference CLI's `8000`, to avoid colliding with a running reference
 server. The endpoint is the
 specification's Streamable HTTP transport (JSON-RPC `POST`, `Mcp-Session-Id`, SSE responses),
@@ -360,6 +361,24 @@ reverse proxy still works; pass `--allow-host`/`--allow-origin` for the proxy's 
 `Origin` in that case. HTTPS encrypts the transport but does not authenticate clients: the
 endpoint remains unauthenticated, so add authentication at the proxy (or keep it on loopback)
 when exposing it.
+
+To require a bearer token, pass it directly or put it in a file:
+
+```bash
+auto-memory mcp --http --host 0.0.0.0 --port 8765 --path /mcp \
+  --auth-token-file /etc/auto-memory/mcp-token \
+  --vault ~/vault --index ~/.local/share/auto-memory/memory.db --project oracle
+```
+
+Every request to the Streamable HTTP endpoint or the legacy SSE routes must carry
+`Authorization: Bearer <token>`; a missing or wrong token returns `401 Unauthorized` with a
+`WWW-Authenticate: Bearer` header. Both flags are available to the HTTP transports only.
+Prefer `--auth-token-file` because `--auth-token` is visible in process listings; surrounding
+whitespace and the trailing newline in the file are ignored. The token is read once at startup,
+so rotation also needs a restart. Over plain HTTP the bearer token travels in cleartext, so pair
+authentication with `--tls-cert`/`--tls-key` whenever the listener is not on loopback. Browser
+`EventSource` clients cannot set the `Authorization` header; use a proxy or cookie-based
+authentication for that case.
 
 The legacy SSE transport is available for clients that still need it:
 

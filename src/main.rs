@@ -20,8 +20,8 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 
 use auto_memory::adapters::mcp::http::{
-    DEFAULT_HTTP_HOST, DEFAULT_HTTP_PATH, DEFAULT_HTTP_PORT, HostAllowlist, HttpServer, TlsConfig,
-    bind, serve_on_guarded_tls, serve_sse_on_guarded_tls,
+    AuthToken, DEFAULT_HTTP_HOST, DEFAULT_HTTP_PATH, DEFAULT_HTTP_PORT, HostAllowlist, HttpServer,
+    TlsConfig, bind, serve_on_guarded_tls, serve_sse_on_guarded_tls,
 };
 use auto_memory::adapters::mcp::{McpServer, ensure_project};
 use auto_memory::application::activity::{
@@ -1000,6 +1000,13 @@ struct McpArgs {
     /// PEM private key for HTTPS. Requires `--tls-cert`.
     #[arg(long, value_name = "PEM")]
     tls_key: Option<PathBuf>,
+    /// Bearer token required by the HTTP transports. Prefer `--auth-token-file`:
+    /// a command-line token is visible in process listings.
+    #[arg(long, value_name = "TOKEN", conflicts_with = "auth_token_file")]
+    auth_token: Option<String>,
+    /// File containing the bearer token for the HTTP transports.
+    #[arg(long, value_name = "PATH", conflicts_with = "auth_token")]
+    auth_token_file: Option<PathBuf>,
     /// Refuse the tools that write.
     #[arg(long)]
     read_only: bool,
@@ -4286,6 +4293,8 @@ async fn mcp_command(args: McpArgs) -> ExitCode {
         path,
         tls_cert,
         tls_key,
+        auth_token,
+        auth_token_file,
         read_only,
         allow_host,
         allow_origin,
@@ -4313,6 +4322,26 @@ async fn mcp_command(args: McpArgs) -> ExitCode {
     if tls.is_some() && transport == McpTransport::Stdio {
         return usage(
             "--tls-cert/--tls-key require an HTTP transport \
+             (--http, --transport streamable-http, or --transport sse)",
+        );
+    }
+    let auth = match (auth_token, auth_token_file) {
+        (None, None) => None,
+        (Some(token), None) => Some(match AuthToken::new(token) {
+            Ok(auth) => auth,
+            Err(error) => return usage(&error.to_string()),
+        }),
+        (None, Some(path)) => Some(match AuthToken::from_file(&path) {
+            Ok(auth) => auth,
+            Err(error) => return usage(&error.to_string()),
+        }),
+        (Some(_), Some(_)) => {
+            return usage("--auth-token and --auth-token-file are mutually exclusive");
+        }
+    };
+    if auth.is_some() && transport == McpTransport::Stdio {
+        return usage(
+            "--auth-token/--auth-token-file require an HTTP transport \
              (--http, --transport streamable-http, or --transport sse)",
         );
     }
@@ -4369,6 +4398,7 @@ async fn mcp_command(args: McpArgs) -> ExitCode {
         index = %index.display(),
         read_only,
         tls = tls.is_some(),
+        auth = auth.is_some(),
         transport = match transport {
             McpTransport::Stdio => "stdio",
             McpTransport::Http => "streamable-http",
@@ -4441,6 +4471,9 @@ async fn mcp_command(args: McpArgs) -> ExitCode {
         );
         if read_only {
             server = server.with_read_only(true);
+        }
+        if let Some(auth) = auth {
+            server = server.with_auth(auth);
         }
         server = server.with_constrained(constrained);
         if let Some(provider) = provider {
