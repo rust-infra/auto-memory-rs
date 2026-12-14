@@ -20,8 +20,8 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 
 use auto_memory::adapters::mcp::http::{
-    DEFAULT_HTTP_HOST, DEFAULT_HTTP_PATH, DEFAULT_HTTP_PORT, HostAllowlist, HttpServer, bind,
-    serve_on_guarded, serve_sse_on_guarded,
+    DEFAULT_HTTP_HOST, DEFAULT_HTTP_PATH, DEFAULT_HTTP_PORT, HostAllowlist, HttpServer, TlsConfig,
+    bind, serve_on_guarded_tls, serve_sse_on_guarded_tls,
 };
 use auto_memory::adapters::mcp::{McpServer, ensure_project};
 use auto_memory::application::activity::{
@@ -974,6 +974,12 @@ struct McpArgs {
     /// HTTP path of the MCP endpoint.
     #[arg(long, value_name = "PATH")]
     path: Option<String>,
+    /// PEM certificate chain for HTTPS (leaf first). Requires `--tls-key`.
+    #[arg(long, value_name = "PEM")]
+    tls_cert: Option<PathBuf>,
+    /// PEM private key for HTTPS. Requires `--tls-cert`.
+    #[arg(long, value_name = "PEM")]
+    tls_key: Option<PathBuf>,
     /// Refuse the tools that write.
     #[arg(long)]
     read_only: bool,
@@ -4257,6 +4263,8 @@ async fn mcp_command(args: McpArgs) -> ExitCode {
         host,
         port,
         path,
+        tls_cert,
+        tls_key,
         read_only,
         allow_host,
         allow_origin,
@@ -4276,6 +4284,17 @@ async fn mcp_command(args: McpArgs) -> ExitCode {
         None if http => McpTransport::Http,
         None => McpTransport::Stdio,
     };
+    let tls = match (tls_cert, tls_key) {
+        (None, None) => None,
+        (Some(cert), Some(key)) => Some(TlsConfig::new(cert, key)),
+        _ => return usage("--tls-cert and --tls-key must be used together"),
+    };
+    if tls.is_some() && transport == McpTransport::Stdio {
+        return usage(
+            "--tls-cert/--tls-key require an HTTP transport \
+             (--http, --transport streamable-http, or --transport sse)",
+        );
+    }
     // A Codex session starts its MCP server in the session cwd, so the same
     // `.codex/auto-memory.json` mapping that briefs the hook can also pin the
     // server without repeating the project in static MCP argv.
@@ -4328,6 +4347,7 @@ async fn mcp_command(args: McpArgs) -> ExitCode {
         vault = %vault.display(),
         index = %index.display(),
         read_only,
+        tls = tls.is_some(),
         transport = match transport {
             McpTransport::Stdio => "stdio",
             McpTransport::Http => "streamable-http",
@@ -4428,9 +4448,9 @@ async fn mcp_command(args: McpArgs) -> ExitCode {
             }
         };
         let served = if transport == McpTransport::Sse {
-            serve_sse_on_guarded(server, listener, allow, shutdown_signal()).await
+            serve_sse_on_guarded_tls(server, listener, allow, tls, shutdown_signal()).await
         } else {
-            serve_on_guarded(server, listener, path, allow, shutdown_signal()).await
+            serve_on_guarded_tls(server, listener, path, allow, tls, shutdown_signal()).await
         };
         return match served {
             Ok(()) => ExitCode::SUCCESS,

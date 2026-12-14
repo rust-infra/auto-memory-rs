@@ -35,8 +35,9 @@ docker run --rm -p 8765:8765 \
     ghcr.io/rust-infra/auto-memory-rs:latest
 ```
 
-It serves streamable HTTP MCP on `/mcp`; see [`docs/release-checklist.md`](docs/release-checklist.md)
-§1c for the image's defaults and how to run it over stdio instead.
+It serves streamable HTTP MCP on `/mcp` (optionally HTTPS with `--tls-cert`/`--tls-key`); see
+[`docs/release-checklist.md`](docs/release-checklist.md) §1c for the image's defaults and how to
+run it over stdio instead.
 
 ## Layout
 

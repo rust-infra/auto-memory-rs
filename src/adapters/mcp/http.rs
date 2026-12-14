@@ -24,7 +24,8 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
-use std::path::PathBuf;
+use std::io::BufReader;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use axum::Router;
@@ -35,6 +36,7 @@ use axum::middleware::{self, Next};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::serve::Listener;
 use rmcp::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, GetPromptRequestParams, GetPromptResult, Implementation,
@@ -50,6 +52,9 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::mpsc;
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::ServerConfig as RustlsServerConfig;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
@@ -74,6 +79,93 @@ pub const DEFAULT_HTTP_HOST: &str = "127.0.0.1";
 pub const DEFAULT_HTTP_PORT: u16 = 8765;
 /// Default `--path`, mirroring the reference CLI.
 pub const DEFAULT_HTTP_PATH: &str = "/mcp";
+
+/// PEM files that enable TLS on the HTTP transports.
+///
+/// The certificate file is the full chain, leaf first; the key file may hold a
+/// PKCS#8, PKCS#1, or SEC1 private key. Both are read once at startup, so a rotated
+/// certificate needs a restart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TlsConfig {
+    /// Certificate chain in PEM form.
+    pub cert: PathBuf,
+    /// Private key in PEM form.
+    pub key: PathBuf,
+}
+
+impl TlsConfig {
+    /// Pair a certificate chain with its private key.
+    pub fn new(cert: impl Into<PathBuf>, key: impl Into<PathBuf>) -> Self {
+        Self {
+            cert: cert.into(),
+            key: key.into(),
+        }
+    }
+
+    /// Load the PEM files and build the acceptor shared by every listener.
+    fn acceptor(&self) -> Result<TlsAcceptor> {
+        let certs = load_certs(&self.cert)?;
+        let key = load_private_key(&self.key)?;
+        // rustls 0.23.48 deprecated the ring provider because it has no post-quantum
+        // support. The pure-Rust build is a deliberate constraint: aws-lc-rs would
+        // add a C toolchain to every build, so accept the deprecation instead.
+        #[allow(deprecated)]
+        let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+        let config = RustlsServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|error| Error::InvalidArgument {
+                message: format!("unsupported TLS protocol configuration: {error}"),
+            })?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|error| Error::InvalidArgument {
+                message: format!(
+                    "invalid TLS certificate/key pair ({} / {}): {error}",
+                    self.cert.display(),
+                    self.key.display()
+                ),
+            })?;
+        Ok(TlsAcceptor::from(Arc::new(config)))
+    }
+}
+
+/// Read every certificate in a PEM chain.
+fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
+    let file = std::fs::File::open(path).map_err(|error| Error::InvalidArgument {
+        message: format!("failed to open TLS certificate {}: {error}", path.display()),
+    })?;
+    let certs = rustls_pemfile::certs(&mut BufReader::new(file))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|error| Error::InvalidArgument {
+            message: format!(
+                "failed to parse TLS certificate {}: {error}",
+                path.display()
+            ),
+        })?;
+    if certs.is_empty() {
+        return Err(Error::InvalidArgument {
+            message: format!("no certificates found in {}", path.display()),
+        });
+    }
+    Ok(certs)
+}
+
+/// Read the first private key in a PEM file.
+fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
+    let file = std::fs::File::open(path).map_err(|error| Error::InvalidArgument {
+        message: format!("failed to open TLS private key {}: {error}", path.display()),
+    })?;
+    rustls_pemfile::private_key(&mut BufReader::new(file))
+        .map_err(|error| Error::InvalidArgument {
+            message: format!(
+                "failed to parse TLS private key {}: {error}",
+                path.display()
+            ),
+        })?
+        .ok_or_else(|| Error::InvalidArgument {
+            message: format!("no private key found in {}", path.display()),
+        })
+}
 
 /// Shared backend behind every HTTP session.
 ///
@@ -432,6 +524,43 @@ pub async fn bind(host: &str, port: u16) -> std::io::Result<TcpListener> {
     TcpListener::bind(addr).await
 }
 
+/// A TCP listener that completes a rustls handshake before handing the stream to
+/// `axum::serve`.
+///
+/// A failed handshake belongs to one client, not the server, so it is logged and the
+/// accept loop continues. `axum::serve` treats an accept error as fatal, so the retry
+/// has to happen here rather than in a layer above it.
+struct TlsListener {
+    inner: TcpListener,
+    acceptor: TlsAcceptor,
+}
+
+impl Listener for TlsListener {
+    type Io = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let (stream, addr) = match self.inner.accept().await {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    tracing::warn!(%error, "mcp tls listener accept failed");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+            match self.acceptor.accept(stream).await {
+                Ok(stream) => return (stream, addr),
+                Err(error) => tracing::warn!(%addr, %error, "mcp tls handshake failed"),
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
+
 /// Serve the Streamable HTTP transport on an already-bound listener.
 ///
 /// `shutdown` stops the listener and cancels every live session, so SSE streams do
@@ -519,9 +648,22 @@ pub async fn serve_sse_on_guarded(
     allow: HostAllowlist,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
+    serve_sse_on_guarded_tls(server, listener, allow, None, shutdown).await
+}
+
+/// Serve the legacy SSE transport, optionally behind TLS.
+pub async fn serve_sse_on_guarded_tls(
+    server: HttpServer,
+    listener: TcpListener,
+    allow: HostAllowlist,
+    tls: Option<TlsConfig>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<()> {
+    let acceptor = tls.as_ref().map(TlsConfig::acceptor).transpose()?;
     let addr = listener.local_addr()?;
     let loopback = addr.ip().is_loopback();
-    tracing::info!(%addr, loopback, "mcp sse transport listening");
+    let scheme = if acceptor.is_some() { "https" } else { "http" };
+    tracing::info!(%addr, loopback, scheme, "mcp sse transport listening");
     if !loopback {
         tracing::warn!(
             %addr,
@@ -549,9 +691,21 @@ pub async fn serve_sse_on_guarded(
             async move { enforce_host_guard(guard, request, next).await }
         }));
     }
-    axum::serve(listener, router)
+    if let Some(acceptor) = acceptor {
+        axum::serve(
+            TlsListener {
+                inner: listener,
+                acceptor,
+            },
+            router,
+        )
         .with_graceful_shutdown(shutdown)
         .await?;
+    } else {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(shutdown)
+            .await?;
+    }
     Ok(())
 }
 
@@ -584,14 +738,29 @@ pub async fn serve_on_guarded(
     allow: HostAllowlist,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
+    serve_on_guarded_tls(server, listener, path, allow, None, shutdown).await
+}
+
+/// Serve the Streamable HTTP transport with an explicit guard and optional TLS.
+pub async fn serve_on_guarded_tls(
+    server: HttpServer,
+    listener: TcpListener,
+    path: &str,
+    allow: HostAllowlist,
+    tls: Option<TlsConfig>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<()> {
     let path = normalize_path(path)?;
+    let acceptor = tls.as_ref().map(TlsConfig::acceptor).transpose()?;
     let addr = listener.local_addr()?;
     let loopback = addr.ip().is_loopback();
+    let scheme = if acceptor.is_some() { "https" } else { "http" };
     tracing::info!(
         %addr,
         path = %path,
         read_only = server.read_only,
         loopback,
+        scheme,
         "mcp streamable http transport listening"
     );
     if !loopback {
@@ -629,12 +798,25 @@ pub async fn serve_on_guarded(
             async move { enforce_host_guard(guard, request, next).await }
         }));
     }
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            shutdown.await;
-            cancellation.cancel();
-        })
+    let shutdown = async move {
+        shutdown.await;
+        cancellation.cancel();
+    };
+    if let Some(acceptor) = acceptor {
+        axum::serve(
+            TlsListener {
+                inner: listener,
+                acceptor,
+            },
+            router,
+        )
+        .with_graceful_shutdown(shutdown)
         .await?;
+    } else {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(shutdown)
+            .await?;
+    }
     Ok(())
 }
 
