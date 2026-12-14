@@ -190,8 +190,8 @@ degradations, is in [pdf-ingestion.md](pdf-ingestion.md).
 | Protect an edited or enriched sidecar | Aligned through the run note checksum; `--replace` is a port-only override. |
 | Process isolation (memory, wall clock, CPU, concurrency) | Aligned through the hidden `__pdf-worker` child; Linux applies the memory rlimit, Unix the CPU rlimit, the parent the deadline/output caps, and a process lock the concurrency. |
 | Options hash scope | Difference: hashes the three enforced limits; the reference hashes its full worker-limit object. |
-| Source PDF as an indexed file entity and `derived_from` graph edge | Open: H1 non-Markdown indexing remains deferred; the body link is present but the source file is not an entity. |
-| Source identity object (`source.file_path`, media type, entity id, size) | Aligned shape: the object carries kind, media type, deterministic entity id, path, checksum, size and storage ETag; the entity row itself depends on H1. |
+| Source PDF as an indexed file entity and `derived_from` graph edge | Aligned: non-Markdown files are indexed as `note_type: file` entities; `derived_from` resolves to the source. |
+| Source identity object (`source.file_path`, media type, entity id, size) | Aligned: the object carries kind, media type, deterministic entity id, path, checksum, size and storage ETag, and the source entity row exists. |
 | Sidecar/run-note envelope (`schema_version`, `started_at`, entity id, raw revision kind, storage version) | Aligned shape: schema version, source object, run state, document id, raw revision kind and storage version are present; citation sources remain open. |
 | Provenance relation origin | Partial: the port writes an authored `derived_from` field/line; the reference projects the relation from `source.entity_external_id`. |
 | Page citations (`locator`, `sources`, footnotes) | Open: the reference path is document enrichment; the local import does not run that pass. |
@@ -245,10 +245,11 @@ The write path stayed text-only because the embedder is an optional ONNX depende
 attached the provider to the write and watch paths and now embeds the accepted entity after
 its text rows commit. A pass with no attached runtime remains text-only by design.
 
-Further confirmed gaps — non-Markdown indexing, ignore-rule application, frontmatter merge on
-overwrite, permalink collisions, filtered vector recall, valid-time in semantic search, prompt /
-resource coverage, POSIX verbs, directory operations and others — are catalogued with evidence
-and a suggested repair order in [parity-audit-2026-11-29.md](parity-audit-2026-11-29.md).
+Further confirmed gaps — ignore-rule application, frontmatter merge on overwrite, permalink
+collisions, filtered vector recall, valid-time in semantic search, prompt / resource coverage,
+POSIX verbs, directory operations and others — are catalogued with evidence and a suggested
+repair order in [parity-audit-2026-11-29.md](parity-audit-2026-11-29.md). Non-Markdown
+indexing (H1) is now implemented.
 
 ## 4. Test coverage
 

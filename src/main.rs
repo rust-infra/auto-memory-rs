@@ -4731,7 +4731,7 @@ async fn status_command(args: StatusArgs) -> ExitCode {
     };
     let embeddings_ready = embedded >= embeddable;
     let files_on_disk =
-        auto_memory::indexing::document::markdown_files_honouring_ignore(&vault).len();
+        auto_memory::indexing::document::indexable_files_honouring_ignore(&vault).len();
     let phase = if counts.entities == 0 && files_on_disk == 0 {
         "empty"
     } else if counts.entities == 0 {
@@ -6262,7 +6262,7 @@ async fn prune_command(args: PruneArgs) -> ExitCode {
     }
     // The set of files the vault still holds, honouring the current ignore rules.
     let present: std::collections::HashSet<String> =
-        auto_memory::indexing::document::markdown_files_honouring_ignore(&vault)
+        auto_memory::indexing::document::indexable_files_honouring_ignore(&vault)
             .into_iter()
             .map(|(relative, _)| relative)
             .collect();
@@ -7143,19 +7143,21 @@ async fn import_document_command(args: ImportDocumentArgs) -> ExitCode {
         dry_run,
         replace,
     } = args;
-    // The index handle is needed twice — once to resolve the project, once to refresh it
-    // after writing — so the option is cloned rather than moved.
-    let (store, project_name, vault) = match posix_target(index.clone(), project).await {
+    // The index handle is needed for the project lookup and then for source/sidecar writes.
+    let (mut store, project_name, vault) = match posix_target(index, project).await {
         Ok(target) => target,
         Err(message) => return usage(&message),
     };
-    let project_permalink = match store.projects().await {
-        Ok(projects) => projects
-            .into_iter()
-            .find(|row| row.name == project_name)
-            .map_or(project_name.clone(), |row| row.permalink),
+    let Some(project_row) = (match store.projects().await {
+        Ok(projects) => projects,
         Err(error) => return usage(&format!("failed to read projects: {error}")),
+    })
+    .into_iter()
+    .find(|row| row.name == project_name) else {
+        return usage(&format!("project not found: {project_name}"));
     };
+    let project_id = project_row.id;
+    let project_permalink = project_row.permalink;
     // A relative path resolves against the project root, matching `bm ls` and `bm cat`
     // (upstream 0.24.0 #1704).
     let absolute = if path.is_absolute() {
@@ -7190,6 +7192,17 @@ async fn import_document_command(args: ImportDocumentArgs) -> ExitCode {
              org, rst, adoc, pdf, docx, pptx, xlsx"
         ));
     };
+    let mut service = IndexService::new(
+        &mut store,
+        project_id,
+        &vault,
+        IndexOptions::new(&project_permalink),
+    );
+    // H1: the source file owns its own entity row. Index it before extraction so the
+    // sidecar's `derived_from` relation can resolve, even when the sidecar is unchanged.
+    if !dry_run && let Err(error) = service.index_file(&source_relative).await {
+        return usage(&format!("could not index {source_relative}: {error}"));
+    }
     // Read once: the checksum must describe exactly the bytes the extractor saw.
     let source_bytes = match std::fs::read(&absolute) {
         Ok(bytes) => bytes,
@@ -7217,6 +7230,11 @@ async fn import_document_command(args: ImportDocumentArgs) -> ExitCode {
         Err(error) => {
             return usage(&format!("could not re-read {source_relative}: {error}"));
         }
+    }
+    // The first source index happened before the extraction read; refresh it so a
+    // replacement between those two reads cannot leave a stale source checksum.
+    if !dry_run && let Err(error) = service.index_file(&source_relative).await {
+        return usage(&format!("could not index {source_relative}: {error}"));
     }
     let source = auto_memory::application::ingest::SourceIdentity {
         project_permalink: &project_permalink,
@@ -7291,28 +7309,6 @@ async fn import_document_command(args: ImportDocumentArgs) -> ExitCode {
             return usage(&format!("could not write {}: {error}", target.display()));
         }
     }
-    // The index is derived, so the import finishes by refreshing it for the two new notes.
-    let index_path = match cli_index(index) {
-        Some((index, _user)) => index,
-        None => return ExitCode::FAILURE,
-    };
-    let mut store = match Store::open(&index_path).await {
-        Ok(store) => store,
-        Err(error) => {
-            eprintln!("failed to open index {}: {error}", index_path.display());
-            return ExitCode::FAILURE;
-        }
-    };
-    let Some(project_row) = (match store.projects().await {
-        Ok(rows) => rows,
-        Err(error) => return usage(&error.to_string()),
-    })
-    .into_iter()
-    .find(|row| row.path == vault.to_string_lossy()) else {
-        return usage("project not found for the resolved vault");
-    };
-    let options = IndexOptions::new(&project_row.permalink);
-    let mut service = IndexService::new(&mut store, project_row.id, &vault, options);
     for note in [&sidecar, &run] {
         if let Err(error) = service.index_file(&note.file_path).await {
             return usage(&format!("could not index {}: {error}", note.file_path));

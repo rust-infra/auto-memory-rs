@@ -185,7 +185,7 @@ accepted internal difference, or a known gap — each is recorded in the executi
   from `reindex --embeddings`. Until that changes, a newly written note is absent from vector
   and hybrid search until the command runs. See `alignment-0.24.md` §3.
 - **Other confirmed 0.24.1 gaps** — `docs/parity-audit-2026-11-29.md` records the source-level
-  audit: non-Markdown files are not indexed (deferred by scope decision), scans historically
+  audit: non-Markdown indexing (H1) was deferred, then implemented 2026-12-14; scans historically
   ignored `.bmignore`/`.gitignore`, `write_note` overwrite dropped existing frontmatter, permalink
   collisions surfaced as raw SQL errors, semantic/hybrid filtering under-fetched, and several
   MCP/POSIX/config surfaces are incomplete. Its remediation-status section lists what the current

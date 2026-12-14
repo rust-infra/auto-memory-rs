@@ -25,6 +25,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::process::Command;
 
+use auto_memory::storage::Store;
 use common::Scratch;
 
 /// Register a project over a fresh vault and return `(dir, vault, index)`.
@@ -437,6 +438,144 @@ fn a_pdf_imports_through_the_isolated_worker() {
     assert!(
         sidecar.contains("engine: firecrawl/pdf-inspector"),
         "{sidecar}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pdf_source_is_an_entity_and_derived_from_resolves() {
+    let (_dir, vault, index) = project("ingest-source-entity");
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/documents/hello.pdf");
+    fs::copy(&fixture, vault.join("report.pdf")).expect("pdf");
+    let (ok, _stdout, stderr) = import(&vault, &index, &["report.pdf"]);
+    assert!(ok, "{stderr}");
+
+    let store = Store::open(&index).await.expect("store");
+    let project = store
+        .projects()
+        .await
+        .expect("projects")
+        .into_iter()
+        .find(|row| row.name == "oracle")
+        .expect("project");
+    let source = store
+        .entity_by_file_path(project.id, "report.pdf")
+        .await
+        .expect("lookup")
+        .expect("source entity");
+    assert_eq!(source.note_type, "file");
+    assert!(source.permalink.is_none());
+    assert_eq!(
+        source
+            .metadata
+            .get("content_type")
+            .and_then(serde_json::Value::as_str),
+        Some("application/pdf")
+    );
+    let sidecar_markdown =
+        fs::read_to_string(vault.join("report.pdf.md")).expect("sidecar markdown");
+    let (frontmatter, _) = auto_memory::markdown::serialize::split_frontmatter(&sidecar_markdown)
+        .expect("frontmatter")
+        .expect("frontmatter present");
+    let sidecar_source_id = frontmatter
+        .get(serde_yaml_ng::Value::String("source".to_owned()))
+        .and_then(serde_yaml_ng::Value::as_mapping)
+        .and_then(|source| {
+            source.get(serde_yaml_ng::Value::String(
+                "entity_external_id".to_owned(),
+            ))
+        })
+        .and_then(serde_yaml_ng::Value::as_str)
+        .expect("sidecar source entity id");
+    assert_eq!(
+        source.external_id, sidecar_source_id,
+        "the indexed source entity and the sidecar's source object must agree"
+    );
+    let sidecar = store
+        .entity_by_file_path(project.id, "report.pdf.md")
+        .await
+        .expect("lookup")
+        .expect("sidecar entity");
+    let relations = store.relations(project.id).await.expect("relations");
+    assert!(
+        relations.iter().any(|relation| {
+            relation.from_id == sidecar.id
+                && relation.relation_type == "derived_from"
+                && relation.to_id == Some(source.id)
+        }),
+        "the sidecar's derived_from edge must resolve to the source PDF"
+    );
+    let directory = store
+        .directory_rows(project.id, "")
+        .await
+        .expect("directory");
+    assert!(
+        directory
+            .iter()
+            .any(|row| { row.file_path == "report.pdf" && row.content_type == "application/pdf" }),
+        "the source file must be visible as an application/pdf entity"
+    );
+
+    let reindex = Command::new(env!("CARGO_BIN_EXE_auto-memory"))
+        .args(["reindex", "--index"])
+        .arg(&index)
+        .args(["--project", "oracle"])
+        .output()
+        .expect("reindex");
+    assert!(
+        reindex.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reindex.stderr)
+    );
+    let store = Store::open(&index).await.expect("store after reindex");
+    assert!(
+        store
+            .entity_by_file_path(project.id, "report.pdf")
+            .await
+            .expect("lookup")
+            .is_some(),
+        "reconcile must not prune the source file entity"
+    );
+    drop(store);
+    let full = Command::new(env!("CARGO_BIN_EXE_auto-memory"))
+        .args(["reindex", "--full", "--index"])
+        .arg(&index)
+        .args(["--project", "oracle"])
+        .output()
+        .expect("full reindex");
+    assert!(
+        full.status.success(),
+        "{}",
+        String::from_utf8_lossy(&full.stderr)
+    );
+    let store = Store::open(&index).await.expect("store after full reindex");
+    let source = store
+        .entity_by_file_path(project.id, "report.pdf")
+        .await
+        .expect("lookup")
+        .expect("source entity after full reindex");
+    assert_eq!(source.note_type, "file");
+    assert!(source.permalink.is_none());
+    drop(store);
+    let prune = Command::new(env!("CARGO_BIN_EXE_auto-memory"))
+        .args(["prune", "--yes", "--index"])
+        .arg(&index)
+        .args(["--project", "oracle"])
+        .output()
+        .expect("prune");
+    assert!(
+        prune.status.success(),
+        "{}",
+        String::from_utf8_lossy(&prune.stderr)
+    );
+    let store = Store::open(&index).await.expect("store after prune");
+    assert!(
+        store
+            .entity_by_file_path(project.id, "report.pdf")
+            .await
+            .expect("lookup")
+            .is_some(),
+        "prune must keep a source file that is still on disk"
     );
 }
 

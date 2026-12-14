@@ -27,6 +27,8 @@ import document report.pdf
   │
   ├─ resolve project + validate path/extension
   │
+  ├─ index the source as a note_type:file entity (H1)
+  │
   ├─ read the source once
   │    └─ SHA-256 of the exact bytes used for extraction
   │
@@ -281,9 +283,11 @@ search "quarterly"
   → snippet: extracted Markdown
 ```
 
-The original PDF is **not** indexed as a non-Markdown entity in this port (the H1 scope
-decision). The `derived_from` relation points at `report.pdf`, but the target side is not
-an entity. The page map is provenance/citation material; it does not affect ranking.
+The original PDF is indexed as its own `note_type: file` entity
+(`content_type: application/pdf`, `format: pdf`, no permalink, no body). It appears in
+`list_directory`, `find` and filename search, and the sidecar's `derived_from` relation
+resolves to it. Reconcile, full rebuild, prune and the watcher all preserve source file
+entities. The page map remains provenance/citation material and does not affect ranking.
 
 ## 8. Complex-layout fixture
 
@@ -347,10 +351,9 @@ the complex fixture with `./scripts/make-complex-pdf-fixture.sh`.
 | Area | Difference |
 |---|---|
 | Options hash | Covers the three enforced limits; the reference hashes its full worker-limit object |
-| Source PDF entity | The `source` object records the deterministic entity id the indexer would assign, but H1 means the PDF itself is not an entity row; the `derived_from` target remains unresolved |
 | Provenance relation origin | `derived_from` is an authored field/line; the reference projects the relation from `source.entity_external_id` |
 | Page citations | The local import does not run the enrichment pass that emits `locator` / `sources` / footnotes |
 
 The extraction body, page markers, OCR markers, page map semantics, timestamps, duration,
 confidence, layout diagnostics, process isolation, source/run-note envelope fields, and
-sidecar checksum behavior follow the reference.
+sidecar checksum/source-entity behavior follow the reference.
