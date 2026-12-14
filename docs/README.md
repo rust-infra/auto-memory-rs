@@ -176,13 +176,14 @@ Project specs and plans are stored outside the user-documentation tree in `../sp
   the reference's named `tool` wrappers plus a generic `tool call`, `man install`, and
   `status --verbose/--wait/--local` are in. The legacy SSE transport is served at `/sse`, and
   vectors use the bundled sqlite-vec `vec0` backend.
-  PDFs are extracted in-process by the bundled `pdf-inspector` engine — per-page markers,
-  OCR flags, extraction-options/engine provenance, and a page map on the run note. A
-  re-import reuses a run only while that full identity matches; an edited sidecar is
-  protected by the checksum its run note records. Office extraction is opportunistic
-  through `markitdown`/`pandoc`/`textutil`; a missing converter still produces the
-  explicit "not extracted" sidecar. The full process and its fixtures are archived in
-  [pdf-ingestion.md](pdf-ingestion.md).
+  PDFs are extracted by the bundled `pdf-inspector` engine through a hidden
+  `__pdf-worker` child with deadline/output caps and POSIX resource limits — per-page
+  markers, OCR flags, extraction-options/engine provenance, and a page map on the run
+  note. A re-import reuses a run only while that full identity matches; an edited
+  sidecar is protected by the checksum its run note records. Office extraction is
+  opportunistic through `markitdown`/`pandoc`/`textutil`; a missing converter still
+  produces the explicit "not extracted" sidecar. The full process and its fixtures are
+  archived in [pdf-ingestion.md](pdf-ingestion.md).
 
 ## Errata
 

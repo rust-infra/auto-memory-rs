@@ -21,10 +21,12 @@
 //!   no text", which is a lie, while an explicit "not extracted" note tells the caller
 //!   to install the converter.
 //!
-//! PDF extraction is contained: a malformed file returns an error instead of aborting
-//! the process, and the source, page and output bounds match the reference's. The
-//! reference's child-process memory, wall-clock and CPU ceilings have no in-process
-//! analogue; that isolation difference is recorded in `docs/alignment-0.24.md`.
+//! PDF extraction runs in a bounded `__pdf-worker` child: source, page and output
+//! bounds, a 30 s parent deadline, capped stdout/stderr, a 25 s CPU rlimit on Unix
+//! and a 512 MiB address-space rlimit on Linux. The parent revalidates the child's
+//! JSON, page map and diagnostics before accepting it. A malformed file returns an
+//! error instead of aborting the process. Library unit tests fall back in-process
+//! when no worker binary is available.
 //!
 //! Provenance is part of the identity: the extraction summary records the engine,
 //! version, profile, options hash, timestamp and duration. A run id covers those
@@ -42,10 +44,13 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::Once;
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Once};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -83,6 +88,10 @@ pub const PDF_TIMEOUT_SECONDS: u64 = 30;
 
 /// The reference's CPU-time ceiling for one extraction, not enforced in-process.
 pub const PDF_CPU_SECONDS: u64 = 25;
+
+/// The reference allows one extraction at a time; the CLI is already one-shot, but
+/// library callers can overlap. This lock keeps the worker path within that bound.
+static PDF_EXTRACTION_LOCK: Mutex<()> = Mutex::new(());
 
 /// The extraction engine recorded on every PDF sidecar and run note.
 pub const PDF_ENGINE: &str = "firecrawl/pdf-inspector";
@@ -318,7 +327,7 @@ impl DocumentFormat {
 }
 
 /// One half-open range of Unicode code points in the extracted body.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageRange {
     /// One-based physical page number.
     pub page: u32,
@@ -332,7 +341,7 @@ pub struct PageRange {
 ///
 /// The offsets describe [`Extraction::text`] — the extractor's body — not the
 /// serialized note: the sidecar's provenance line and frontmatter are outside it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageMap {
     /// `sha256:<hex>` of the body's UTF-8 bytes.
     pub body_checksum: String,
@@ -381,6 +390,40 @@ impl PdfExtraction {
             "needs_ocr"
         }
     }
+}
+
+/// The page and output bounds one PDF extraction pass must enforce.
+#[derive(Debug, Clone, Copy)]
+struct PdfLimits {
+    max_pages: u32,
+    max_output_bytes: usize,
+}
+
+impl Default for PdfLimits {
+    fn default() -> Self {
+        Self {
+            max_pages: PDF_MAX_PAGES,
+            max_output_bytes: PDF_MAX_OUTPUT_BYTES,
+        }
+    }
+}
+
+/// The untrusted child process's JSON result.
+#[derive(Debug, Serialize, Deserialize)]
+struct PdfWorkerOutput {
+    text: String,
+    classification: String,
+    page_count: u32,
+    extracted_page_count: u32,
+    pages_needing_ocr: Vec<u32>,
+    confidence: f32,
+    has_encoding_issues: bool,
+    has_tables: bool,
+    has_columns: bool,
+    page_map: PageMap,
+    options_hash: String,
+    extracted_at: String,
+    duration_ms: u64,
 }
 
 /// One extracted document, ready to be written as a sidecar note.
@@ -496,13 +539,8 @@ fn extract_external(source: &Path, format: DocumentFormat) -> Option<String> {
     })
 }
 
-/// Read a PDF with the bundled engine.
-///
-/// The reference runs the same engine in a bounded child process because it parses
-/// untrusted bytes. This port links it in, so the equivalent containment is a caught
-/// panic plus the same source, page and output bounds. A scanned page is not a
-/// failure: it becomes an `OCR required` marker, and the run note records the pages
-/// that need OCR.
+/// Read a PDF through the bounded child process, or in-process when no worker binary
+/// is available (library tests).
 fn extract_pdf(source: &Path, bytes: &[u8]) -> Result<Extraction> {
     if bytes.len() > PDF_MAX_SOURCE_BYTES {
         return Err(Error::InvalidArgument {
@@ -514,9 +552,22 @@ fn extract_pdf(source: &Path, bytes: &[u8]) -> Result<Extraction> {
             ),
         });
     }
+    let _guard = PDF_EXTRACTION_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(worker) = pdf_worker_path() {
+        let output = run_pdf_worker(source, &worker, bytes)?;
+        return decode_worker_output(source, &output, PdfLimits::default());
+    }
+    extract_pdf_in_process(source, bytes, PdfLimits::default())
+}
+
+/// Run the bundled engine directly. The worker calls this after applying its own
+/// resource limits; the parent fallback calls it only when no worker binary exists.
+fn extract_pdf_in_process(source: &Path, bytes: &[u8], limits: PdfLimits) -> Result<Extraction> {
     let extracted_at = timestamp();
     let (processed, pages) =
-        contained_pdf_extraction(bytes).map_err(|message| Error::InvalidArgument {
+        contained_pdf_extraction(bytes, limits).map_err(|message| Error::InvalidArgument {
             message: format!("{}: {message}", source.display()),
         })?;
 
@@ -565,13 +616,13 @@ fn extract_pdf(source: &Path, bytes: &[u8]) -> Result<Extraction> {
     }
 
     let (body, ranges) = compose_pdf_body(&pages.pages);
-    if body.len() > PDF_MAX_OUTPUT_BYTES {
+    if body.len() > limits.max_output_bytes {
         return Err(Error::InvalidArgument {
             message: format!(
                 "{}: extracted text is {} bytes; the PDF output limit is {} bytes",
                 source.display(),
                 body.len(),
-                PDF_MAX_OUTPUT_BYTES
+                limits.max_output_bytes
             ),
         });
     }
@@ -607,10 +658,451 @@ fn extract_pdf(source: &Path, bytes: &[u8]) -> Result<Extraction> {
     })
 }
 
+fn pdf_error(source: &Path, message: impl Into<String>) -> Error {
+    Error::InvalidArgument {
+        message: format!("{}: {}", source.display(), message.into()),
+    }
+}
+
+fn pdf_worker_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("AUTO_MEMORY_PDF_WORKER") {
+        return Some(PathBuf::from(path));
+    }
+    // Library unit tests call the engine directly unless a test explicitly points
+    // `AUTO_MEMORY_PDF_WORKER` at the CLI binary.
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        let executable = std::env::current_exe().ok()?;
+        let name = format!("auto-memory{}", std::env::consts::EXE_SUFFIX);
+        if executable
+            .file_name()
+            .is_some_and(|file| file.to_string_lossy() == name)
+        {
+            return Some(executable);
+        }
+        let sibling = executable.with_file_name(&name);
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+        let parent = executable.parent()?.parent()?.join(&name);
+        parent.is_file().then_some(parent)
+    }
+}
+
+fn pdf_timeout_seconds() -> u64 {
+    std::env::var("AUTO_MEMORY_PDF_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(PDF_TIMEOUT_SECONDS)
+}
+
+fn pdf_output_limit() -> usize {
+    std::env::var("AUTO_MEMORY_PDF_MAX_OUTPUT_BYTES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(PDF_MAX_OUTPUT_BYTES)
+}
+
+fn run_pdf_worker(source: &Path, worker: &Path, bytes: &[u8]) -> Result<Vec<u8>> {
+    let output_limit = pdf_output_limit();
+    let timeout = Duration::from_secs(pdf_timeout_seconds());
+    let max_pages = PDF_MAX_PAGES.to_string();
+    let max_output = output_limit.to_string();
+    let max_memory = PDF_MAX_MEMORY_BYTES.to_string();
+    let cpu_seconds = PDF_CPU_SECONDS.to_string();
+    let mut command = Command::new(worker);
+    command
+        .arg("__pdf-worker")
+        .args(["--max-pages", &max_pages])
+        .args(["--max-output-bytes", &max_output])
+        .args(["--max-memory-bytes", &max_memory])
+        .args(["--cpu-seconds", &cpu_seconds])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| {
+        pdf_error(
+            source,
+            format!("could not start the PDF extraction process: {error}"),
+        )
+    })?;
+
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let input = bytes.to_vec();
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(&input);
+        let _ = stdin.flush();
+    });
+    let overflow = Arc::new(AtomicBool::new(false));
+    let stdout_reader = std::thread::spawn({
+        let overflow = Arc::clone(&overflow);
+        move || read_capped(stdout, output_limit, overflow)
+    });
+    let stderr_reader = std::thread::spawn({
+        let overflow = Arc::clone(&overflow);
+        move || read_capped(stderr, output_limit, overflow)
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut failure = None;
+    let mut status = None;
+    loop {
+        if overflow.load(Ordering::Relaxed) {
+            failure = Some("PDF extraction exceeded the configured output byte limit");
+            break;
+        }
+        match child.try_wait() {
+            Ok(Some(exited)) => {
+                status = Some(exited);
+                break;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                failure = Some("could not wait for the PDF extraction process");
+                let _ = error;
+                break;
+            }
+        }
+        if Instant::now() >= deadline {
+            failure = Some("PDF extraction exceeded the configured deadline");
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if failure.is_some() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let _ = writer.join();
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    if let Some(message) = failure {
+        return Err(pdf_error(source, message));
+    }
+    let status = status.expect("a status is set when no failure occurred");
+    if !status.success() {
+        let detail = String::from_utf8_lossy(&stderr);
+        let detail = detail.trim();
+        let detail = detail
+            .chars()
+            .rev()
+            .take(2000)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect::<String>();
+        let detail = if detail.is_empty() {
+            "no error detail".to_owned()
+        } else {
+            detail
+        };
+        return Err(pdf_error(
+            source,
+            format!(
+                "PDF extraction process failed with exit code {}: {detail}",
+                status.code().unwrap_or(-1)
+            ),
+        ));
+    }
+    if overflow.load(Ordering::Relaxed) {
+        return Err(pdf_error(
+            source,
+            "PDF extraction exceeded the configured output byte limit",
+        ));
+    }
+    Ok(stdout)
+}
+
+fn read_capped(
+    mut stream: impl Read + Send + 'static,
+    cap: usize,
+    overflow: Arc<AtomicBool>,
+) -> Vec<u8> {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                buffer.extend_from_slice(&chunk[..read]);
+                if buffer.len() > cap {
+                    overflow.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    buffer
+}
+
+fn decode_worker_output(source: &Path, output: &[u8], limits: PdfLimits) -> Result<Extraction> {
+    let worker: PdfWorkerOutput = serde_json::from_slice(output).map_err(|error| {
+        pdf_error(
+            source,
+            format!("PDF extraction process returned an invalid result: {error}"),
+        )
+    })?;
+    if worker.page_count == 0 || worker.page_count > limits.max_pages {
+        return Err(pdf_error(
+            source,
+            "PDF extraction process returned an invalid page count",
+        ));
+    }
+    if worker.text.len() > limits.max_output_bytes {
+        return Err(pdf_error(
+            source,
+            "PDF extraction exceeded the configured output byte limit",
+        ));
+    }
+    if worker.page_map.body_length != worker.text.chars().count()
+        || worker.page_map.body_checksum
+            != format!(
+                "sha256:{}",
+                crate::storage::checksum_bytes(worker.text.as_bytes())
+            )
+    {
+        return Err(pdf_error(
+            source,
+            "PDF extraction process returned a page map that does not match its text",
+        ));
+    }
+    if worker.page_map.pages.len() != worker.page_count as usize {
+        return Err(pdf_error(
+            source,
+            "PDF extraction process returned an incomplete page map",
+        ));
+    }
+    let mut end = 0;
+    for (index, page) in worker.page_map.pages.iter().enumerate() {
+        if page.page != index as u32 + 1 || page.start != end || page.end < page.start {
+            return Err(pdf_error(
+                source,
+                "PDF extraction process returned an invalid page map",
+            ));
+        }
+        end = page.end;
+    }
+    if end != worker.page_map.body_length {
+        return Err(pdf_error(
+            source,
+            "PDF extraction page map does not cover the whole body",
+        ));
+    }
+    if worker.pages_needing_ocr != {
+        let mut pages = worker.pages_needing_ocr.clone();
+        pages.sort_unstable();
+        pages.dedup();
+        pages
+    } || worker
+        .pages_needing_ocr
+        .iter()
+        .any(|page| *page == 0 || *page > worker.page_count)
+        || worker.extracted_page_count != worker.page_count - worker.pages_needing_ocr.len() as u32
+    {
+        return Err(pdf_error(
+            source,
+            "PDF extraction process returned inconsistent OCR diagnostics",
+        ));
+    }
+    if !worker.confidence.is_finite() || !(0.0..=1.0).contains(&worker.confidence) {
+        return Err(pdf_error(
+            source,
+            "PDF extraction process returned an invalid confidence",
+        ));
+    }
+    if worker.options_hash != pdf_options_hash() {
+        return Err(pdf_error(
+            source,
+            "PDF extraction process returned a different options identity",
+        ));
+    }
+    if worker.extracted_at.trim().is_empty() {
+        return Err(pdf_error(
+            source,
+            "PDF extraction process returned no extraction timestamp",
+        ));
+    }
+    let classification = pdf_classification(&worker.classification).ok_or_else(|| {
+        pdf_error(
+            source,
+            "PDF extraction process returned an unknown classification",
+        )
+    })?;
+    Ok(Extraction {
+        format: DocumentFormat::Pdf,
+        text: worker.text,
+        truncated: false,
+        line_count: None,
+        extracted: true,
+        pdf: Some(PdfExtraction {
+            classification,
+            page_count: worker.page_count,
+            extracted_page_count: worker.extracted_page_count,
+            pages_needing_ocr: worker.pages_needing_ocr,
+            confidence: worker.confidence,
+            has_encoding_issues: worker.has_encoding_issues,
+            has_tables: worker.has_tables,
+            has_columns: worker.has_columns,
+            page_map: worker.page_map,
+            options_hash: worker.options_hash,
+            extracted_at: worker.extracted_at,
+            duration_ms: worker.duration_ms,
+        }),
+    })
+}
+
+fn pdf_classification(value: &str) -> Option<&'static str> {
+    match value {
+        "text_based" => Some("text_based"),
+        "scanned" => Some("scanned"),
+        "image_based" => Some("image_based"),
+        "mixed" => Some("mixed"),
+        _ => None,
+    }
+}
+
+fn next_worker_limit(
+    arguments: &mut impl Iterator<Item = String>,
+    flag: &str,
+) -> std::result::Result<u64, String> {
+    arguments
+        .next()
+        .ok_or_else(|| format!("missing value for {flag}"))?
+        .parse()
+        .map_err(|_| format!("invalid value for {flag}"))
+}
+
+fn pdf_worker_run() -> std::result::Result<(), String> {
+    let mut max_pages = PDF_MAX_PAGES as u64;
+    let mut max_output_bytes = PDF_MAX_OUTPUT_BYTES as u64;
+    let mut max_memory_bytes = PDF_MAX_MEMORY_BYTES as u64;
+    let mut cpu_seconds = PDF_CPU_SECONDS;
+    let mut arguments = std::env::args().skip(2);
+    while let Some(flag) = arguments.next() {
+        match flag.as_str() {
+            "--max-pages" => max_pages = next_worker_limit(&mut arguments, &flag)?,
+            "--max-output-bytes" => {
+                max_output_bytes = next_worker_limit(&mut arguments, &flag)?;
+            }
+            "--max-memory-bytes" => {
+                max_memory_bytes = next_worker_limit(&mut arguments, &flag)?;
+            }
+            "--cpu-seconds" => cpu_seconds = next_worker_limit(&mut arguments, &flag)?,
+            other => return Err(format!("unknown PDF worker argument: {other}")),
+        }
+    }
+    apply_worker_limits(max_memory_bytes, cpu_seconds)?;
+    let mut bytes = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(PDF_MAX_SOURCE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("could not read PDF bytes: {error}"))?;
+    if bytes.len() > PDF_MAX_SOURCE_BYTES {
+        return Err("PDF source exceeds the configured extraction byte limit".to_owned());
+    }
+    let extraction = extract_pdf_in_process(
+        Path::new("<pdf-worker>"),
+        &bytes,
+        PdfLimits {
+            max_pages: max_pages
+                .try_into()
+                .map_err(|_| "page limit is too large")?,
+            max_output_bytes: max_output_bytes
+                .try_into()
+                .map_err(|_| "output limit is too large")?,
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    let pdf = extraction
+        .pdf
+        .ok_or_else(|| "PDF worker produced no PDF provenance".to_owned())?;
+    let payload = PdfWorkerOutput {
+        text: extraction.text,
+        classification: pdf.classification.to_owned(),
+        page_count: pdf.page_count,
+        extracted_page_count: pdf.extracted_page_count,
+        pages_needing_ocr: pdf.pages_needing_ocr,
+        confidence: pdf.confidence,
+        has_encoding_issues: pdf.has_encoding_issues,
+        has_tables: pdf.has_tables,
+        has_columns: pdf.has_columns,
+        page_map: pdf.page_map,
+        options_hash: pdf.options_hash,
+        extracted_at: pdf.extracted_at,
+        duration_ms: pdf.duration_ms,
+    };
+    let json = serde_json::to_vec(&payload)
+        .map_err(|error| format!("could not encode result: {error}"))?;
+    if json.len() > max_output_bytes as usize {
+        return Err("PDF extraction result exceeds the configured output byte limit".to_owned());
+    }
+    std::io::stdout()
+        .write_all(&json)
+        .map_err(|error| format!("could not write result: {error}"))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn apply_worker_limits(max_memory_bytes: u64, cpu_seconds: u64) -> std::result::Result<(), String> {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let memory = libc::rlimit {
+            rlim_cur: max_memory_bytes as libc::rlim_t,
+            rlim_max: max_memory_bytes as libc::rlim_t,
+        };
+        if libc::setrlimit(libc::RLIMIT_AS, &memory) != 0 {
+            return Err("could not apply the PDF memory limit".to_owned());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = max_memory_bytes;
+    unsafe {
+        let cpu = libc::rlimit {
+            rlim_cur: cpu_seconds as libc::rlim_t,
+            rlim_max: cpu_seconds.saturating_add(1) as libc::rlim_t,
+        };
+        if libc::setrlimit(libc::RLIMIT_CPU, &cpu) != 0 {
+            return Err("could not apply the PDF CPU limit".to_owned());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn apply_worker_limits(
+    _max_memory_bytes: u64,
+    _cpu_seconds: u64,
+) -> std::result::Result<(), String> {
+    Ok(())
+}
+
+/// The hidden `__pdf-worker` entry point used by [`extract_pdf`].
+pub fn pdf_worker_entry() -> ExitCode {
+    match pdf_worker_run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// Run the engine's classify, extract and per-page passes with panics contained. A
 /// malformed file must return an error, never abort the process.
 fn contained_pdf_extraction(
     bytes: &[u8],
+    limits: PdfLimits,
 ) -> std::result::Result<
     (
         pdf_inspector::PdfProcessResult,
@@ -627,10 +1119,10 @@ fn contained_pdf_extraction(
         if classification.page_count == 0 {
             return Err("the PDF has no pages".to_owned());
         }
-        if classification.page_count > PDF_MAX_PAGES {
+        if classification.page_count > limits.max_pages {
             return Err(format!(
-                "the PDF has {} pages; the extraction limit is {PDF_MAX_PAGES}",
-                classification.page_count
+                "the PDF has {} pages; the extraction limit is {}",
+                classification.page_count, limits.max_pages
             ));
         }
         let processed = pdf_inspector::process_pdf_mem(bytes).map_err(|error| error.to_string())?;

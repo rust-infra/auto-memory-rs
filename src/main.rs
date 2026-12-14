@@ -1380,6 +1380,9 @@ struct SearchArgs {
 }
 
 fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("__pdf-worker") {
+        return auto_memory::application::ingest::pdf_worker_entry();
+    }
     init_tracing();
     // `clap` owns `--version` (and `-V`); keep the historical `-v` spelling working.
     if std::env::args().nth(1).is_some_and(|arg| arg == "-v") {

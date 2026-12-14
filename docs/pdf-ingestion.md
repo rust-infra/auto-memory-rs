@@ -6,9 +6,11 @@ provenance, idempotency, indexing, retrieval, known layout degradations, and the
 fixtures that pin the behavior.
 
 The engine is Firecrawl's `pdf-inspector` **1.27.2**, pinned exactly in `Cargo.toml`.
-The reference runs the same engine in a bounded child process; this port links it in and
-keeps the source, page and output bounds. See [alignment-0.24.md](alignment-0.24.md) for
-the reference comparison and the remaining process-isolation difference.
+The reference runs the engine in a bounded child process; this port does the same through
+a hidden `auto-memory __pdf-worker` child of the CLI. The parent enforces the source,
+page and output bounds and the 30 s deadline, while the worker applies the POSIX CPU
+limit (25 s) and, on Linux, the 512 MiB address-space limit. Library unit tests fall back
+to the in-process path when no worker binary is available.
 
 ## 1. Command and pipeline
 
@@ -30,12 +32,17 @@ import document report.pdf
   │
   ├─ extract_pdf
   │    ├─ source ≤ 10 MiB
-  │    ├─ classify_pdf_mem  → page count ≤ 100
-  │    ├─ process_pdf_mem   → classification, confidence, duration, diagnostics
-  │    ├─ extract_pages_markdown_mem → per-page Markdown
-  │    ├─ validate page entries are exactly 0..N-1
-  │    ├─ validate per-page OCR flags == document-level OCR pages
-  │    └─ compose_pdf_body → page markers + page map
+  │    ├─ spawn __pdf-worker with PDF bytes on stdin
+  │    │    ├─ apply RLIMIT_CPU (Unix) / RLIMIT_AS (Linux)
+  │    │    ├─ classify_pdf_mem  → page count ≤ 100
+  │    │    ├─ process_pdf_mem   → classification, confidence, duration, diagnostics
+  │    │    ├─ extract_pages_markdown_mem → per-page Markdown
+  │    │    ├─ validate page entries are exactly 0..N-1
+  │    │    ├─ validate per-page OCR flags == document-level OCR pages
+  │    │    └─ compose_pdf_body → page markers + page map
+  │    ├─ 30 s deadline; kill child on timeout
+  │    ├─ cap stdout and stderr at 5 MiB; kill on overflow
+  │    └─ validate the child's JSON, page map, checksum and OCR diagnostics
   │
   ├─ output ≤ 5 MiB
   │
@@ -58,14 +65,14 @@ Extraction: `src/application/ingest.rs::extract_pdf`.
 | PDF source bytes | 10 MiB | yes, before parsing |
 | Pages | 100 | yes, after the cheap classification pass |
 | Extracted Markdown | 5 MiB | yes, before notes are built |
-| Worker memory | 512 MiB | no; reference child-process limit |
-| Worker wall clock | 30 s | no; reference child-process limit |
-| Worker CPU | 25 s | no; reference child-process limit |
-| Worker concurrency | 1 | no; the CLI import is already one-shot |
+| Worker memory | 512 MiB | yes on Linux (`RLIMIT_AS`); macOS keeps the reference's no-op |
+| Worker wall clock | 30 s | yes; the parent kills a stalled child |
+| Worker CPU | 25 s | yes on Unix (`RLIMIT_CPU`) |
+| Worker concurrency | 1 | yes; a process-wide extraction lock |
 
 The three enforced limits form the PDF `options_hash`. Changing any of them changes the
-run identity. The process limits have no in-process analogue; malformed input is still
-contained with `catch_unwind`.
+run identity. The worker returns JSON; the parent revalidates page coverage, checksums,
+OCR diagnostics, confidence and options identity before accepting it.
 
 ## 3. What pdf-inspector produces
 
@@ -325,6 +332,10 @@ deliberately.
 - Unit extraction: `src/application/ingest.rs::tests::a_complex_pdf_records_layout_diagnostics_and_degrades_predictably`
 - CLI import/search: `tests/cli_ingest.rs::a_complex_pdf_is_searchable_and_keeps_layout_diagnostics`
 - Simple page map: `tests/cli_ingest.rs::a_pdf_extracts_into_a_page_marked_sidecar_with_a_run_map`
+- Isolated worker: `tests/cli_ingest.rs::a_pdf_imports_through_the_isolated_worker`
+- Deadline kill: `tests/cli_ingest.rs::a_stalled_pdf_worker_is_killed_at_the_deadline`
+- Output cap: `tests/cli_ingest.rs::a_pdf_worker_that_overruns_stdout_is_killed`
+- Worker failure/JSON: `tests/cli_ingest.rs::a_failed_pdf_worker_reports_its_exit_status`, `tests/cli_ingest.rs::an_invalid_pdf_worker_result_is_refused`
 - Malformed input: `tests/cli_ingest.rs::a_malformed_pdf_is_refused_and_writes_nothing`
 - Edit protection: `tests/cli_ingest.rs::an_edited_pdf_sidecar_is_not_replaced_without_explicit_consent`
 
@@ -335,12 +346,11 @@ the complex fixture with `./scripts/make-complex-pdf-fixture.sh`.
 
 | Area | Difference |
 |---|---|
-| Process isolation | In-process panic containment instead of a killable child; memory/wall/CPU/concurrency limits are not enforced |
 | Options hash | Covers the three enforced limits; the reference hashes its full worker-limit object |
 | Source PDF entity | The `source` object records the deterministic entity id the indexer would assign, but H1 means the PDF itself is not an entity row; the `derived_from` target remains unresolved |
 | Provenance relation origin | `derived_from` is an authored field/line; the reference projects the relation from `source.entity_external_id` |
 | Page citations | The local import does not run the enrichment pass that emits `locator` / `sources` / footnotes |
 
 The extraction body, page markers, OCR markers, page map semantics, timestamps, duration,
-confidence, layout diagnostics, source/run-note envelope fields, and sidecar checksum
-behavior follow the reference.
+confidence, layout diagnostics, process isolation, source/run-note envelope fields, and
+sidecar checksum behavior follow the reference.

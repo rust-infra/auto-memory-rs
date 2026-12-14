@@ -140,9 +140,11 @@ by construction rather than by implementing the fix:
 Each of these is a deliberate difference, not a gap:
 
 - **PDF extraction is bundled; Office extraction is opportunistic.** The reference drives
-  Firecrawl's native `pdf-inspector` in a bounded subprocess. This port links the same engine
-  in and contains it with a caught panic plus the reference's source, page and output limits,
-  so `import document` reads a PDF without installing anything. The body keeps the
+  Firecrawl's native `pdf-inspector` in a bounded subprocess. This port spawns its own
+  hidden `__pdf-worker` child with the same source, page and output limits, a 30 s
+  parent deadline, a 25 s CPU rlimit on Unix, a 512 MiB address-space rlimit on Linux,
+  and one extraction at a time; malformed output and child failures are errors, and
+  library unit tests fall back in-process when no worker binary is available. The body keeps the
   reference's page markers (`<!-- Page N -->` and `<!-- Page N: OCR required -->`); the
   sidecar carries the extraction summary, and the run note is the only home of the full
   page map (`unit: unicode_code_point`). The summary records the engine, engine version,
@@ -186,7 +188,7 @@ degradations, is in [pdf-ingestion.md](pdf-ingestion.md).
 | Deterministic run identity over extraction inputs | Aligned: UUIDv5 over the reference identity inputs; the source entity id is deterministic for the unindexed PDF. |
 | Unchanged re-import no-op; changed engine/options/source starts a new run | Aligned. |
 | Protect an edited or enriched sidecar | Aligned through the run note checksum; `--replace` is a port-only override. |
-| Process isolation (memory, wall clock, CPU, concurrency) | Difference: in-process panic containment, documented above. |
+| Process isolation (memory, wall clock, CPU, concurrency) | Aligned through the hidden `__pdf-worker` child; Linux applies the memory rlimit, Unix the CPU rlimit, the parent the deadline/output caps, and a process lock the concurrency. |
 | Options hash scope | Difference: hashes the three enforced limits; the reference hashes its full worker-limit object. |
 | Source PDF as an indexed file entity and `derived_from` graph edge | Open: H1 non-Markdown indexing remains deferred; the body link is present but the source file is not an entity. |
 | Source identity object (`source.file_path`, media type, entity id, size) | Aligned shape: the object carries kind, media type, deterministic entity id, path, checksum, size and storage ETag; the entity row itself depends on H1. |
