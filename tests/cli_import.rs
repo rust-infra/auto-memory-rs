@@ -418,6 +418,8 @@ fn import_document_escapes_frontmatter_scalars() {
     assert_eq!(
         mapping
             .get(serde_yaml_ng::Value::String("source".to_owned()))
+            .and_then(serde_yaml_ng::Value::as_mapping)
+            .and_then(|source| { source.get(serde_yaml_ng::Value::String("file_path".to_owned())) })
             .and_then(serde_yaml_ng::Value::as_str),
         Some("notes/Chapter 1: Intro.txt")
     );

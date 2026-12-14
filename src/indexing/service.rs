@@ -8,8 +8,8 @@ use serde::Serialize;
 
 use crate::error::Result;
 use crate::indexing::document::{
-    IndexedDocument, LoadOutcome, PermalinkPolicy, load_indexed_document,
-    markdown_files_honouring_ignore,
+    IndexedDocument, LoadOutcome, PermalinkPolicy, indexable_files_honouring_ignore,
+    load_indexed_document,
 };
 use crate::indexing::rebuild::{RebuildOptions, RebuildReport, rebuild_vault};
 use crate::search::chunking::{build_chunk_records, entity_fingerprint};
@@ -322,18 +322,24 @@ impl<'a> IndexService<'a> {
             .store
             .entity_by_file_path(self.project_id, from)
             .await?;
-        let update_permalink = self.options.update_permalinks_on_move
-            || existing
-                .as_ref()
-                .is_some_and(|entity| entity.permalink.is_none());
-        let permalink = match &existing {
-            Some(entity) if !update_permalink => entity.permalink.clone(),
-            Some(_) => Some(
-                self.store
-                    .resolve_permalink(self.project_id, &indexed.permalink, to)
-                    .await?,
-            ),
-            None => Some(indexed.permalink.clone()),
+        let is_file_entity = indexed.document.frontmatter.note_type == "file";
+        let update_permalink = !is_file_entity
+            && (self.options.update_permalinks_on_move
+                || existing
+                    .as_ref()
+                    .is_some_and(|entity| entity.permalink.is_none()));
+        let permalink = if is_file_entity {
+            None
+        } else {
+            match &existing {
+                Some(entity) if !update_permalink => entity.permalink.clone(),
+                Some(_) => Some(
+                    self.store
+                        .resolve_permalink(self.project_id, &indexed.permalink, to)
+                        .await?,
+                ),
+                None => Some(indexed.permalink.clone()),
+            }
         };
 
         let mut rewrite_permalink = false;
@@ -342,7 +348,8 @@ impl<'a> IndexService<'a> {
             // The destination only gains the permalink it should hold — the stored one
             // when the policy keeps it, a freshly resolved one when it does not. A
             // malformed leading fence is body content and is never rewritten.
-            if !indexed.document.frontmatter_error
+            if !is_file_entity
+                && !indexed.document.frontmatter_error
                 && let Some(permalink) = &permalink
                 && indexed
                     .document
@@ -382,7 +389,9 @@ impl<'a> IndexService<'a> {
         };
         self.write_with_permalink(&indexed, permalink.as_deref(), true)
             .await?;
-        if let Some(entity) = &existing {
+        if let Some(entity) = &existing
+            && !is_file_entity
+        {
             // The reindex above derived a title/type from the destination filename when
             // the file does not declare them. A move keeps the entity's identity, so put
             // it back (and refresh relation rows that embed the title).
@@ -406,7 +415,7 @@ impl<'a> IndexService<'a> {
 
     /// Scan the vault and apply the difference to the index.
     ///
-    /// Three passes, in this order: index every markdown file found on disk (checksum-gated,
+    /// Three passes, in this order: index every indexable file found on disk (checksum-gated,
     /// relations *deferred*), drop index rows whose file no longer exists, then resolve
     /// relation targets once for the whole project — deferring is what makes the pass O(files)
     /// instead of O(files x unresolved links).
@@ -416,7 +425,7 @@ impl<'a> IndexService<'a> {
     /// still counts as *seen*, so an existing row for it survives instead of being pruned.
     /// Vector rows are not touched here; that is [`Self::reindex_embeddings`].
     pub async fn reconcile(&mut self) -> Result<ReconcileReport> {
-        let files = markdown_files_honouring_ignore(&self.root);
+        let files = indexable_files_honouring_ignore(&self.root);
         let mut report = ReconcileReport::default();
         let mut seen = HashSet::with_capacity(files.len());
 
@@ -458,7 +467,8 @@ impl<'a> IndexService<'a> {
     /// Full rebuild through the shared rebuild pipeline.
     ///
     /// Unlike [`Self::reconcile`] this ignores the checksum gate: `rebuild_vault` re-parses
-    /// and rewrites every markdown file it finds, prunes rows whose file disappeared, resolves
+    /// every Markdown file and re-projects every non-Markdown file entity, prunes rows whose
+    /// file disappeared, resolves
     /// relation targets once, and stamps `parser_version`. Re-parsing unconditionally is what
     /// makes it the recovery path when the *index* (not the vault) is suspect, and it is also
     /// what re-derives anything the incremental paths deliberately leave alone. Only the two

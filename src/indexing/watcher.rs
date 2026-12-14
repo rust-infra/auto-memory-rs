@@ -330,8 +330,9 @@ impl<'a> VaultWatcher<'a> {
 
     /// Record one event for a project-relative path.
     ///
-    /// Paths that are not markdown or that match the ignore rules are dropped,
-    /// matching the reference `should_ignore_path` filter.
+    /// Paths that are editor scratch or match the ignore rules are dropped,
+    /// matching the reference `should_ignore_path` filter. Non-Markdown files
+    /// reach the queue so they can be indexed as file entities.
     pub fn record(&mut self, relative: &str, kind: ChangeKind) {
         self.record_at(relative, kind, Instant::now());
     }
@@ -345,8 +346,12 @@ impl<'a> VaultWatcher<'a> {
             tracing::debug!(path = %relative, "watch: ignored path");
             return;
         }
-        if !relative.to_ascii_lowercase().ends_with(".md") {
-            tracing::debug!(path = %relative, "watch: not a markdown file");
+        if relative
+            .rsplit('/')
+            .next()
+            .is_some_and(crate::indexing::document::is_editor_scratch)
+        {
+            tracing::debug!(path = %relative, "watch: editor scratch");
             return;
         }
         self.debouncer.push(FileEvent {
@@ -399,8 +404,8 @@ impl<'a> VaultWatcher<'a> {
             if missing.contains(&event.path) {
                 continue;
             }
-            // A directory (or any non-file) whose name ends in `.md` is not a note. Reading
-            // it would fail the whole batch and stop the watch loop, so skip it.
+            // A directory (or any non-file) is not an indexable entity. Reading it would
+            // fail the whole batch and stop the watch loop, so skip it.
             if !self.root.join(&event.path).is_file() {
                 report.skipped += 1;
                 continue;

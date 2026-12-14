@@ -205,11 +205,11 @@ pub fn replace_section_content(
         if fenced[index] {
             continue;
         }
-        if let Some(level) = markdown_heading_level(lines[index]) {
-            if !replace_subsections || level <= target_level {
-                end_index = index;
-                break;
-            }
+        if let Some(level) = markdown_heading_level(lines[index])
+            && (!replace_subsections || level <= target_level)
+        {
+            end_index = index;
+            break;
         }
     }
     let mut replaced: Vec<&str> = lines[..=section_line].to_vec();
@@ -400,13 +400,12 @@ pub fn fenced_code_line_flags(lines: &[&str]) -> Vec<bool> {
             },
             Some((open_char, open_length)) => {
                 flags.push(true);
-                if let Some((marker_char, marker_length, suffix)) = marker {
-                    if marker_char == open_char
-                        && marker_length >= open_length
-                        && suffix.trim().is_empty()
-                    {
-                        open = None;
-                    }
+                if let Some((marker_char, marker_length, suffix)) = marker
+                    && marker_char == open_char
+                    && marker_length >= open_length
+                    && suffix.trim().is_empty()
+                {
+                    open = None;
                 }
             }
         }

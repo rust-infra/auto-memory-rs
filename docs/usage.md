@@ -222,8 +222,9 @@ auto-memory watch --vault ~/vault --index ~/.local/share/auto-memory/memory.db -
 ```
 
 The watcher applies the reference ignore rules (dot-directories such as `.obsidian/` and
-`.basic-memory/`, `node_modules`, non-markdown files, plus `.bmignore`), waits out the 1000 ms
-debounce window, and then indexes. Because it pairs a delete event with the matching create event
+`.basic-memory/`, `node_modules`, plus `.bmignore`) and indexes both Markdown notes and
+non-Markdown files as `note_type: file` entities. It waits out the 1000 ms debounce window, then
+indexes. Because it pairs a delete event with the matching create event
 into a *move*, renaming a note in Obsidian's file explorer keeps the note's identity and permalink
 (and therefore keeps every other note's links to it working). An atomic save — a temp file
 renamed over the note, which is how Obsidian writes — is a single update, not a delete plus a

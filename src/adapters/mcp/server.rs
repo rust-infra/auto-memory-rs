@@ -1766,6 +1766,51 @@ impl<'a> McpServer<'a> {
         for file in &files {
             let suffix = &file[prefix_with_slash.len()..];
             let target = format!("{destination_prefix}/{suffix}");
+            let is_file_entity = self
+                .store
+                .entity_by_file_path(self.project_id, file)
+                .await?
+                .is_some_and(|entity| entity.note_type == "file");
+            if is_file_entity {
+                let source_path = self.vault.join(file);
+                let target_path = self.vault.join(&target);
+                if target_path.exists() {
+                    failed.push(file.clone());
+                    continue;
+                }
+                if let Some(parent) = target_path.parent()
+                    && std::fs::create_dir_all(parent).is_err()
+                {
+                    failed.push(file.clone());
+                    continue;
+                }
+                if std::fs::rename(&source_path, &target_path).is_err() {
+                    failed.push(file.clone());
+                    continue;
+                }
+                let options = IndexOptions::new(&self.permalink).with_config(&self.config);
+                let mut service =
+                    IndexService::new(self.store, self.project_id, &self.vault, options);
+                if service.move_file(file, &target).await.is_err() {
+                    failed.push(file.clone());
+                    continue;
+                }
+                drop(service);
+                if let Some(entry) = self
+                    .store
+                    .entity_by_file_path(self.project_id, &target)
+                    .await?
+                {
+                    self.store
+                        .record_change(self.project_id, entry.id, "move", &target, Some(file), None)
+                        .await?;
+                }
+                if let Err(error) = self.sync_written_vectors(&target).await {
+                    tracing::warn!(%error, path = %target, "directory-move embedding failed");
+                }
+                moved.push(target);
+                continue;
+            }
             let mut notes = self.notes();
             match notes.move_note(file, &target).await {
                 Ok(_) => {
@@ -1966,11 +2011,29 @@ impl<'a> McpServer<'a> {
         let mut deleted: Vec<String> = Vec::new();
         let mut failed: Vec<String> = Vec::new();
         for file in &files {
-            if let Some(entry) = self
+            let entity = self
                 .store
                 .entity_by_file_path(self.project_id, file)
-                .await?
+                .await?;
+            if entity
+                .as_ref()
+                .is_some_and(|entry| entry.note_type == "file")
             {
+                if let Some(entry) = &entity {
+                    self.store
+                        .delete_entity_vectors(self.project_id, entry.id)
+                        .await?;
+                }
+                match std::fs::remove_file(self.vault.join(file)) {
+                    Ok(()) => {
+                        self.store.remove_document(self.project_id, file).await?;
+                        deleted.push(file.clone());
+                    }
+                    Err(_) => failed.push(file.clone()),
+                }
+                continue;
+            }
+            if let Some(entry) = entity {
                 self.store
                     .delete_entity_vectors(self.project_id, entry.id)
                     .await?;

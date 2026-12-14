@@ -92,8 +92,10 @@ pub fn encode_vector(vector: &[f32]) -> Vec<u8> {
 /// Decode little-endian `f32` bytes written by [`encode_vector`].
 pub fn decode_vector(bytes: &[u8]) -> Vec<f32> {
     bytes
-        .chunks_exact(4)
-        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
         .collect()
 }
 
@@ -2343,7 +2345,7 @@ pub fn deterministic_uuid(key: &str) -> String {
 /// Upstream 0.24.0 (#1455) pins the MIME types for the extensions it supports before
 /// falling back to a guess, so a slim image without `/etc/mime.types` does not record an
 /// Office file as `text/plain`.
-fn media_type_for(file_path: &str) -> (String, String) {
+pub(crate) fn media_type_for(file_path: &str) -> (String, String) {
     let extension = file_path
         .rsplit_once('.')
         .map(|(_, extension)| extension.to_ascii_lowercase())
@@ -2354,16 +2356,25 @@ fn media_type_for(file_path: &str) -> (String, String) {
         "json" => "application/json",
         "txt" => "text/plain",
         "csv" => "text/csv",
+        "tsv" => "text/tab-separated-values",
+        "html" | "htm" => "text/html",
         "pdf" => "application/pdf",
+        "doc" => "application/msword",
         "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "ppt" => "application/vnd.ms-powerpoint",
         "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "xls" => "application/vnd.ms-excel",
         "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
         "svg" => "image/svg+xml",
-        _ => "application/octet-stream",
+        "zip" => "application/zip",
+        "mp3" => "audio/mpeg",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        _ => "text/plain",
     };
     (media_type.to_owned(), extension)
 }

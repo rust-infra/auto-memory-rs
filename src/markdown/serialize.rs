@@ -90,7 +90,7 @@ pub fn dump_yaml(mapping: &Mapping) -> String {
             Value::Sequence(items) if !items.is_empty() => {
                 out.push_str(&format!("{key}:\n"));
                 for item in items {
-                    out.push_str(&format!("- {}\n", scalar(item)));
+                    dump_sequence_item(&mut out, item);
                 }
             }
             Value::Sequence(_) => out.push_str(&format!("{key}: []\n")),
@@ -98,6 +98,36 @@ pub fn dump_yaml(mapping: &Mapping) -> String {
         }
     }
     out
+}
+
+/// Render one block-sequence item.
+///
+/// A mapping item keeps the reference's compact block spelling:
+///
+/// ```text
+/// - page: 1
+///   start: 0
+/// ```
+///
+/// Scalars stay on one line, so every list written before nested mappings existed
+/// keeps its exact bytes.
+fn dump_sequence_item(out: &mut String, item: &Value) {
+    match item {
+        Value::Mapping(inner) => {
+            let rendered = dump_yaml(inner);
+            let mut lines = rendered.lines();
+            match lines.next() {
+                Some(first) => {
+                    out.push_str(&format!("- {first}\n"));
+                    for line in lines {
+                        out.push_str(&format!("  {line}\n"));
+                    }
+                }
+                None => out.push_str("- {}\n"),
+            }
+        }
+        other => out.push_str(&format!("- {}\n", scalar(other))),
+    }
 }
 
 /// Render one scalar the way PyYAML does (quoting only when required).
@@ -228,6 +258,28 @@ mod tests {
             ]),
         );
         assert_eq!(dump_yaml(&mapping), "tags:\n- 中文\n- 测试\n");
+    }
+
+    #[test]
+    fn a_list_of_mappings_renders_block_style() {
+        let mut page = Mapping::new();
+        page.insert(Value::String("page".to_owned()), Value::from(1));
+        page.insert(Value::String("start".to_owned()), Value::from(0));
+        page.insert(Value::String("end".to_owned()), Value::from(42));
+        let mut page_map = Mapping::new();
+        page_map.insert(
+            Value::String("pages".to_owned()),
+            Value::Sequence(vec![Value::Mapping(page)]),
+        );
+        let mut mapping = Mapping::new();
+        mapping.insert(
+            Value::String("page_map".to_owned()),
+            Value::Mapping(page_map),
+        );
+        assert_eq!(
+            dump_yaml(&mapping),
+            "page_map:\n  pages:\n  - page: 1\n    start: 0\n    end: 42\n"
+        );
     }
 
     #[test]

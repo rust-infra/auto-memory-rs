@@ -41,9 +41,11 @@ pub fn parse_document(file_path: impl AsRef<Path>, content: &str) -> Result<Pars
     // parsing. Provenance survives through the sidecar's `derived_from` frontmatter,
     // which the ingestion contract writes deliberately; reference does the equivalent
     // from its extraction schema (`entity_parser.py`).
-    if !parse_semantics
-        && let Some(Value::String(target)) = parsed.frontmatter.metadata.get("derived_from")
+    if let Some(Value::String(target)) = parsed.frontmatter.metadata.get("derived_from")
         && !target.trim().is_empty()
+        && !relations.iter().any(|relation| {
+            relation.relation_type.as_str() == "derived_from" && relation.target == *target
+        })
     {
         relations.push(Relation {
             relation_type: RelationType::new("derived_from")?,
@@ -172,5 +174,50 @@ See [[notes/simple]].
         let document = parse_document("notes/authored.md", content).expect("parse");
         assert_eq!(document.observations.len(), 1);
         assert_eq!(document.relations.len(), 1);
+    }
+
+    #[test]
+    fn trusted_derived_from_survives_enriched_semantics() {
+        let content = "\
+---
+title: Enriched
+bm_parse_semantics: true
+derived_from: data.pdf
+---
+
+- [fact] authored from the PDF
+";
+        let document = parse_document("data.pdf.md", content).expect("parse");
+        assert!(
+            document.relations.iter().any(|relation| {
+                relation.relation_type.as_str() == "derived_from" && relation.target == "data.pdf"
+            }),
+            "{:?}",
+            document.relations
+        );
+    }
+
+    #[test]
+    fn a_body_derived_from_is_not_duplicated() {
+        let content = "\
+---
+title: Enriched
+bm_parse_semantics: true
+derived_from: data.pdf
+---
+
+- derived_from [[data.pdf]]
+";
+        let document = parse_document("data.pdf.md", content).expect("parse");
+        assert_eq!(
+            document
+                .relations
+                .iter()
+                .filter(|relation| relation.relation_type.as_str() == "derived_from")
+                .count(),
+            1,
+            "{:?}",
+            document.relations
+        );
     }
 }

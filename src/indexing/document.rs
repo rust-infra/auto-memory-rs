@@ -4,14 +4,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use serde_json::{Map, Value};
 use walkdir::WalkDir;
 
+use crate::domain::Frontmatter;
 use crate::domain::document::{DocumentTimestamps, ParsedDocument};
 use crate::domain::permalink::generate_permalink;
 use crate::domain::timeframe;
 use crate::error::Result;
 use crate::markdown::parse_document;
 use crate::storage::checksum_bytes;
+use crate::storage::store::media_type_for;
 
 /// How generated permalinks are built for a project.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,8 +87,24 @@ pub fn load_indexed_document(
         return Ok(LoadOutcome::Missing);
     };
     let file_times = file_times(&absolute);
+    if !is_markdown_path(&absolute) {
+        return Ok(LoadOutcome::Loaded(Box::new(indexed_file_entity(
+            relative_path,
+            &bytes,
+            file_times.0,
+            file_times.1,
+        ))));
+    }
     let Ok(content) = String::from_utf8(bytes.clone()) else {
-        return Ok(LoadOutcome::Missing);
+        // A Markdown file with an undecodable body cannot be parsed, but it is still a
+        // real file: the reference demotes the poison row to a `note_type: file` entity
+        // instead of dropping it from the project.
+        return Ok(LoadOutcome::Loaded(Box::new(indexed_file_entity(
+            relative_path,
+            &bytes,
+            file_times.0,
+            file_times.1,
+        ))));
     };
     let document = parse_document(relative_path, &content)?;
     // Upstream 0.24.0 (#1451): a leading `---` block that is not a YAML mapping (a
@@ -110,6 +129,57 @@ pub fn load_indexed_document(
         timestamps,
         document,
     })))
+}
+
+/// Build the entity projection for a non-Markdown file.
+///
+/// The reference stores `note_type="file"`, the filename as the title, no permalink,
+/// and `{content_type, format}` metadata; no observations or relations are parsed.
+fn indexed_file_entity(
+    relative_path: &str,
+    bytes: &[u8],
+    file_created: timeframe::Instant,
+    file_updated: timeframe::Instant,
+) -> IndexedDocument {
+    let title = relative_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(relative_path)
+        .to_owned();
+    let (content_type, format) = media_type_for(relative_path);
+    let mut metadata = Map::new();
+    metadata.insert(
+        "content_type".to_owned(),
+        Value::String(content_type.clone()),
+    );
+    if !format.is_empty() {
+        metadata.insert("format".to_owned(), Value::String(format));
+    }
+    let document = ParsedDocument {
+        file_path: relative_path.to_owned(),
+        had_frontmatter: false,
+        frontmatter_error: false,
+        frontmatter: Frontmatter {
+            title,
+            note_type: "file".to_owned(),
+            permalink: None,
+            tags: Vec::new(),
+            metadata,
+        },
+        created: None,
+        modified: None,
+        content: String::new(),
+        observations: Vec::new(),
+        relations: Vec::new(),
+    };
+    let timestamps = DocumentTimestamps::for_document(&document, file_created, file_updated);
+    IndexedDocument {
+        relative_path: relative_path.to_owned(),
+        permalink: String::new(),
+        checksum: checksum_bytes(bytes),
+        timestamps,
+        document,
+    }
 }
 
 /// The timestamps a note gets when its frontmatter omits them.
@@ -150,18 +220,28 @@ fn metadata_to_instant(time: std::io::Result<SystemTime>) -> timeframe::Instant 
     }
 }
 
-/// Collect every markdown file under `root` (sorted, dot-directories skipped).
-/// Every markdown file in `root`, honouring the vault's ignore rules.
+/// Every indexable file in `root`, honouring the vault's ignore rules.
 ///
 /// Upstream 0.24.0 (#1254): `bm prune` compares this set against the index to find entries
 /// the current `.bmignore` or `.gitignore` now excludes. Indexing does not do that on its
 /// own, because an upgrade that changed the ignore defaults would otherwise drop notes.
-pub fn markdown_files_honouring_ignore(root: &Path) -> Vec<(String, PathBuf)> {
+/// The set includes non-Markdown files because they are indexed as file entities.
+pub fn indexable_files_honouring_ignore(root: &Path) -> Vec<(String, PathBuf)> {
     let rules = crate::indexing::watcher::IgnoreRules::load(root, &[]);
-    markdown_files(root)
+    indexable_files(root)
         .into_iter()
         .filter(|(relative, _)| !rules.should_ignore(relative))
         .collect()
+}
+
+/// Whether a path is parsed as Markdown rather than indexed as a file entity.
+#[must_use]
+pub fn is_markdown_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(extension.to_ascii_lowercase().as_str(), "md" | "markdown")
+        })
 }
 
 /// Whether a file name is an editor's scratch copy rather than a note.
@@ -169,17 +249,18 @@ pub fn markdown_files_honouring_ignore(root: &Path) -> Vec<(String, PathBuf)> {
 /// Upstream 0.24.0 (#1537) names Emacs autosave files (`#note.md#`) specifically; the same
 /// rule covers its lock files (`.#note.md`) and Vim's swap files, because indexing an
 /// editor's scratch state makes a vault look like it has notes it does not have.
-fn is_editor_scratch(file_name: &str) -> bool {
+pub(crate) fn is_editor_scratch(file_name: &str) -> bool {
     (file_name.starts_with('#') && file_name.ends_with('#'))
         || file_name.starts_with(".#")
         || (file_name.starts_with('.') && file_name.ends_with(".swp"))
 }
 
-/// Every markdown file in `root` as `(project-relative path, absolute path)`.
+/// Every regular file in `root` as `(project-relative path, absolute path)`.
 ///
-/// This is the raw walk, without the ignore rules: indexing has its own entry point and
-/// `prune` uses [`markdown_files_honouring_ignore`] to compare the vault against the index.
-pub fn markdown_files(root: &Path) -> Vec<(String, PathBuf)> {
+/// This is the raw walk, without the ignore rules. It skips dot-*directories* and
+/// editor scratch files, but keeps every other file: H1 indexes non-Markdown files as
+/// entities instead of making them disappear from the project.
+fn walk_files(root: &Path) -> Vec<(String, PathBuf)> {
     let mut files: Vec<(String, PathBuf)> = WalkDir::new(root)
         // The reference walk uses `Path::is_dir`, so it descends into symlinked
         // directories; `walkdir` only does that with `follow_links` (and it breaks
@@ -195,7 +276,6 @@ pub fn markdown_files(root: &Path) -> Vec<(String, PathBuf)> {
         .filter_map(|entry| entry.ok())
         .filter(|entry| {
             entry.file_type().is_file()
-                && entry.path().extension().is_some_and(|ext| ext == "md")
                 // Upstream 0.24.0 (#1537): an Emacs autosave file is `#note.md#`, which has
                 // no `md` extension once the trailing hash is considered — but Emacs also
                 // writes `.#note.md`, which does. Both are editor scratch state, not notes.
@@ -213,6 +293,24 @@ pub fn markdown_files(root: &Path) -> Vec<(String, PathBuf)> {
         .collect();
     files.sort();
     files
+}
+
+/// Every file eligible for indexing in `root`, Markdown or not.
+#[must_use]
+pub fn indexable_files(root: &Path) -> Vec<(String, PathBuf)> {
+    walk_files(root)
+}
+
+/// Every Markdown file in `root`.
+///
+/// This is the Markdown-only view used by content readers and bundle export. The index
+/// itself uses [`indexable_files`].
+#[must_use]
+pub fn markdown_files(root: &Path) -> Vec<(String, PathBuf)> {
+    walk_files(root)
+        .into_iter()
+        .filter(|(relative, _)| is_markdown_path(Path::new(relative)))
+        .collect()
 }
 
 #[cfg(test)]
@@ -234,6 +332,7 @@ mod tests {
             fs::write(&path, "body").expect("write");
         };
         write("notes/a.md");
+        write("notes/b.markdown");
         write("notes/b.txt");
         write("notes/nested/deep.md");
         write(".hidden/skipped.md");
@@ -251,10 +350,107 @@ mod tests {
                 ".dot.md",
                 "link/linked.md",
                 "notes/a.md",
+                "notes/b.markdown",
                 "notes/nested/deep.md",
                 "target/linked.md"
             ]
         );
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn non_markdown_files_load_as_file_entities() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let path = root.path().join("docs/report.pdf");
+        fs::create_dir_all(path.parent().expect("parent")).expect("parent");
+        fs::write(&path, b"%PDF-1.4\nbinary").expect("pdf");
+
+        let indexed = match load_indexed_document(
+            root.path(),
+            "docs/report.pdf",
+            &PermalinkPolicy::new("oracle"),
+        )
+        .expect("load")
+        {
+            LoadOutcome::Loaded(indexed) => indexed,
+            other => panic!("expected a file entity, got {other:?}"),
+        };
+        assert_eq!(indexed.permalink, "");
+        assert_eq!(indexed.document.frontmatter.note_type, "file");
+        assert_eq!(indexed.document.frontmatter.title, "report.pdf");
+        assert!(indexed.document.content.is_empty());
+        assert_eq!(
+            indexed
+                .document
+                .frontmatter
+                .metadata
+                .get("content_type")
+                .and_then(Value::as_str),
+            Some("application/pdf")
+        );
+        assert_eq!(
+            indexed
+                .document
+                .frontmatter
+                .metadata
+                .get("format")
+                .and_then(Value::as_str),
+            Some("pdf")
+        );
+        assert_eq!(indexed.checksum, checksum_bytes(b"%PDF-1.4\nbinary"));
+    }
+
+    #[test]
+    fn indexable_files_include_non_markdown_and_skip_editor_scratch() {
+        let root = tempfile::tempdir().expect("temp dir");
+        for relative in [
+            "notes/a.md",
+            "notes/b.txt",
+            "docs/report.pdf",
+            "img/pic.png",
+            ".hidden/skip.md",
+            "notes/.#scratch.md",
+        ] {
+            let path = root.path().join(relative);
+            fs::create_dir_all(path.parent().expect("parent")).expect("parent");
+            fs::write(&path, "body").expect("write");
+        }
+        let files: Vec<String> = indexable_files(root.path())
+            .into_iter()
+            .map(|(relative, _)| relative)
+            .collect();
+        assert_eq!(
+            files,
+            [
+                "docs/report.pdf",
+                "img/pic.png",
+                "notes/a.md",
+                "notes/b.txt"
+            ]
+        );
+    }
+
+    #[test]
+    fn undecodable_markdown_demotes_to_a_file_entity() {
+        let root = tempfile::tempdir().expect("temp dir");
+        fs::write(root.path().join("bad.md"), b"\xff\xfe\x00").expect("write");
+        let indexed =
+            match load_indexed_document(root.path(), "bad.md", &PermalinkPolicy::new("oracle"))
+                .expect("load")
+            {
+                LoadOutcome::Loaded(indexed) => indexed,
+                other => panic!("expected a file entity, got {other:?}"),
+            };
+        assert_eq!(indexed.document.frontmatter.note_type, "file");
+        assert_eq!(indexed.permalink, "");
+        assert_eq!(
+            indexed
+                .document
+                .frontmatter
+                .metadata
+                .get("content_type")
+                .and_then(Value::as_str),
+            Some("text/markdown")
+        );
     }
 }

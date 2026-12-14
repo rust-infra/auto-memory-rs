@@ -277,6 +277,8 @@ struct WikiArgs {
 enum ImportCommand {
     /// Extract a document's text into a sidecar note beside it.
     Document(ImportDocumentArgs),
+    /// Attach structured observations and PDF page citations to a raw sidecar.
+    DocumentEnrich(ImportDocumentEnrichArgs),
     /// Import a ChatGPT conversations.json export.
     Chatgpt(ImportChatgptArgs),
     /// Import a line-delimited memory.json entity/relation log.
@@ -313,6 +315,24 @@ struct ImportDocumentArgs {
     /// Replace a sidecar that a previous import wrote.
     #[arg(long)]
     replace: bool,
+}
+
+/// `auto-memory import document-enrich <sidecar> --input <json>`.
+#[derive(Args)]
+struct ImportDocumentEnrichArgs {
+    /// Raw extracted-text sidecar, relative to the project root.
+    path: PathBuf,
+    /// JSON agent output with title/body/observations/relations.
+    #[arg(long, value_name = "FILE")]
+    input: PathBuf,
+    #[command(flatten)]
+    posix: PosixArgs,
+    /// Report what would happen without writing anything.
+    #[arg(long)]
+    dry_run: bool,
+    /// Mark the enriched document needs_review instead of ready.
+    #[arg(long)]
+    needs_review: bool,
 }
 
 /// `auto-memory import chatgpt [conversations.json] [--folder DIR]`.
@@ -1380,6 +1400,9 @@ struct SearchArgs {
 }
 
 fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("__pdf-worker") {
+        return auto_memory::application::ingest::pdf_worker_entry();
+    }
     init_tracing();
     // `clap` owns `--version` (and `-V`); keep the historical `-v` spelling working.
     if std::env::args().nth(1).is_some_and(|arg| arg == "-v") {
@@ -1875,12 +1898,11 @@ async fn run_hook(verb: &str, harness: Harness, args: &HookArgs) -> Result<(), S
     // nothing to print here. Claude and Pi take the extractive checkpoint path.
     // Antigravity never emits this event at all.
     if matches!(hook_event, HookEvent::CompactionImminent) {
-        if !harness.profile().checkpoint_after_compaction {
-            if let Err(message) = auto_checkpoint(harness, args, &event, &settings, &mapping).await
-            {
-                tracing::warn!("hook pre-compact checkpoint failed: {message}");
-                eprintln!("auto-memory hook pre-compact: checkpoint write failed: {message}");
-            }
+        if !harness.profile().checkpoint_after_compaction
+            && let Err(message) = auto_checkpoint(harness, args, &event, &settings, &mapping).await
+        {
+            tracing::warn!("hook pre-compact checkpoint failed: {message}");
+            eprintln!("auto-memory hook pre-compact: checkpoint write failed: {message}");
         }
         return Ok(());
     }
@@ -2938,18 +2960,16 @@ async fn project_remove_command(args: ProjectRemoveArgs) -> ExitCode {
     match store.delete_project(&permalink).await {
         Ok(true) => {
             let mut files_deleted = false;
-            if delete_notes {
-                if let Some(path) = &project_path {
-                    match std::fs::remove_dir_all(path) {
-                        Ok(()) => files_deleted = true,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => {
-                            eprintln!(
-                                "removed the project, but could not delete {}: {error}",
-                                path.display()
-                            );
-                            return ExitCode::FAILURE;
-                        }
+            if delete_notes && let Some(path) = &project_path {
+                match std::fs::remove_dir_all(path) {
+                    Ok(()) => files_deleted = true,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        eprintln!(
+                            "removed the project, but could not delete {}: {error}",
+                            path.display()
+                        );
+                        return ExitCode::FAILURE;
                     }
                 }
             }
@@ -4173,11 +4193,12 @@ async fn reindex_command(args: ReindexArgs) -> ExitCode {
 
         // An embeddings-only pass still needs current text rows, so reconcile first
         // without reporting that prerequisite pass.
-        if embeddings && !run_text {
-            if let Err(error) = service.reconcile().await {
-                eprintln!("incremental reindex failed for {name}: {error}");
-                return ExitCode::FAILURE;
-            }
+        if embeddings
+            && !run_text
+            && let Err(error) = service.reconcile().await
+        {
+            eprintln!("incremental reindex failed for {name}: {error}");
+            return ExitCode::FAILURE;
         }
 
         let text_report = if run_text {
@@ -4730,7 +4751,7 @@ async fn status_command(args: StatusArgs) -> ExitCode {
     };
     let embeddings_ready = embedded >= embeddable;
     let files_on_disk =
-        auto_memory::indexing::document::markdown_files_honouring_ignore(&vault).len();
+        auto_memory::indexing::document::indexable_files_honouring_ignore(&vault).len();
     let phase = if counts.entities == 0 && files_on_disk == 0 {
         "empty"
     } else if counts.entities == 0 {
@@ -6261,7 +6282,7 @@ async fn prune_command(args: PruneArgs) -> ExitCode {
     }
     // The set of files the vault still holds, honouring the current ignore rules.
     let present: std::collections::HashSet<String> =
-        auto_memory::indexing::document::markdown_files_honouring_ignore(&vault)
+        auto_memory::indexing::document::indexable_files_honouring_ignore(&vault)
             .into_iter()
             .map(|(relative, _)| relative)
             .collect();
@@ -6973,6 +6994,7 @@ fn render_wiki_outcome(outcome: &auto_memory::application::wiki::PageOutcome) ->
 async fn import_command(command: ImportCommand) -> ExitCode {
     match command {
         ImportCommand::Document(args) => import_document_command(args).await,
+        ImportCommand::DocumentEnrich(args) => import_document_enrich_command(args).await,
         ImportCommand::Chatgpt(args) => import_chatgpt_command(args).await,
         ImportCommand::MemoryJson(args) => import_memory_json_command(args).await,
         ImportCommand::Claude(command) => match command {
@@ -7142,12 +7164,21 @@ async fn import_document_command(args: ImportDocumentArgs) -> ExitCode {
         dry_run,
         replace,
     } = args;
-    // The index handle is needed twice — once to resolve the project, once to refresh it
-    // after writing — so the option is cloned rather than moved.
-    let (_store, _project, vault) = match posix_target(index.clone(), project).await {
+    // The index handle is needed for the project lookup and then for source/sidecar writes.
+    let (mut store, project_name, vault) = match posix_target(index, project).await {
         Ok(target) => target,
         Err(message) => return usage(&message),
     };
+    let Some(project_row) = (match store.projects().await {
+        Ok(projects) => projects,
+        Err(error) => return usage(&format!("failed to read projects: {error}")),
+    })
+    .into_iter()
+    .find(|row| row.name == project_name) else {
+        return usage(&format!("project not found: {project_name}"));
+    };
+    let project_id = project_row.id;
+    let project_permalink = project_row.permalink;
     // A relative path resolves against the project root, matching `bm ls` and `bm cat`
     // (upstream 0.24.0 #1704).
     let absolute = if path.is_absolute() {
@@ -7182,40 +7213,103 @@ async fn import_document_command(args: ImportDocumentArgs) -> ExitCode {
              org, rst, adoc, pdf, docx, pptx, xlsx"
         ));
     };
-    let extraction = match auto_memory::application::ingest::extract(&absolute, format) {
-        Ok(extraction) => extraction,
-        Err(error) => return usage(&error.to_string()),
-    };
-    let checksum = match std::fs::read(&absolute) {
-        Ok(bytes) => auto_memory::storage::checksum_bytes(&bytes),
+    let mut service = IndexService::new(
+        &mut store,
+        project_id,
+        &vault,
+        IndexOptions::new(&project_permalink),
+    );
+    // H1: the source file owns its own entity row. Index it before extraction so the
+    // sidecar's `derived_from` relation can resolve, even when the sidecar is unchanged.
+    if !dry_run && let Err(error) = service.index_file(&source_relative).await {
+        return usage(&format!("could not index {source_relative}: {error}"));
+    }
+    // Read once: the checksum must describe exactly the bytes the extractor saw.
+    let source_bytes = match std::fs::read(&absolute) {
+        Ok(bytes) => bytes,
         Err(error) => return usage(&format!("could not read {source_relative}: {error}")),
     };
-    let sidecar =
-        auto_memory::application::ingest::build_sidecar(&source_relative, &extraction, &checksum);
-    let run_id = auto_memory::application::ingest::run_id(&source_relative, &checksum);
-    let run = auto_memory::application::ingest::build_run_note(
-        &source_relative,
-        &extraction,
-        &checksum,
-        &run_id,
+    let started_at = auto_memory::application::ingest::timestamp();
+    let checksum = format!(
+        "sha256:{}",
+        auto_memory::storage::checksum_bytes(&source_bytes)
     );
+    let extraction =
+        match auto_memory::application::ingest::extract_bytes(&absolute, format, &source_bytes) {
+            Ok(extraction) => extraction,
+            Err(error) => return usage(&error.to_string()),
+        };
+    // Extraction can take seconds. A source replaced meanwhile must not be recorded
+    // under the previous snapshot's checksum.
+    match std::fs::read(&absolute) {
+        Ok(after) if after == source_bytes => {}
+        Ok(_) => {
+            return usage(&format!(
+                "{source_relative} changed during extraction; run the import again"
+            ));
+        }
+        Err(error) => {
+            return usage(&format!("could not re-read {source_relative}: {error}"));
+        }
+    }
+    // The first source index happened before the extraction read; refresh it so a
+    // replacement between those two reads cannot leave a stale source checksum.
+    if !dry_run && let Err(error) = service.index_file(&source_relative).await {
+        return usage(&format!("could not index {source_relative}: {error}"));
+    }
+    let source = auto_memory::application::ingest::SourceIdentity {
+        project_permalink: &project_permalink,
+        file_path: &source_relative,
+        checksum: &checksum,
+        size_bytes: source_bytes.len(),
+        started_at: &started_at,
+    };
+    let sidecar = auto_memory::application::ingest::build_sidecar(&source, &extraction);
+    let run_id = auto_memory::application::ingest::run_id(&source, &extraction);
+    let run = auto_memory::application::ingest::build_run_note(&source, &extraction, &run_id);
 
     let sidecar_absolute = vault.join(&sidecar.file_path);
-    // Re-running is a no-op while the source is unchanged, and a hand-written or enriched
-    // note at the sidecar path is never overwritten unless `--replace` says so.
+    // Re-running is a no-op while the source and extraction identity are unchanged. A
+    // hand-written or post-import edited note is never overwritten unless `--replace`
+    // says so, and a pristine raw projection is refreshed automatically when the source
+    // bytes or the extractor identity changed.
     if sidecar_absolute.is_file() {
         let Ok(existing) = std::fs::read_to_string(&sidecar_absolute) else {
             return usage(&format!("could not read {}", sidecar.file_path));
         };
-        let unchanged = existing.contains(&format!("source_checksum: {checksum}"));
+        let pristine = auto_memory::application::ingest::recorded_run_id(&existing)
+            .and_then(|recorded| {
+                std::fs::read_to_string(
+                    vault
+                        .join("document-ingestion-runs")
+                        .join(format!("{recorded}.md")),
+                )
+                .ok()
+            })
+            .is_some_and(|run_note| {
+                auto_memory::application::ingest::run_note_records_sidecar(&run_note, &existing)
+            });
+        let unchanged = auto_memory::application::ingest::sidecar_is_unchanged(
+            &existing,
+            &extraction,
+            &checksum,
+        ) && pristine;
         if unchanged {
             println!("unchanged: {}", sidecar.file_path);
             return ExitCode::SUCCESS;
         }
-        if !auto_memory::application::ingest::is_replaceable(&existing) || !replace {
+        let replaceable = auto_memory::application::ingest::is_replaceable(&existing);
+        if !replaceable && !replace {
             return usage(&format!(
                 "{} already exists and was not written by an import; pass --replace to \
                  overwrite it",
+                sidecar.file_path
+            ));
+        }
+        if replaceable && !pristine && !replace {
+            return usage(&format!(
+                "{} has been edited since its ingestion run; move it aside or pass --replace \
+                 to overwrite it",
                 sidecar.file_path
             ));
         }
@@ -7236,28 +7330,6 @@ async fn import_document_command(args: ImportDocumentArgs) -> ExitCode {
             return usage(&format!("could not write {}: {error}", target.display()));
         }
     }
-    // The index is derived, so the import finishes by refreshing it for the two new notes.
-    let index_path = match cli_index(index) {
-        Some((index, _user)) => index,
-        None => return ExitCode::FAILURE,
-    };
-    let mut store = match Store::open(&index_path).await {
-        Ok(store) => store,
-        Err(error) => {
-            eprintln!("failed to open index {}: {error}", index_path.display());
-            return ExitCode::FAILURE;
-        }
-    };
-    let Some(project_row) = (match store.projects().await {
-        Ok(rows) => rows,
-        Err(error) => return usage(&error.to_string()),
-    })
-    .into_iter()
-    .find(|row| row.path == vault.to_string_lossy()) else {
-        return usage("project not found for the resolved vault");
-    };
-    let options = IndexOptions::new(&project_row.permalink);
-    let mut service = IndexService::new(&mut store, project_row.id, &vault, options);
     for note in [&sidecar, &run] {
         if let Err(error) = service.index_file(&note.file_path).await {
             return usage(&format!("could not index {}: {error}", note.file_path));
@@ -7265,6 +7337,133 @@ async fn import_document_command(args: ImportDocumentArgs) -> ExitCode {
     }
     println!("wrote: {}", sidecar.file_path);
     println!("wrote: {}", run.file_path);
+    ExitCode::SUCCESS
+}
+
+async fn import_document_enrich_command(args: ImportDocumentEnrichArgs) -> ExitCode {
+    let ImportDocumentEnrichArgs {
+        path,
+        input,
+        posix,
+        dry_run,
+        needs_review,
+    } = args;
+    let (mut store, project) = match import_target(posix).await {
+        Ok(target) => target,
+        Err(message) => return usage(&message),
+    };
+    let vault = PathBuf::from(&project.path);
+    let absolute = if path.is_absolute() {
+        path.clone()
+    } else {
+        vault.join(&path)
+    };
+    if !absolute.is_file() {
+        return usage(&format!(
+            "sidecar not found: {} (resolved from the project root)",
+            absolute.display()
+        ));
+    }
+    let sidecar_relative = match absolute.strip_prefix(&vault) {
+        Ok(relative) if !relative.as_os_str().is_empty() => {
+            relative.to_string_lossy().replace('\\', "/")
+        }
+        _ => {
+            return usage(&format!(
+                "sidecar must be inside the project vault ({}): {}",
+                vault.display(),
+                absolute.display()
+            ));
+        }
+    };
+    if !sidecar_relative.ends_with(".md") {
+        return usage("enrichment input must be an extracted-text Markdown sidecar");
+    }
+    let raw = match std::fs::read_to_string(&absolute) {
+        Ok(raw) => raw,
+        Err(error) => return usage(&format!("could not read {sidecar_relative}: {error}")),
+    };
+    let input_size = match std::fs::metadata(&input) {
+        Ok(metadata) => metadata.len(),
+        Err(error) => return usage(&format!("could not read {}: {error}", input.display())),
+    };
+    if input_size > auto_memory::application::document_enrichment::MAX_AGENT_OUTPUT_BYTES as u64 {
+        return usage(&format!(
+            "{} is larger than {} bytes",
+            input.display(),
+            auto_memory::application::document_enrichment::MAX_AGENT_OUTPUT_BYTES
+        ));
+    }
+    let agent_json = match std::fs::read_to_string(&input) {
+        Ok(json) => json,
+        Err(error) => return usage(&format!("could not read {}: {error}", input.display())),
+    };
+    let stage = if needs_review {
+        auto_memory::application::document_enrichment::EnrichmentStage::NeedsReview
+    } else {
+        auto_memory::application::document_enrichment::EnrichmentStage::Ready
+    };
+    let enriched = match auto_memory::application::document_enrichment::enrich_sidecar(
+        &raw,
+        &agent_json,
+        stage,
+    ) {
+        Ok(enriched) => enriched,
+        Err(error) => return usage(&error.to_string()),
+    };
+    let Some(run_id) = auto_memory::application::ingest::recorded_run_id(&raw) else {
+        return usage("sidecar does not name an ingestion run");
+    };
+    let run_relative = format!("document-ingestion-runs/{run_id}.md");
+    let run_absolute = vault.join(&run_relative);
+    let raw_run = match std::fs::read_to_string(&run_absolute) {
+        Ok(raw) => raw,
+        Err(error) => {
+            return usage(&format!(
+                "could not read {run_relative}: {error}; re-import the document"
+            ));
+        }
+    };
+    if !auto_memory::application::ingest::run_note_records_sidecar(&raw_run, &raw) {
+        return usage(
+            "raw sidecar has been edited since its ingestion run; move it aside before enriching",
+        );
+    }
+    let completed_at = auto_memory::application::ingest::timestamp();
+    let enriched_run = match auto_memory::application::document_enrichment::enrich_run_note(
+        &raw_run,
+        &enriched,
+        stage,
+        &completed_at,
+    ) {
+        Ok(run) => run,
+        Err(error) => return usage(&error.to_string()),
+    };
+    if dry_run {
+        println!("would enrich: {sidecar_relative}");
+        println!("would update: {run_relative}");
+        return ExitCode::SUCCESS;
+    }
+    if let Err(error) = auto_memory::markdown::serialize::write_atomic(&absolute, &enriched) {
+        return usage(&format!("could not write {sidecar_relative}: {error}"));
+    }
+    if let Err(error) = auto_memory::markdown::serialize::write_atomic(&run_absolute, &enriched_run)
+    {
+        return usage(&format!("could not write {run_relative}: {error}"));
+    }
+    let mut service = IndexService::new(
+        &mut store,
+        project.id,
+        &vault,
+        IndexOptions::new(&project.permalink),
+    );
+    for note in [&sidecar_relative, &run_relative] {
+        if let Err(error) = service.index_file(note).await {
+            return usage(&format!("could not index {note}: {error}"));
+        }
+    }
+    println!("enriched: {sidecar_relative}");
+    println!("updated: {run_relative}");
     ExitCode::SUCCESS
 }
 

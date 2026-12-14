@@ -185,7 +185,7 @@ accepted internal difference, or a known gap — each is recorded in the executi
   from `reindex --embeddings`. Until that changes, a newly written note is absent from vector
   and hybrid search until the command runs. See `alignment-0.24.md` §3.
 - **Other confirmed 0.24.1 gaps** — `docs/parity-audit-2026-11-29.md` records the source-level
-  audit: non-Markdown files are not indexed (deferred by scope decision), scans historically
+  audit: non-Markdown indexing (H1) was deferred, then implemented 2026-12-14; scans historically
   ignored `.bmignore`/`.gitignore`, `write_note` overwrite dropped existing frontmatter, permalink
   collisions surfaced as raw SQL errors, semantic/hybrid filtering under-fetched, and several
   MCP/POSIX/config surfaces are incomplete. Its remediation-status section lists what the current
@@ -214,7 +214,7 @@ outputs.
 | `project index` | yes | Reindexes one project (`--full` to rebuild). |
 | `wiki` | yes | `status`, `validate`, `rebuild`. |
 | `okf` | yes | `export`, `check`. |
-| `import` | yes | `document` extracts CSV/text and opportunistically PDF/Office through `pdftotext`/`pdf-inspector`/`markitdown`/`pandoc`/`textutil`; a missing converter produces the explicit "not extracted" sidecar. `chatgpt`, `memory-json`, `claude conversations` and `claude projects` are ported. |
+| `import` | yes | `document` extracts CSV/text, PDFs through the bundled `pdf-inspector` engine in a bounded `__pdf-worker` child (per-page markers, OCR flags, extraction-identity provenance, and a page map on the run note), and Office opportunistically through `markitdown`/`pandoc`/`textutil`; a malformed PDF is an error, an unchanged identity is a no-op, a changed source/engine refreshes a pristine sidecar, and a missing Office converter produces the explicit "not extracted" sidecar. `document-enrich` applies bounded structured agent output to a raw PDF sidecar, emitting page-cited `sources`/footnotes and a `ready` or `needs_review` revision while preserving `derived_from`. `chatgpt`, `memory-json`, `claude conversations` and `claude projects` are ported. |
 | `reindex` | yes | Same verb. The port adds `--vault`/`--index` and keeps `--full`/`--embeddings`. |
 | `mcp` | yes | stdio, Streamable HTTP, and the legacy SSE transport (`--transport sse`: `GET /sse`, `POST /messages/`). |
 | `project` | partial | Port: `add`, `list`, `remove`, `default`, `index`, `ls`, `info`, `move`. The cloud pair `set-cloud`/`set-local` is out of scope. |

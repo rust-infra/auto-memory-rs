@@ -44,8 +44,9 @@ Give dated observations a qualifier with the date the source gives (see **memory
 **A file instead of pasted text.** For a PDF, Word, PowerPoint, or CSV file in the project,
 and if the `auto-memory` CLI is available, run `auto-memory import document <path>` (pass
 `--project <project>` when it is not the default). It writes an extracted-text sidecar
-(`<file>.<ext>.md`) linked to the source by `derived_from`. Extraction is opportunistic: when
-no PDF/Office converter is installed the sidecar says so explicitly instead of pretending the
+(`<file>.<ext>.md`) linked to the source by `derived_from`. PDF extraction is built in, so it
+always runs and keeps a page marker per physical page; Office extraction needs an external
+converter, and the sidecar says so explicitly when none is installed instead of pretending the
 document is empty. Write your structured note separately and link it to the sidecar; don't edit
 the sidecar.
 
