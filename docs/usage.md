@@ -345,6 +345,22 @@ specification's Streamable HTTP transport (JSON-RPC `POST`, `Mcp-Session-Id`, SS
 served by the official `rmcp` SDK. `--read-only` hides and refuses the mutating tools on both
 transports. Diagnostics go to stderr either way.
 
+To serve HTTPS directly, pass a PEM certificate chain and its private key:
+
+```bash
+auto-memory mcp --vault ~/vault --index ~/.local/share/auto-memory/memory.db --project oracle \
+  --http --host 0.0.0.0 --port 8765 --path /mcp \
+  --tls-cert /etc/auto-memory/server.pem --tls-key /etc/auto-memory/server-key.pem
+```
+
+`--tls-cert` and `--tls-key` must be used together. The certificate file may contain the full
+chain (leaf first), and the key may be PKCS#8, PKCS#1, or SEC1 PEM. TLS uses rustls with the
+`ring` provider. Without the pair the transports keep serving plain HTTP, so a TLS-terminating
+reverse proxy still works; pass `--allow-host`/`--allow-origin` for the proxy's `Host` and
+`Origin` in that case. HTTPS encrypts the transport but does not authenticate clients: the
+endpoint remains unauthenticated, so add authentication at the proxy (or keep it on loopback)
+when exposing it.
+
 The legacy SSE transport is available for clients that still need it:
 
 ```bash
@@ -354,7 +370,8 @@ auto-memory mcp --transport sse --host 127.0.0.1 --port 8765 \
 
 It serves `GET /sse` (the endpoint event names `/messages/?session_id=…`) and
 `POST /messages/?session_id=…` for JSON-RPC. `--http` is equivalent to
-`--transport streamable-http`; both use the same tool surface and read-only predicate.
+`--transport streamable-http`; both use the same tool surface and read-only predicate, and both
+accept `--tls-cert`/`--tls-key`.
 
 The note tools are upsert-shaped, like the reference's: `write_note` fills `type` from
 `note_type` and merges `tags` (content frontmatter still wins), refuses to clobber an existing

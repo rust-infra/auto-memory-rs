@@ -86,6 +86,10 @@ rmcp = { version = "0.17", default-features = false, features = [
     "transport-streamable-http-server",
 ] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query"] }
+# TLS for the MCP HTTP transports. The `ring` provider keeps the build pure-Rust:
+# no OpenSSL, and no aws-lc-rs C toolchain.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls-pemfile = "2"
 tokio-rusqlite = { version = "0.6", features = ["bundled"] }
 # The legacy SSE transport bridges an unbounded channel to an axum event stream.
 tokio-stream = "0.1"
