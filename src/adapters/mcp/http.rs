@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Query, Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
@@ -49,6 +49,7 @@ use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
 use serde_json::{Value, json};
+use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::mpsc;
@@ -68,8 +69,9 @@ use crate::storage::Store;
 
 /// Default `--host`: loopback only.
 ///
-/// The endpoint is unauthenticated, so it should not be reachable from the
-/// network unless the operator explicitly opts in with `--host 0.0.0.0`.
+/// The endpoint is unauthenticated unless `--auth-token`/`--auth-token-file` is
+/// supplied, so it should not be reachable from the network unless the operator
+/// explicitly opts in with `--host 0.0.0.0`.
 pub const DEFAULT_HTTP_HOST: &str = "127.0.0.1";
 /// Default `--port`.
 ///
@@ -126,6 +128,39 @@ impl TlsConfig {
                 ),
             })?;
         Ok(TlsAcceptor::from(Arc::new(config)))
+    }
+}
+
+/// Bearer token required by the HTTP transports.
+///
+/// The value is compared in constant time and never rendered through `Debug`, so an
+/// accidental log or panic message cannot print it.
+#[derive(Clone)]
+pub struct AuthToken {
+    value: Arc<str>,
+}
+
+impl AuthToken {
+    /// Build a token from a caller-supplied string.
+    pub fn new(value: impl Into<String>) -> Result<Self> {
+        let value = value.into();
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(Error::InvalidArgument {
+                message: "auth token must not be empty".to_owned(),
+            });
+        }
+        Ok(Self {
+            value: Arc::from(value),
+        })
+    }
+
+    /// Read a token from a file, ignoring surrounding whitespace and newlines.
+    pub fn from_file(path: &Path) -> Result<Self> {
+        let raw = std::fs::read_to_string(path).map_err(|error| Error::InvalidArgument {
+            message: format!("failed to read auth token file {}: {error}", path.display()),
+        })?;
+        Self::new(raw)
     }
 }
 
@@ -187,6 +222,7 @@ pub struct HttpServer {
     reranker: Option<Arc<dyn RerankProvider + Send + Sync>>,
     reranker_candidates: usize,
     reranker_max_document_chars: usize,
+    auth: Option<AuthToken>,
 }
 
 impl HttpServer {
@@ -212,6 +248,7 @@ impl HttpServer {
             reranker: None,
             reranker_candidates: DEFAULT_RERANKER_CANDIDATES,
             reranker_max_document_chars: DEFAULT_RERANKER_MAX_DOCUMENT_CHARS,
+            auth: None,
         }
     }
 
@@ -285,6 +322,13 @@ impl HttpServer {
     #[must_use]
     pub fn with_reranker_max_document_chars(mut self, max_chars: usize) -> Self {
         self.reranker_max_document_chars = max_chars;
+        self
+    }
+
+    /// Require `Authorization: Bearer <token>` on every HTTP request.
+    #[must_use]
+    pub fn with_auth(mut self, auth: AuthToken) -> Self {
+        self.auth = Some(auth);
         self
     }
 
@@ -663,8 +707,15 @@ pub async fn serve_sse_on_guarded_tls(
     let addr = listener.local_addr()?;
     let loopback = addr.ip().is_loopback();
     let scheme = if acceptor.is_some() { "https" } else { "http" };
-    tracing::info!(%addr, loopback, scheme, "mcp sse transport listening");
-    if !loopback {
+    let auth = server.auth.clone();
+    tracing::info!(
+        %addr,
+        loopback,
+        scheme,
+        auth = auth.is_some(),
+        "mcp sse transport listening"
+    );
+    if !loopback && auth.is_none() {
         tracing::warn!(
             %addr,
             "mcp sse is bound beyond loopback without authentication; anyone who can \
@@ -689,6 +740,12 @@ pub async fn serve_sse_on_guarded_tls(
         router = router.layer(middleware::from_fn(move |request: Request, next: Next| {
             let guard = guard.clone();
             async move { enforce_host_guard(guard, request, next).await }
+        }));
+    }
+    if let Some(auth) = auth {
+        router = router.layer(middleware::from_fn(move |request: Request, next: Next| {
+            let auth = auth.clone();
+            async move { enforce_bearer(auth, request, next).await }
         }));
     }
     if let Some(acceptor) = acceptor {
@@ -755,15 +812,17 @@ pub async fn serve_on_guarded_tls(
     let addr = listener.local_addr()?;
     let loopback = addr.ip().is_loopback();
     let scheme = if acceptor.is_some() { "https" } else { "http" };
+    let auth = server.auth.clone();
     tracing::info!(
         %addr,
         path = %path,
         read_only = server.read_only,
         loopback,
         scheme,
+        auth = auth.is_some(),
         "mcp streamable http transport listening"
     );
-    if !loopback {
+    if !loopback && auth.is_none() {
         // The upstream v0.24.0 breaking change: binding beyond loopback is an explicit
         // opt-in, and the operator should hear about it every time.
         tracing::warn!(
@@ -796,6 +855,12 @@ pub async fn serve_on_guarded_tls(
         router = router.layer(middleware::from_fn(move |request: Request, next: Next| {
             let guard = guard.clone();
             async move { enforce_host_guard(guard, request, next).await }
+        }));
+    }
+    if let Some(auth) = auth {
+        router = router.layer(middleware::from_fn(move |request: Request, next: Next| {
+            let auth = auth.clone();
+            async move { enforce_bearer(auth, request, next).await }
         }));
     }
     let shutdown = async move {
@@ -971,6 +1036,34 @@ fn split_host_port(host: &str) -> (&str, Option<&str>) {
         Some((name, port)) if !name.contains(':') && !port.is_empty() => (name, Some(port)),
         _ => (host, None),
     }
+}
+
+/// Require the configured bearer token before the request reaches the transport.
+async fn enforce_bearer(auth: AuthToken, request: Request, next: Next) -> Response {
+    if bearer_matches(request.headers(), &auth) {
+        return next.run(request).await;
+    }
+    let mut response =
+        (StatusCode::UNAUTHORIZED, "missing or invalid bearer token").into_response();
+    response
+        .headers_mut()
+        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    response
+}
+
+/// Whether the headers carry `Authorization: Bearer <expected>`.
+fn bearer_matches(headers: &HeaderMap, expected: &AuthToken) -> bool {
+    let Some(value) = headers.get(header::AUTHORIZATION) else {
+        return false;
+    };
+    let Ok(value) = value.to_str() else {
+        return false;
+    };
+    let Some((scheme, token)) = value.split_once(' ') else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("bearer")
+        && bool::from(token.trim().as_bytes().ct_eq(expected.value.as_bytes()))
 }
 
 /// Reject a request the [`HostGuard`] refuses.
