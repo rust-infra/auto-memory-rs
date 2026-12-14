@@ -9,12 +9,12 @@
 //!
 //! - **CSV** renders a bounded preview of its rows, with strict UTF-8.
 //! - **Text-like** formats (`.txt`, `.log`, `.org`) are copied through.
-//! - **PDF** is extracted in-process by Firecrawl's `pdf-inspector`, the same native
-//!   engine the reference runs in a bounded subprocess. The body keeps the reference's
-//!   page markers: `<!-- Page N -->` before each page with a text layer and
-//!   `<!-- Page N: OCR required -->` for a page that needs OCR. The complete per-page
-//!   map is recorded on the run note; the sidecar carries only a summary, so a
-//!   400-page PDF does not repeat its offsets on every read.
+//! - **PDF** is extracted by Firecrawl's `pdf-inspector`, the same native engine the
+//!   reference runs, through a bounded `__pdf-worker` child. The body keeps the
+//!   reference's page markers: `<!-- Page N -->` before each page with a text layer
+//!   and `<!-- Page N: OCR required -->` for a page that needs OCR. The complete
+//!   per-page map is recorded on the run note; the sidecar carries only a summary, so
+//!   a 400-page PDF does not repeat its offsets on every read.
 //! - **Word, PowerPoint and Excel** still need an external converter (`markitdown`,
 //!   `pandoc` or `textutil`). When none is installed the sidecar records that rather
 //!   than pretending the file was empty. An empty sidecar reads as "this document has
@@ -76,17 +76,20 @@ pub const PDF_MAX_PAGES: u32 = 100;
 /// The reference's bound on the Markdown one PDF extraction may produce.
 pub const PDF_MAX_OUTPUT_BYTES: usize = 5 * 1024 * 1024;
 
-/// The reference's memory ceiling, which this port cannot enforce in-process.
+/// The reference's memory ceiling.
 ///
-/// The reference runs the engine in a killable child with these memory, wall-clock
-/// and CPU ceilings. This port links the engine in, so the source, page and output
-/// bounds are enforced here while process isolation is a documented difference.
+/// The worker applies `RLIMIT_AS` on Linux. macOS keeps the reference's no-op,
+/// because its allocator does not honour the limit the same way.
 pub const PDF_MAX_MEMORY_BYTES: usize = 512 * 1024 * 1024;
 
-/// The reference's wall-clock deadline for one extraction, not enforced in-process.
+/// The reference's wall-clock deadline for one extraction.
+///
+/// The parent kills a worker that has not finished by this deadline.
 pub const PDF_TIMEOUT_SECONDS: u64 = 30;
 
-/// The reference's CPU-time ceiling for one extraction, not enforced in-process.
+/// The reference's CPU-time ceiling for one extraction.
+///
+/// The worker applies `RLIMIT_CPU` on Unix.
 pub const PDF_CPU_SECONDS: u64 = 25;
 
 /// The reference allows one extraction at a time; the CLI is already one-shot, but
@@ -133,8 +136,7 @@ pub struct SourceIdentity<'a> {
 impl SourceIdentity<'_> {
     /// The source file's deterministic entity external id.
     ///
-    /// The PDF itself is not indexed as an entity yet (H1), but this is the id
-    /// the indexer would assign for the same project/path pair.
+    /// The id the indexer assigns to the source for the same project/path pair.
     #[must_use]
     pub fn entity_external_id(&self) -> String {
         crate::storage::deterministic_uuid(&format!(
@@ -308,8 +310,9 @@ impl DocumentFormat {
     /// Whether the port can extract this format's text.
     #[must_use]
     pub fn is_extractable(self) -> bool {
-        // PDF is extracted in-process; the Office formats still need a converter
-        // and report why in their sidecar.
+        // PDF is extracted through the bounded worker (or in-process for library
+        // tests); the Office formats still need a converter and report why in their
+        // sidecar.
         matches!(self, Self::Csv | Self::Text | Self::Pdf)
     }
 
@@ -1186,9 +1189,9 @@ fn pdf_type_name(pdf_type: pdf_inspector::PdfType) -> &'static str {
 
 /// The canonical identity of the PDF extraction options this build enforces.
 ///
-/// The reference hashes its whole `PdfInspectorLimits` object. This port enforces
-/// the source, page and output bounds but runs in-process, so its options object
-/// contains only those three. Changing any of them changes every run identity.
+/// The reference hashes its whole `PdfInspectorLimits` object. This port's worker
+/// enforces the same source, page and output bounds, so its options object contains
+/// only those three. Changing any of them changes every run identity.
 #[must_use]
 pub fn pdf_options_hash() -> String {
     let canonical = format!(

@@ -131,7 +131,8 @@ move preserves the entity and raw bytes, and prune/rebuild keep them. `derived_f
 resolves to the source entity. Regression tests:
 `indexing::document::non_markdown_files_load_as_file_entities`,
 `watch_golden::a_non_markdown_move_preserves_the_entity_and_raw_bytes`, and
-`cli_ingest::a_pdf_source_is_an_entity_and_derived_from_resolves`.
+`cli_ingest::a_pdf_source_is_an_entity_and_derived_from_resolves`. Structured
+enrichment keeps the same edge: `cli_ingest::an_enriched_pdf_cites_pages_and_keeps_the_source_edge`.
 
 The reference scans every eligible file in a project — Markdown, `.markdown`, PDF, Office,
 images, canvas, CSV and so on — and creates an entity with `content_type` / `format` for each

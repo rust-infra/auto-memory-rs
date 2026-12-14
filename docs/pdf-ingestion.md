@@ -289,7 +289,91 @@ The original PDF is indexed as its own `note_type: file` entity
 resolves to it. Reconcile, full rebuild, prune and the watcher all preserve source file
 entities. The page map remains provenance/citation material and does not affect ranking.
 
-## 8. Complex-layout fixture
+## 8. Structured enrichment and page citations
+
+`import document` stops at extraction. A separate explicit pass turns the raw sidecar
+into authored knowledge and page-cited observations:
+
+```text
+auto-memory import document-enrich <sidecar> --input <agent.json> [--needs-review] [--dry-run]
+```
+
+The sidecar must still be the raw projection (`bm_parse_semantics: false`,
+`ingestion.stage: raw`) and the run note's `output.raw.checksum` must still match the
+bytes on disk. That check is what stops an enrichment pass from overwriting edits made
+after the import. The payload is capped at 5 MiB and has this shape:
+
+```json
+{
+  "schema_version": "1",
+  "title": "Quarterly report",
+  "body": "A short authored summary.",
+  "tags": ["finance"],
+  "document": {
+    "kind": "report",
+    "language": "en",
+    "authors": ["Ada"],
+    "published_at": "2026-12-14"
+  },
+  "observations": [
+    {
+      "category": "fact",
+      "content": "Revenue increased.",
+      "tags": ["finance"],
+      "locator": {"page": 2, "page_label": "iv"},
+      "context": "quarterly summary"
+    }
+  ],
+  "relations": [
+    {"relation_type": "relates_to", "target": "projects/alpha", "context": "forecast"}
+  ]
+}
+```
+
+Validation is deliberate:
+
+- unknown JSON fields are rejected;
+- the body cannot contain observations or relations, so semantics come only from the
+  structured fields;
+- every page locator must be within `extraction.page_count`; the same page may not
+  carry two different labels;
+- tags use ASCII letters, digits, `_` and `-`; contexts are one line without
+  parentheses;
+- an agent cannot author `derived_from`, because that edge is trusted provenance.
+
+The rewritten sidecar keeps `source`, `extraction`, the ingestion run id and
+`derived_from`. It adds or merges the title, tags and `document` fields, sets
+`bm_parse_semantics: true`, records `ingestion.stage` as `ready` or `needs_review`,
+and stores the raw sidecar checksum as `ingestion.base_checksum`. Page citations
+become OKF-compatible `sources` entries and Markdown footnotes:
+
+```yaml
+sources:
+- id: document-page-2
+  resource: /docs/Report%20%231.pdf#page=2
+  title: 'Report #1.pdf, p. iv'
+  locator:
+    page: 2
+    page_label: iv
+```
+
+```markdown
+- [fact] Revenue increased. [^document-page-2] #finance
+
+[^document-page-2]: [PDF page 2](/docs/Report%20%231.pdf#page=2)
+```
+
+The run note's `output.current` becomes an `agent_enriched` revision with the enriched
+sidecar checksum, and its `ingestion.stage` becomes `ready` or `needs_review`. Because
+the parser trusts the frontmatter `derived_from` even when semantic parsing is on, the
+source edge survives enrichment; it is deduplicated against the authored body line.
+
+`--dry-run` validates the payload and prints what would change without writing.
+Only a raw sidecar can be enriched, so a second pass is refused rather than layered on
+top. The sidecar is now "edited" from the import's perspective: re-importing a changed
+source refuses to replace it unless `--replace` is passed explicitly.
+
+## 9. Complex-layout fixture
 
 `tests/fixtures/documents/complex-report.pdf` is a three-page Chrome-generated report
 with:
@@ -331,7 +415,7 @@ These are regression anchors, not desired output. If a future engine upgrade fix
 degradation, the tests should fail and the fixture assertions should be updated
 deliberately.
 
-## 9. Verification
+## 10. Verification
 
 - Unit extraction: `src/application/ingest.rs::tests::a_complex_pdf_records_layout_diagnostics_and_degrades_predictably`
 - CLI import/search: `tests/cli_ingest.rs::a_complex_pdf_is_searchable_and_keeps_layout_diagnostics`
@@ -342,17 +426,19 @@ deliberately.
 - Worker failure/JSON: `tests/cli_ingest.rs::a_failed_pdf_worker_reports_its_exit_status`, `tests/cli_ingest.rs::an_invalid_pdf_worker_result_is_refused`
 - Malformed input: `tests/cli_ingest.rs::a_malformed_pdf_is_refused_and_writes_nothing`
 - Edit protection: `tests/cli_ingest.rs::an_edited_pdf_sidecar_is_not_replaced_without_explicit_consent`
+- Enrichment: `tests/cli_ingest.rs::an_enriched_pdf_cites_pages_and_keeps_the_source_edge`, `tests/cli_ingest.rs::needs_review_enrichment_marks_both_notes`
+- Enrichment bounds: `src/application/document_enrichment.rs::tests::an_oversized_agent_payload_is_rejected`, `tests/cli_ingest.rs::an_oversized_enrichment_payload_is_refused_without_writing`
 
 Regenerate the simple fixtures with `python3 scripts/make-pdf-fixtures.py`. Regenerate
 the complex fixture with `./scripts/make-complex-pdf-fixture.sh`.
 
-## 10. Known differences from the reference
+## 11. Known differences from the reference
 
 | Area | Difference |
 |---|---|
 | Options hash | Covers the three enforced limits; the reference hashes its full worker-limit object |
 | Provenance relation origin | `derived_from` is an authored field/line; the reference projects the relation from `source.entity_external_id` |
-| Page citations | The local import does not run the enrichment pass that emits `locator` / `sources` / footnotes |
+| Page citations | Supported through the explicit `import document-enrich` pass; the import itself remains extraction-only |
 
 The extraction body, page markers, OCR markers, page map semantics, timestamps, duration,
 confidence, layout diagnostics, process isolation, source/run-note envelope fields, and

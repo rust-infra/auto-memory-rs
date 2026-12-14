@@ -277,6 +277,8 @@ struct WikiArgs {
 enum ImportCommand {
     /// Extract a document's text into a sidecar note beside it.
     Document(ImportDocumentArgs),
+    /// Attach structured observations and PDF page citations to a raw sidecar.
+    DocumentEnrich(ImportDocumentEnrichArgs),
     /// Import a ChatGPT conversations.json export.
     Chatgpt(ImportChatgptArgs),
     /// Import a line-delimited memory.json entity/relation log.
@@ -313,6 +315,24 @@ struct ImportDocumentArgs {
     /// Replace a sidecar that a previous import wrote.
     #[arg(long)]
     replace: bool,
+}
+
+/// `auto-memory import document-enrich <sidecar> --input <json>`.
+#[derive(Args)]
+struct ImportDocumentEnrichArgs {
+    /// Raw extracted-text sidecar, relative to the project root.
+    path: PathBuf,
+    /// JSON agent output with title/body/observations/relations.
+    #[arg(long, value_name = "FILE")]
+    input: PathBuf,
+    #[command(flatten)]
+    posix: PosixArgs,
+    /// Report what would happen without writing anything.
+    #[arg(long)]
+    dry_run: bool,
+    /// Mark the enriched document needs_review instead of ready.
+    #[arg(long)]
+    needs_review: bool,
 }
 
 /// `auto-memory import chatgpt [conversations.json] [--folder DIR]`.
@@ -6974,6 +6994,7 @@ fn render_wiki_outcome(outcome: &auto_memory::application::wiki::PageOutcome) ->
 async fn import_command(command: ImportCommand) -> ExitCode {
     match command {
         ImportCommand::Document(args) => import_document_command(args).await,
+        ImportCommand::DocumentEnrich(args) => import_document_enrich_command(args).await,
         ImportCommand::Chatgpt(args) => import_chatgpt_command(args).await,
         ImportCommand::MemoryJson(args) => import_memory_json_command(args).await,
         ImportCommand::Claude(command) => match command {
@@ -7316,6 +7337,133 @@ async fn import_document_command(args: ImportDocumentArgs) -> ExitCode {
     }
     println!("wrote: {}", sidecar.file_path);
     println!("wrote: {}", run.file_path);
+    ExitCode::SUCCESS
+}
+
+async fn import_document_enrich_command(args: ImportDocumentEnrichArgs) -> ExitCode {
+    let ImportDocumentEnrichArgs {
+        path,
+        input,
+        posix,
+        dry_run,
+        needs_review,
+    } = args;
+    let (mut store, project) = match import_target(posix).await {
+        Ok(target) => target,
+        Err(message) => return usage(&message),
+    };
+    let vault = PathBuf::from(&project.path);
+    let absolute = if path.is_absolute() {
+        path.clone()
+    } else {
+        vault.join(&path)
+    };
+    if !absolute.is_file() {
+        return usage(&format!(
+            "sidecar not found: {} (resolved from the project root)",
+            absolute.display()
+        ));
+    }
+    let sidecar_relative = match absolute.strip_prefix(&vault) {
+        Ok(relative) if !relative.as_os_str().is_empty() => {
+            relative.to_string_lossy().replace('\\', "/")
+        }
+        _ => {
+            return usage(&format!(
+                "sidecar must be inside the project vault ({}): {}",
+                vault.display(),
+                absolute.display()
+            ));
+        }
+    };
+    if !sidecar_relative.ends_with(".md") {
+        return usage("enrichment input must be an extracted-text Markdown sidecar");
+    }
+    let raw = match std::fs::read_to_string(&absolute) {
+        Ok(raw) => raw,
+        Err(error) => return usage(&format!("could not read {sidecar_relative}: {error}")),
+    };
+    let input_size = match std::fs::metadata(&input) {
+        Ok(metadata) => metadata.len(),
+        Err(error) => return usage(&format!("could not read {}: {error}", input.display())),
+    };
+    if input_size > auto_memory::application::document_enrichment::MAX_AGENT_OUTPUT_BYTES as u64 {
+        return usage(&format!(
+            "{} is larger than {} bytes",
+            input.display(),
+            auto_memory::application::document_enrichment::MAX_AGENT_OUTPUT_BYTES
+        ));
+    }
+    let agent_json = match std::fs::read_to_string(&input) {
+        Ok(json) => json,
+        Err(error) => return usage(&format!("could not read {}: {error}", input.display())),
+    };
+    let stage = if needs_review {
+        auto_memory::application::document_enrichment::EnrichmentStage::NeedsReview
+    } else {
+        auto_memory::application::document_enrichment::EnrichmentStage::Ready
+    };
+    let enriched = match auto_memory::application::document_enrichment::enrich_sidecar(
+        &raw,
+        &agent_json,
+        stage,
+    ) {
+        Ok(enriched) => enriched,
+        Err(error) => return usage(&error.to_string()),
+    };
+    let Some(run_id) = auto_memory::application::ingest::recorded_run_id(&raw) else {
+        return usage("sidecar does not name an ingestion run");
+    };
+    let run_relative = format!("document-ingestion-runs/{run_id}.md");
+    let run_absolute = vault.join(&run_relative);
+    let raw_run = match std::fs::read_to_string(&run_absolute) {
+        Ok(raw) => raw,
+        Err(error) => {
+            return usage(&format!(
+                "could not read {run_relative}: {error}; re-import the document"
+            ));
+        }
+    };
+    if !auto_memory::application::ingest::run_note_records_sidecar(&raw_run, &raw) {
+        return usage(
+            "raw sidecar has been edited since its ingestion run; move it aside before enriching",
+        );
+    }
+    let completed_at = auto_memory::application::ingest::timestamp();
+    let enriched_run = match auto_memory::application::document_enrichment::enrich_run_note(
+        &raw_run,
+        &enriched,
+        stage,
+        &completed_at,
+    ) {
+        Ok(run) => run,
+        Err(error) => return usage(&error.to_string()),
+    };
+    if dry_run {
+        println!("would enrich: {sidecar_relative}");
+        println!("would update: {run_relative}");
+        return ExitCode::SUCCESS;
+    }
+    if let Err(error) = auto_memory::markdown::serialize::write_atomic(&absolute, &enriched) {
+        return usage(&format!("could not write {sidecar_relative}: {error}"));
+    }
+    if let Err(error) = auto_memory::markdown::serialize::write_atomic(&run_absolute, &enriched_run)
+    {
+        return usage(&format!("could not write {run_relative}: {error}"));
+    }
+    let mut service = IndexService::new(
+        &mut store,
+        project.id,
+        &vault,
+        IndexOptions::new(&project.permalink),
+    );
+    for note in [&sidecar_relative, &run_relative] {
+        if let Err(error) = service.index_file(note).await {
+            return usage(&format!("could not index {note}: {error}"));
+        }
+    }
+    println!("enriched: {sidecar_relative}");
+    println!("updated: {run_relative}");
     ExitCode::SUCCESS
 }
 

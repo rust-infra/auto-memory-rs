@@ -84,6 +84,29 @@ fn import_with_env(
     )
 }
 
+/// Run `import document-enrich <sidecar> --input <json>`.
+fn enrich(
+    vault: &std::path::Path,
+    index: &std::path::Path,
+    args: &[&str],
+) -> (bool, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_auto-memory"))
+        .args(["import", "document-enrich"])
+        .args(args)
+        .arg("--index")
+        .arg(index)
+        .arg("--project")
+        .arg("oracle")
+        .current_dir(vault)
+        .output()
+        .expect("import document-enrich");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
 #[cfg(unix)]
 fn worker_script(directory: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
@@ -576,6 +599,164 @@ async fn a_pdf_source_is_an_entity_and_derived_from_resolves() {
             .expect("lookup")
             .is_some(),
         "prune must keep a source file that is still on disk"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_enriched_pdf_cites_pages_and_keeps_the_source_edge() {
+    let (_dir, vault, index) = project("ingest-enrich");
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/documents/hello.pdf");
+    fs::copy(&fixture, vault.join("report.pdf")).expect("pdf");
+    let (ok, _stdout, stderr) = import(&vault, &index, &["report.pdf"]);
+    assert!(ok, "{stderr}");
+    fs::write(
+        vault.join("agent.json"),
+        r#"{
+  "title": "Report summary",
+  "body": "A short summary.",
+  "observations": [
+    {"category": "fact", "content": "Hello page one.", "locator": {"page": 1}}
+  ]
+}"#,
+    )
+    .expect("agent payload");
+
+    let (ok, stdout, stderr) = enrich(
+        &vault,
+        &index,
+        &["report.pdf.md", "--input", "agent.json", "--dry-run"],
+    );
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains("would enrich: report.pdf.md"), "{stdout}");
+    assert!(
+        fs::read_to_string(vault.join("report.pdf.md"))
+            .expect("raw sidecar")
+            .contains("stage: raw"),
+        "a dry run must not write the sidecar"
+    );
+
+    let (ok, stdout, stderr) = enrich(&vault, &index, &["report.pdf.md", "--input", "agent.json"]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains("enriched: report.pdf.md"), "{stdout}");
+    let sidecar = fs::read_to_string(vault.join("report.pdf.md")).expect("enriched sidecar");
+    assert!(sidecar.contains("bm_parse_semantics: true"), "{sidecar}");
+    assert!(sidecar.contains("stage: ready"), "{sidecar}");
+    assert!(sidecar.contains("sources:"), "{sidecar}");
+    assert!(
+        sidecar.contains("- [fact] Hello page one. [^document-page-1]"),
+        "{sidecar}"
+    );
+    assert!(
+        sidecar.contains("[^document-page-1]: [PDF page 1](/report.pdf#page=1)"),
+        "{sidecar}"
+    );
+    let parsed = auto_memory::markdown::parse_document("report.pdf.md", &sidecar).expect("parse");
+    assert_eq!(
+        parsed
+            .relations
+            .iter()
+            .filter(|relation| relation.relation_type.as_str() == "derived_from")
+            .count(),
+        1,
+        "enrichment must keep exactly one trusted derived_from edge: {:?}",
+        parsed.relations
+    );
+
+    let runs = fs::read_dir(vault.join("document-ingestion-runs")).expect("runs dir");
+    let run_path = runs
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .next()
+        .expect("run note");
+    let run = fs::read_to_string(run_path).expect("run note");
+    assert!(run.contains("stage: ready"), "{run}");
+    assert!(run.contains("kind: agent_enriched"), "{run}");
+
+    let store = Store::open(&index).await.expect("store");
+    let project = store
+        .projects()
+        .await
+        .expect("projects")
+        .into_iter()
+        .find(|row| row.name == "oracle")
+        .expect("project");
+    let source = store
+        .entity_by_file_path(project.id, "report.pdf")
+        .await
+        .expect("source lookup")
+        .expect("source entity");
+    let sidecar_entity = store
+        .entity_by_file_path(project.id, "report.pdf.md")
+        .await
+        .expect("sidecar lookup")
+        .expect("sidecar entity");
+    let relations = store.relations(project.id).await.expect("relations");
+    assert!(
+        relations.iter().any(|relation| {
+            relation.from_id == sidecar_entity.id
+                && relation.relation_type == "derived_from"
+                && relation.to_id == Some(source.id)
+        }),
+        "enrichment must not break derived_from resolution"
+    );
+
+    let (ok, _stdout, stderr) = enrich(&vault, &index, &["report.pdf.md", "--input", "agent.json"]);
+    assert!(!ok, "an enriched sidecar is no longer raw: {stderr}");
+    assert!(stderr.contains("raw document sidecar"), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn needs_review_enrichment_marks_both_notes() {
+    let (_dir, vault, index) = project("ingest-enrich-review");
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/documents/hello.pdf");
+    fs::copy(&fixture, vault.join("report.pdf")).expect("pdf");
+    let (ok, _stdout, stderr) = import(&vault, &index, &["report.pdf"]);
+    assert!(ok, "{stderr}");
+    fs::write(
+        vault.join("agent.json"),
+        r#"{"title": "Needs review", "body": "A cautious summary."}"#,
+    )
+    .expect("agent payload");
+    let (ok, _stdout, stderr) = enrich(
+        &vault,
+        &index,
+        &["report.pdf.md", "--input", "agent.json", "--needs-review"],
+    );
+    assert!(ok, "{stderr}");
+    let sidecar = fs::read_to_string(vault.join("report.pdf.md")).expect("sidecar");
+    assert!(sidecar.contains("stage: needs_review"), "{sidecar}");
+    let run = fs::read_dir(vault.join("document-ingestion-runs"))
+        .expect("runs dir")
+        .filter_map(Result::ok)
+        .map(|entry| fs::read_to_string(entry.path()).expect("run note"))
+        .next()
+        .expect("run note");
+    assert!(run.contains("stage: needs_review"), "{run}");
+}
+
+#[test]
+fn an_oversized_enrichment_payload_is_refused_without_writing() {
+    let (_dir, vault, index) = project("ingest-enrich-large");
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/documents/hello.pdf");
+    fs::copy(&fixture, vault.join("report.pdf")).expect("pdf");
+    let (ok, _stdout, stderr) = import(&vault, &index, &["report.pdf"]);
+    assert!(ok, "{stderr}");
+    fs::write(
+        vault.join("agent.json"),
+        vec![b' '; auto_memory::application::document_enrichment::MAX_AGENT_OUTPUT_BYTES + 1],
+    )
+    .expect("oversized payload");
+    let (ok, _stdout, stderr) = enrich(&vault, &index, &["report.pdf.md", "--input", "agent.json"]);
+    assert!(!ok, "an oversized payload must fail");
+    assert!(stderr.contains("larger than"), "{stderr}");
+    assert!(
+        fs::read_to_string(vault.join("report.pdf.md"))
+            .expect("sidecar")
+            .contains("stage: raw"),
+        "a refused payload must leave the raw sidecar untouched"
     );
 }
 
