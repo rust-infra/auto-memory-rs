@@ -194,7 +194,7 @@ async fn mcp_absolute_directory_paths_are_refused() {
 
 /// Phase 15: a file the indexer cannot decode must not take the rest of the vault down.
 #[tokio::test(flavor = "multi_thread")]
-async fn malformed_utf8_file_is_skipped_without_losing_the_vault() {
+async fn malformed_utf8_file_becomes_a_file_entity_without_losing_the_vault() {
     let dir = Scratch::new("utf8");
     let vault = dir.join("vault");
     copy_dir(&repo_root().join("tests/fixtures/vault"), &vault);
@@ -218,10 +218,9 @@ async fn malformed_utf8_file_is_skipped_without_losing_the_vault() {
         "reindex must not fail the whole run"
     );
     let report: Value = serde_json::from_slice(&output.stdout).expect("report");
-    // The undecodable file is the only skip. Upstream 0.24.0 (#1451) stopped dropping a
-    // file whose leading `---` block is not a YAML mapping — the fixture vault ships one,
-    // and it is now indexed as plain markdown — so it no longer counts here.
-    assert_eq!(report["skipped"], 1, "{report}");
+    // Upstream 0.24.0 demotes an undecodable Markdown file to a `note_type: file`
+    // resource instead of dropping it from the project.
+    assert_eq!(report["skipped"], 0, "{report}");
     assert!(report["added"].as_u64().unwrap_or(0) > 0, "{report}");
 
     let store = auto_memory::storage::Store::open(&index)
@@ -232,13 +231,16 @@ async fn malformed_utf8_file_is_skipped_without_losing_the_vault() {
         .await
         .expect("lookup")
         .expect("project");
-    assert!(
-        store
-            .entity_by_file_path(project.id, "notes/binary.md")
-            .await
-            .expect("lookup")
-            .is_none(),
-        "an undecodable file is not indexed"
+    let binary = store
+        .entity_by_file_path(project.id, "notes/binary.md")
+        .await
+        .expect("lookup")
+        .expect("demoted file entity");
+    assert_eq!(binary.note_type, "file");
+    assert!(binary.permalink.is_none());
+    assert_eq!(
+        binary.metadata.get("content_type").and_then(Value::as_str),
+        Some("text/markdown")
     );
     assert!(
         store

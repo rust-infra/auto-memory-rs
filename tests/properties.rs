@@ -69,7 +69,7 @@ fn generated_note(rng: &mut Rng, index: usize) -> String {
         rng.pick(&values),
         rng.pick(&values)
     ));
-    if rng.next() % 2 == 0 {
+    if rng.next().is_multiple_of(2) {
         text.push_str(&format!("status: {}\n", rng.pick(&values)));
     }
     text.push_str("---\n\n");

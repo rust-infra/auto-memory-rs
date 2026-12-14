@@ -165,20 +165,19 @@ pub fn search_text(
         page_size,
         script_query,
     )?;
-    if result.total == 0 {
-        if let Some(input) = options.query.as_deref() {
-            if let Some(relaxed) = relaxed_query(input) {
-                return run_query(
-                    conn,
-                    project_id,
-                    options,
-                    Some(&relaxed),
-                    page,
-                    page_size,
-                    false,
-                );
-            }
-        }
+    if result.total == 0
+        && let Some(input) = options.query.as_deref()
+        && let Some(relaxed) = relaxed_query(input)
+    {
+        return run_query(
+            conn,
+            project_id,
+            options,
+            Some(&relaxed),
+            page,
+            page_size,
+            false,
+        );
     }
     Ok(result)
 }
@@ -704,10 +703,10 @@ fn build_filters_with_column(
         params.extend(compiled.params);
     }
 
-    if let Some(title) = &options.title {
-        if let Some(prepared) = prepare_title_query(title) {
-            matches.push(MatchPredicate::Title(prepared));
-        }
+    if let Some(title) = &options.title
+        && let Some(prepared) = prepare_title_query(title)
+    {
+        matches.push(MatchPredicate::Title(prepared));
     }
 
     if let Some(permalink) = &options.permalink {

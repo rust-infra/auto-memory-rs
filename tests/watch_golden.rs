@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use auto_memory::indexing::{
-    ChangeKind, IndexOptions, IndexService, VaultWatcher, WatchReport, shutdown_when, watch_vault,
+    ChangeKind, IndexOptions, IndexService, VaultWatcher, shutdown_when, watch_vault,
 };
 use auto_memory::storage::Store;
 mod common;
@@ -136,24 +136,88 @@ async fn rename_is_paired_into_a_move() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn ignored_paths_and_non_markdown_never_enter_the_queue() {
+async fn ignored_paths_never_enter_the_queue_and_non_markdown_files_do() {
     let (_dir, vault, mut store, project_id) = fixture("ignore");
     let service = IndexService::new(&mut store, project_id, &vault, IndexOptions::new("oracle"));
     let mut watcher = VaultWatcher::new(service, &vault).with_window(Duration::from_millis(10));
 
+    fs::write(vault.join("notes/readme.txt"), "plain text\n").expect("non-markdown file");
     for path in [
         ".obsidian/app.json",
         ".hidden.md",
         "node_modules/pkg/readme.md",
-        "notes/scratch.tmp",
-        "notes/readme.txt",
+        ".#note.md",
+        "#note.md#",
     ] {
         watcher.record(path, ChangeKind::Created);
     }
     assert_eq!(watcher.pending(), 0, "no ignored path may be queued");
+    watcher.record("notes/readme.txt", ChangeKind::Created);
+    assert_eq!(watcher.pending(), 1, "a non-markdown file must be queued");
+    let report = watcher.flush().await.expect("flush");
+    assert_eq!(report.indexed, 1);
+    drop(watcher);
+    let entity = store
+        .entity_by_file_path(project_id, "notes/readme.txt")
+        .await
+        .expect("lookup")
+        .expect("file entity");
+    assert_eq!(entity.note_type, "file");
+    assert!(entity.permalink.is_none());
     assert_eq!(
-        watcher.flush().await.expect("flush"),
-        WatchReport::default()
+        entity
+            .metadata
+            .get("content_type")
+            .and_then(|value| value.as_str()),
+        Some("text/plain")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_non_markdown_move_preserves_the_entity_and_raw_bytes() {
+    let (_dir, vault, mut store, project_id) = fixture("move-file-entity");
+    let bytes = b"%PDF-1.4\n\xff\xfe\x00binary";
+    fs::create_dir_all(vault.join("docs")).expect("docs");
+    fs::write(vault.join("docs/report.pdf"), bytes).expect("file");
+
+    let mut service =
+        IndexService::new(&mut store, project_id, &vault, IndexOptions::new("oracle"));
+    service
+        .index_file("docs/report.pdf")
+        .await
+        .expect("index file entity");
+    drop(service);
+    let before = store
+        .entity_by_file_path(project_id, "docs/report.pdf")
+        .await
+        .expect("lookup")
+        .expect("file entity");
+
+    fs::rename(
+        vault.join("docs/report.pdf"),
+        vault.join("docs/renamed.pdf"),
+    )
+    .expect("rename");
+    let mut service =
+        IndexService::new(&mut store, project_id, &vault, IndexOptions::new("oracle"));
+    service
+        .move_file("docs/report.pdf", "docs/renamed.pdf")
+        .await
+        .expect("move file entity");
+    drop(service);
+
+    let after = store
+        .entity_by_file_path(project_id, "docs/renamed.pdf")
+        .await
+        .expect("lookup")
+        .expect("moved file entity");
+    assert_eq!(after.id, before.id);
+    assert_eq!(after.note_type, "file");
+    assert!(after.permalink.is_none());
+    assert_eq!(
+        fs::read(vault.join("docs/renamed.pdf")).expect("read"),
+        bytes,
+        "moving a binary file must never rewrite it as Markdown"
     );
 }
 
@@ -244,12 +308,12 @@ async fn notify_loop_indexes_a_new_file() {
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut indexed = false;
     while Instant::now() < deadline {
-        if let Ok(store) = Store::open(&index_path).await {
-            if let Ok(Some(entity)) = store.entity_by_file_path(1, "note.md").await {
-                indexed = entity.checksum.is_some();
-                if indexed {
-                    break;
-                }
+        if let Ok(store) = Store::open(&index_path).await
+            && let Ok(Some(entity)) = store.entity_by_file_path(1, "note.md").await
+        {
+            indexed = entity.checksum.is_some();
+            if indexed {
+                break;
             }
         }
         std::thread::sleep(Duration::from_millis(100));

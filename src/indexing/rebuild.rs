@@ -6,7 +6,7 @@ use serde::Serialize;
 
 use crate::error::Result;
 use crate::indexing::document::{
-    LoadOutcome, PermalinkPolicy, load_indexed_document, markdown_files_honouring_ignore,
+    LoadOutcome, PermalinkPolicy, indexable_files_honouring_ignore, load_indexed_document,
 };
 use crate::markdown::path_links::climbs_out_of_project;
 use crate::storage::Store;
@@ -71,7 +71,7 @@ pub async fn rebuild_vault(
     options: &RebuildOptions,
 ) -> Result<RebuildReport> {
     let policy = options.policy();
-    let files = markdown_files_honouring_ignore(root);
+    let files = indexable_files_honouring_ignore(root);
     let mut report = RebuildReport {
         files_seen: files.len(),
         documents_indexed: 0,
@@ -99,7 +99,8 @@ pub async fn rebuild_vault(
                 // A malformed leading fence is body content: the file was indexed as
                 // plain markdown and has no permalink. Resolving the empty string here
                 // used to mint `-1` or another suffix.
-                let permalink = if indexed.document.frontmatter_error {
+                let is_file_entity = indexed.document.frontmatter.note_type == "file";
+                let permalink = if is_file_entity || indexed.document.frontmatter_error {
                     None
                 } else {
                     let desired = if indexed.document.frontmatter.permalink.is_some() {

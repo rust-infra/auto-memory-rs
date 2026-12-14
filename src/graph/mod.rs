@@ -141,10 +141,10 @@ pub fn traverse_relations(
             } else {
                 Some(edge.from_id)
             };
-            if let Some(next) = next {
-                if visited_entities.insert(next) {
-                    frontier.push_back((next, depth + 1));
-                }
+            if let Some(next) = next
+                && visited_entities.insert(next)
+            {
+                frontier.push_back((next, depth + 1));
             }
         }
     }

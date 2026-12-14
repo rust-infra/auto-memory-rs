@@ -14,8 +14,8 @@ This audit does **not** claim 0.24.1 parity. The items below are ordered by user
 
 ## Remediation status (working tree, 2026-11-29)
 
-Scope decision from the operator: **Markdown-only indexing for now** (H1 is excluded);
-the other gaps are being fixed in batches.
+Scope decision from the operator: **Markdown-only indexing** was the original 2026-11-29
+scope; H1 was implemented on 2026-12-14. The other gaps are being fixed in batches.
 
 Fixed in this pass, each with a regression test:
 
@@ -116,14 +116,23 @@ Fixed in this pass, each with a regression test:
   `disable_permalinks` key is refused. `ensure_frontmatter_on_sync` remains accepted
   but not applied: the indexer does not rewrite user files.
 
-Still open (next batches): H1 is out of scope by decision; and
-`ensure_frontmatter_on_sync`.
+Still open (next batches): `ensure_frontmatter_on_sync`.
 
 The sections below are the original audit findings, kept as the evidence record.
 
 ## 1. High severity
 
 ### H1. Non-Markdown files are not indexed
+
+**Remediation (2026-12-14): fixed.** The scan, watcher and reconcile paths now use
+`indexable_files`; non-Markdown files load as `note_type: file` entities with
+`{content_type, format}` metadata and no permalink/body. The watcher accepts them,
+move preserves the entity and raw bytes, and prune/rebuild keep them. `derived_from`
+resolves to the source entity. Regression tests:
+`indexing::document::non_markdown_files_load_as_file_entities`,
+`watch_golden::a_non_markdown_move_preserves_the_entity_and_raw_bytes`, and
+`cli_ingest::a_pdf_source_is_an_entity_and_derived_from_resolves`. Structured
+enrichment keeps the same edge: `cli_ingest::an_enriched_pdf_cites_pages_and_keeps_the_source_edge`.
 
 The reference scans every eligible file in a project — Markdown, `.markdown`, PDF, Office,
 images, canvas, CSV and so on — and creates an entity with `content_type` / `format` for each
@@ -230,6 +239,10 @@ Impact: raw extracted text can mint observations and relation edges, polluting t
 search rows. Verified.
 
 ### H10. Directory move/delete walk the disk and delete per file; no lock preflight
+
+**Remediation (2026-12-14): partial.** Directory operations now read the indexed
+`directory_rows` snapshot and handle `note_type: file` entities with rename/remove plus
+`IndexService`, so non-Markdown sources and sidecars move/delete with their directory.
 
 Directory operations use `markdown_files()` on the filesystem (`src/adapters/mcp/server.rs:1400,
 1549`), so they miss non-Markdown entities and never-indexed-but-ignored files. Deletes run one
@@ -370,7 +383,7 @@ surface. Verified.
 ## 4. Suggested order of repair
 
 1. **Data-loss / consistency:** H3 frontmatter merge, H4 permalink suffixing, H2 ignore rules,
-   H1 non-Markdown indexing, H5 write-time embeddings.
+   H1 non-Markdown indexing (done 2026-12-14), H5 write-time embeddings.
 2. **Retrieval correctness:** H6 default search type, H7 valid-time in semantic legs, H8 vector
    admission/widening, then the metadata/tags/note_types filter semantics.
 3. **Surface completeness:** H10 directory operations, H12 prompts/resources/HTTP, POSIX verbs,

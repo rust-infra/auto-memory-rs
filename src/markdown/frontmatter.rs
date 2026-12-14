@@ -276,14 +276,15 @@ pub fn parse_tags(value: Option<&Value>) -> Vec<String> {
             .collect(),
         Some(Value::String(text)) => {
             let trimmed = text.trim();
-            if trimmed.starts_with('[') && trimmed.ends_with(']') {
-                if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(trimmed) {
-                    return items
-                        .iter()
-                        .filter(|item| !item.is_null())
-                        .flat_map(|item| split_tags(&coerce_to_string(item)))
-                        .collect();
-                }
+            if trimmed.starts_with('[')
+                && trimmed.ends_with(']')
+                && let Ok(Value::Array(items)) = serde_json::from_str::<Value>(trimmed)
+            {
+                return items
+                    .iter()
+                    .filter(|item| !item.is_null())
+                    .flat_map(|item| split_tags(&coerce_to_string(item)))
+                    .collect();
             }
             split_tags(text)
         }

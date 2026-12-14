@@ -89,7 +89,7 @@ protecting: the corpus stays authoritative about everything 0.24.0 did not touch
 
 | Upstream | Change |
 |---|---|
-| #1006, #1512 | `import document` extracts CSV and text into a sidecar note plus a run note. |
+| #1006, #1512 | `import document` extracts CSV, text and PDF into a sidecar note plus a run note. |
 | #1422 | `wiki status|validate|rebuild` projects `index.md`/`log.md` navigation pages. |
 | #1550 | `okf export|check` writes and validates an OKF v0.2 bundle. |
 | #1254 | `prune` removes index entries the ignore rules now exclude. |
@@ -139,11 +139,73 @@ by construction rather than by implementing the fix:
 
 Each of these is a deliberate difference, not a gap:
 
-- **PDF/Office extraction is opportunistic.** The reference requires `pdf-inspector` and
-  Microsoft's `markitdown`. This port tries `pdftotext`/`pdf-inspector` for PDFs and
-  `markitdown`/`pandoc`/`textutil` for Office files; when no converter is installed it writes
-  the same explicit "not extracted" sidecar naming the missing tool. An empty sidecar would
-  read as "this document has no text", which is a lie a model would act on.
+- **PDF extraction is bundled; Office extraction is opportunistic.** The reference drives
+  Firecrawl's native `pdf-inspector` in a bounded subprocess. This port spawns its own
+  hidden `__pdf-worker` child with the same source, page and output limits, a 30 s
+  parent deadline, a 25 s CPU rlimit on Unix, a 512 MiB address-space rlimit on Linux,
+  and one extraction at a time; malformed output and child failures are errors, and
+  library unit tests fall back in-process when no worker binary is available. The body keeps the
+  reference's page markers (`<!-- Page N -->` and `<!-- Page N: OCR required -->`); the
+  sidecar carries the extraction summary, and the run note is the only home of the full
+  page map (`unit: unicode_code_point`). The summary records the engine, engine version,
+  extraction profile, canonical `options_hash`, classification, status, `extracted_at`,
+  `duration_ms`, page/OCR counts and layout diagnostics. The run id is a UUIDv5 over the
+  source entity id, source checksum and pipeline version plus, for PDFs, the engine,
+  version, profile and options hash, so an engine upgrade or a limit change starts a new
+  run instead of reusing an older provenance record. The map measures the extractor body;
+  the port's authored
+  `derived_from` line sits above it and is not part of a range. Office files still try
+  `markitdown`/`pandoc`/`textutil`; when none is installed the sidecar records that
+  explicitly, naming the missing tool. An empty sidecar would read as "this document has
+  no text", which is a lie a model would act on.
+- **Re-import checks the whole identity, and refuses to clobber edits.** A run is a no-op
+  only when the source checksum, pipeline version and PDF extractor identity all still
+  match. A pristine raw projection is refreshed automatically when they change. The run
+  note fingerprints the sidecar bytes (`output.raw.checksum`); a sidecar edited or
+  enriched after its run note was written is refused, matching the reference. This port
+  keeps `--replace` as an explicit escape hatch. The source is read once, extracted from
+  that snapshot, and re-read before anything is written, so a source replaced during
+  extraction is rejected rather than recorded under stale provenance.
+- **Enrichment is an explicit bounded pass.** `import document` never invokes a model.
+  `import document-enrich` accepts at most 5 MiB of agent JSON, rejects unknown fields,
+  validates page locators against the extraction's page count, and refuses to author
+  trusted provenance. It rewrites only a raw sidecar whose run-note checksum still
+  matches, then records `ready`/`needs_review` and an `agent_enriched` revision. Page
+  citations become `sources` plus footnotes, and the frontmatter `derived_from` edge
+  survives semantic parsing.
+- **PDF process isolation matches the reference's shape.** The hidden `__pdf-worker`
+  child applies a 25 s CPU rlimit on Unix and a 512 MiB address-space rlimit on Linux;
+  macOS keeps the reference's no-op. The parent enforces the 30 s deadline, caps stdout
+  and stderr, and holds one extraction at a time. The source (10 MiB), page (100) and
+  output (5 MiB) limits are enforced in both paths, and changing any of them changes the
+  options hash and therefore the run identity. One deliberate difference remains: the
+  options hash covers those three enforced bounds rather than the reference's full
+  worker-limit object.
+
+The full implementation record, including the complex-layout fixture and its pinned
+degradations, is in [pdf-ingestion.md](pdf-ingestion.md).
+
+### PDF feature checklist
+
+| Feature | Status |
+|---|---|
+| Text/scanned/image/mixed classification | Aligned (`classify_pdf_mem`, then the full pass). |
+| Per-page markers and OCR-required markers | Aligned, including separator ownership and the final newline. |
+| Source/page/output bounds | Aligned: 10 MiB, 100 pages, 5 MiB. |
+| Extraction summary (`options_hash`, timestamps, duration, confidence, layout flags) | Aligned. |
+| Page map on the run note only | Aligned: Unicode code-point ranges, body length and SHA-256, OCR markers keep a range. |
+| Deterministic run identity over extraction inputs | Aligned: UUIDv5 over the reference identity inputs; the source entity id is deterministic from project + path and matches the indexed source. |
+| Unchanged re-import no-op; changed engine/options/source starts a new run | Aligned. |
+| Protect an edited or enriched sidecar | Aligned through the run note checksum; `--replace` is a port-only override. |
+| Process isolation (memory, wall clock, CPU, concurrency) | Aligned through the hidden `__pdf-worker` child; Linux applies the memory rlimit, Unix the CPU rlimit, the parent the deadline/output caps, and a process lock the concurrency. |
+| Options hash scope | Difference: hashes the three enforced limits; the reference hashes its full worker-limit object. |
+| Source PDF as an indexed file entity and `derived_from` graph edge | Aligned: non-Markdown files are indexed as `note_type: file` entities; `derived_from` resolves to the source. |
+| Source identity object (`source.file_path`, media type, entity id, size) | Aligned: the object carries kind, media type, deterministic entity id, path, checksum, size and storage ETag, and the source entity row exists. |
+| Sidecar/run-note envelope (`schema_version`, `started_at`, entity id, raw revision kind, storage version) | Aligned shape: schema version, source object, run state, document id, raw revision kind and storage version are present; citation sources are emitted by `document-enrich`. |
+| Provenance relation origin | Partial: the port writes an authored `derived_from` field/line; the reference projects the relation from `source.entity_external_id`. |
+| Page citations (`locator`, `sources`, footnotes) | Aligned surface: `import document-enrich` validates bounded agent output and emits `locator` / `sources` / footnotes; the import itself does not invoke a model. |
+| PDF metadata (title/author/subject/keywords) | Not persisted by the reference summary either; the note title is the source file name. |
+| OCR execution | Both mark pages that need OCR; neither performs OCR in the import path. |
 - **bm25 absolute scores differ from the 0.23.2 capture.** Adding the `cjk_grams` column
   changes FTS5's length normalization. Ranking, membership and `matched_chunk` are still
   pinned exactly; the score assertions now check the invariant that survives a rescale
@@ -192,10 +254,11 @@ The write path stayed text-only because the embedder is an optional ONNX depende
 attached the provider to the write and watch paths and now embeds the accepted entity after
 its text rows commit. A pass with no attached runtime remains text-only by design.
 
-Further confirmed gaps — non-Markdown indexing, ignore-rule application, frontmatter merge on
-overwrite, permalink collisions, filtered vector recall, valid-time in semantic search, prompt /
-resource coverage, POSIX verbs, directory operations and others — are catalogued with evidence
-and a suggested repair order in [parity-audit-2026-11-29.md](parity-audit-2026-11-29.md).
+Further confirmed gaps — ignore-rule application, frontmatter merge on overwrite, permalink
+collisions, filtered vector recall, valid-time in semantic search, prompt / resource coverage,
+POSIX verbs, directory operations and others — are catalogued with evidence and a suggested
+repair order in [parity-audit-2026-11-29.md](parity-audit-2026-11-29.md). Non-Markdown
+indexing (H1) is now implemented.
 
 ## 4. Test coverage
 

@@ -19,10 +19,10 @@ async fn read_until_data(reader: &mut BufReader<TcpStream>, needle: &str) -> Str
             let read = reader.read_line(&mut line).await.expect("read sse");
             assert!(read > 0, "SSE stream ended");
             let line = line.trim_end();
-            if let Some(data) = line.strip_prefix("data: ") {
-                if data.contains(needle) {
-                    return data.to_owned();
-                }
+            if let Some(data) = line.strip_prefix("data: ")
+                && data.contains(needle)
+            {
+                return data.to_owned();
             }
         }
     })
