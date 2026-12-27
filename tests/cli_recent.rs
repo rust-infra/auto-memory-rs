@@ -6,15 +6,33 @@
 
 mod common;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::SystemTime;
 
-use common::{Scratch, copy_dir, fixtures_vault};
+use common::{Scratch, collect_files, copy_dir, fixtures_vault};
+
+/// Stamp the copied fixtures with a fresh mtime so the recency assertions do not
+/// depend on the wall clock.
+///
+/// `fs::copy` preserves the source mtimes on macOS, and the fixtures were captured
+/// months ago; a fixed window would eventually expire them.
+fn stamp_recent(vault: &Path) {
+    let now = SystemTime::now();
+    let mut files = Vec::new();
+    collect_files(vault, &mut files);
+    for file in files {
+        if let Ok(handle) = std::fs::OpenOptions::new().write(true).open(&file) {
+            let _ = handle.set_modified(now);
+        }
+    }
+}
 
 fn setup(tag: &str) -> (Scratch, PathBuf) {
     let scratch = Scratch::new(tag);
     let vault = scratch.join("vault");
     copy_dir(&fixtures_vault(), &vault);
+    stamp_recent(&vault);
     let index = scratch.join("memory.db");
     let output = command(&scratch)
         .args(["project", "add", "oracle"])
@@ -58,8 +76,6 @@ fn run(scratch: &Scratch, index: &PathBuf, args: &[&str]) -> Output {
 #[test]
 fn recent_prints_the_activity_briefing() {
     let (scratch, index) = setup("cli-recent-text");
-    // The fixture corpus keeps its capture-time mtimes (Sep 2026), so a window
-    // that covers them is what exercises the list; the 7d default is unchanged.
     let output = run(&scratch, &index, &["recent", "--timeframe", "90d"]);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);

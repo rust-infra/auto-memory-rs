@@ -13,6 +13,7 @@ pub mod manual;
 pub mod note;
 pub mod okf;
 pub mod posix;
+pub mod posix_ref;
 pub mod schema;
 pub mod schema_text;
 pub mod schema_tools;
@@ -37,6 +38,11 @@ pub use posix::{
     CatOptions, CatResult, FindHit, GrepMatch, ListEntry, MetadataPredicate, MountPoint,
     PredicateOp, ResolvedPath, cat, find, grep, ls, mounts, render_cat, render_find, render_grep,
     resolve_path, tail,
+};
+pub use posix_ref::{
+    LiteralLineScan, MatchWindow, parse_metadata_fields, parse_metadata_predicates,
+    project_metadata_fields, qualify_listing_paths, qualify_search_paths, requalified_path,
+    scan_literal_lines,
 };
 pub use schema::{SchemaService, entity_frontmatter};
 pub use schema_text::{

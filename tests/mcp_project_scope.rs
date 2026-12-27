@@ -350,8 +350,99 @@ fn an_unconstrained_session_lists_creates_and_deletes_projects() {
     assert_eq!(created["created"], true, "{created}");
     assert!(gamma.is_dir(), "the project directory must exist");
     let deleted = common::text_payload(frame_of(&output.frames, 4));
-    assert!(deleted.contains("Project Removed"), "{deleted}");
+    assert!(deleted.contains("removed successfully"), "{deleted}");
+    assert!(deleted.contains("Note files remain on disk"), "{deleted}");
     assert!(gamma.is_dir(), "delete_project leaves note files on disk");
+}
+
+#[test]
+fn create_memory_project_can_set_the_default_project() {
+    let (dir, alpha, beta) = two_projects("projects-set-default");
+    let index = register(&dir, &alpha, &beta);
+    let gamma = dir.join("gamma-vault");
+    let home = dir.join("home");
+    let requests = vec![
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+               "params": {"protocolVersion": "2024-11-05", "capabilities": {}}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+               "params": {"name": "create_memory_project",
+                          "arguments": {"project_name": "gamma",
+                                        "project_path": gamma.to_string_lossy(),
+                                        "set_default": true,
+                                        "output_format": "json"}}}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+               "params": {"name": "list_memory_projects",
+                          "arguments": {"output_format": "json"}}}),
+    ];
+    let output = Session::unconstrained(&alpha, &index)
+        .with_home(&home)
+        .run(&requests);
+    let created = payload(frame_of(&output.frames, 2));
+    assert_eq!(created["is_default"], true, "{created}");
+    let config_path = home.join(".config/auto-memory/config.json");
+    let config: Value = serde_json::from_str(
+        &std::fs::read_to_string(&config_path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", config_path.display())),
+    )
+    .expect("config json");
+    assert_eq!(config["default_project"], "gamma", "{config}");
+
+    let listed = payload(frame_of(&output.frames, 3));
+    assert_eq!(listed["default_project"], "gamma", "{listed}");
+    let projects = listed["projects"].as_array().expect("projects");
+    let gamma_row = projects
+        .iter()
+        .find(|project| project["name"] == "gamma")
+        .expect("gamma listed");
+    assert_eq!(gamma_row["is_default"], true, "{gamma_row}");
+    let alpha_row = projects
+        .iter()
+        .find(|project| project["name"] == "oracle")
+        .expect("oracle listed");
+    assert_eq!(alpha_row["is_default"], false, "{alpha_row}");
+}
+
+#[test]
+fn delete_project_can_remove_the_note_files() {
+    let (dir, alpha, beta) = two_projects("projects-delete-notes");
+    let index = register(&dir, &alpha, &beta);
+    let gamma = dir.join("gamma-vault");
+    let requests = vec![
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+               "params": {"protocolVersion": "2024-11-05", "capabilities": {}}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+               "params": {"name": "create_memory_project",
+                          "arguments": {"project_name": "gamma",
+                                        "project_path": gamma.to_string_lossy()}}}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+               "params": {"name": "delete_project",
+                          "arguments": {"project_name": "gamma",
+                                        "delete_notes": true}}}),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+               "params": {"name": "list_memory_projects",
+                          "arguments": {"output_format": "json"}}}),
+    ];
+    let output = Session::unconstrained(&alpha, &index).run(&requests);
+    let deleted = common::text_payload(frame_of(&output.frames, 3));
+    assert!(deleted.contains("removed successfully"), "{deleted}");
+    assert!(
+        deleted.contains("Note files on disk were deleted along with the project"),
+        "{deleted}"
+    );
+    assert!(
+        !gamma.exists(),
+        "delete_notes removes the project directory: {}",
+        gamma.display()
+    );
+    let listed = payload(frame_of(&output.frames, 4));
+    assert!(
+        !listed["projects"]
+            .as_array()
+            .expect("projects")
+            .iter()
+            .any(|project| project["name"] == "gamma"),
+        "the project is unregistered: {listed}"
+    );
 }
 
 #[test]
@@ -419,13 +510,18 @@ fn mcp_cat_resolves_a_mount_qualified_path() {
                "params": {"protocolVersion": "2024-11-05", "capabilities": {}}}),
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
                "params": {"name": "cat",
-                          "arguments": {"path": "/beta/note.md"}}}),
+                          "arguments": {"identifier": "/beta/note.md"}}}),
     ];
     let output = Session::unconstrained(&alpha, &index).run(&requests);
     let text = common::text_payload(frame_of(&output.frames, 2));
     assert!(
         text.contains("Beta Note"),
         "cat must read the beta mount: {text}"
+    );
+    let payload: Value = serde_json::from_str(&text).expect("cat JSON");
+    assert_eq!(
+        payload["file_path"], "beta/note.md",
+        "a routed read re-qualifies file_path: {payload}"
     );
 }
 
@@ -438,7 +534,7 @@ fn mcp_grep_and_find_honor_a_project_mount() {
                "params": {"protocolVersion": "2024-11-05", "capabilities": {}}}),
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
                "params": {"name": "grep",
-                          "arguments": {"pattern": "shared", "path": "/beta"}}}),
+                          "arguments": {"pattern": "shared", "project": "beta"}}}),
         json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                "params": {"name": "find",
                           "arguments": {"path": "/beta", "name": "*.md"}}}),

@@ -788,6 +788,9 @@ pub(crate) struct CreateMemoryProjectParams {
     /// The path the refusal echoes.
     #[serde(deserialize_with = "lax")]
     pub(crate) project_path: Option<String>,
+    /// Whether the new project becomes the user's default project.
+    #[serde(deserialize_with = "lax")]
+    pub(crate) set_default: Option<bool>,
     #[serde(deserialize_with = "lax")]
     pub(crate) output_format: Option<String>,
 }
@@ -805,75 +808,55 @@ pub(crate) struct DeleteProjectParams {
     /// Required: the project name the refusal echoes.
     #[serde(deserialize_with = "lax")]
     pub(crate) project_name: Option<String>,
+    /// Delete the project's note files on disk as well as unregistering it.
+    #[serde(deserialize_with = "lax")]
+    pub(crate) delete_notes: Option<bool>,
 }
 
-/// `cat` — read a note by path, section, or line range (upstream 0.24.0 #1398).
+/// `cat` — read a note by identifier, section, line range, or token budget.
+/// Mirrors basic-memory 0.24.1 `mcp.tools.posix_tools.cat`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct CatParams {
-    /// Required: the note's path inside its project.
-    #[serde(deserialize_with = "lax")]
-    pub(crate) path: Option<String>,
-    /// Reference spelling of `path`.
+    /// Required: title, permalink, memory:// URL, or '<project>/path'.
     #[serde(deserialize_with = "lax")]
     pub(crate) identifier: Option<String>,
-    /// Read only this heading's section.
-    #[serde(deserialize_with = "lax")]
-    pub(crate) section: Option<String>,
-    /// First line to return, 1-based.
     #[serde(deserialize_with = "lax")]
     pub(crate) start_line: Option<u64>,
-    /// Last line to return, inclusive.
     #[serde(deserialize_with = "lax")]
     pub(crate) end_line: Option<u64>,
-    /// Stop after roughly this many characters.
     #[serde(deserialize_with = "lax")]
-    pub(crate) max_chars: Option<u64>,
-    /// Reference token budget (mapped to characters at four per token).
+    pub(crate) section: Option<String>,
     #[serde(deserialize_with = "lax")]
     pub(crate) max_tokens: Option<u64>,
-    /// Include the note's frontmatter block (reference default: true).
+    /// Reference default: true.
     #[serde(deserialize_with = "lax")]
     pub(crate) include_frontmatter: Option<bool>,
 }
 
-impl CatParams {
-    /// The note path, accepting the reference's `identifier` spelling.
-    pub(crate) fn path(&self) -> Option<&str> {
-        self.path.as_deref().or(self.identifier.as_deref())
-    }
-}
-
-/// `grep` — find matching lines across notes.
+/// `grep` — search note content.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct GrepParams {
-    /// Required: the text to find.
+    /// Required: text to search for.
     #[serde(deserialize_with = "lax")]
     pub(crate) pattern: Option<String>,
-    /// Restrict the search to this path.
-    #[serde(deserialize_with = "lax")]
-    pub(crate) path: Option<String>,
-    /// Widen each match into a window of this many lines.
-    #[serde(deserialize_with = "lax")]
-    pub(crate) context_lines: Option<u64>,
-    /// Bound the number of returned lines.
-    #[serde(deserialize_with = "lax")]
-    pub(crate) max_matches: Option<u64>,
-    /// Rank by meaning instead of matching literally (upstream 0.24.0 #1685).
     #[serde(deserialize_with = "lax")]
     pub(crate) semantic: Option<bool>,
     #[serde(deserialize_with = "lax")]
     pub(crate) page: Option<u64>,
     #[serde(deserialize_with = "lax")]
     pub(crate) page_size: Option<u64>,
+    #[serde(deserialize_with = "lax")]
+    pub(crate) context_lines: Option<u64>,
+    #[serde(deserialize_with = "lax")]
+    pub(crate) max_matches: Option<u64>,
 }
 
-/// `ls` — list a directory, with projects as mount points.
+/// `ls` — list one directory level; `/` lists projects as mount points.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct LsParams {
-    /// Directory to list; `/` lists the project mount points.
     #[serde(deserialize_with = "lax")]
     pub(crate) path: Option<String>,
     #[serde(deserialize_with = "lax")]
@@ -882,60 +865,34 @@ pub(crate) struct LsParams {
     pub(crate) page_size: Option<u64>,
 }
 
-impl LsParams {
-    pub(crate) fn page(&self) -> usize {
-        self.page.unwrap_or(1).max(1) as usize
-    }
-
-    pub(crate) fn page_size(&self) -> usize {
-        self.page_size.unwrap_or(10).max(1) as usize
-    }
-}
-
-/// `find` — find notes by metadata predicates.
+/// `find` — recursive listing or metadata search.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct FindParams {
-    /// Restrict the search to this path.
     #[serde(deserialize_with = "lax")]
     pub(crate) path: Option<String>,
-    /// Predicates such as `status=active` or `confidence>0.6` (reference `meta`).
-    #[serde(deserialize_with = "lax_strings")]
-    pub(crate) predicate: Option<Vec<String>>,
-    /// Reference spelling of `predicate`.
-    #[serde(deserialize_with = "lax_strings")]
-    pub(crate) meta: Option<Vec<String>>,
-    /// File-name glob, e.g. `*.md`.
     #[serde(deserialize_with = "lax")]
     pub(crate) name: Option<String>,
-    /// Maximum directory depth below `path`.
     #[serde(deserialize_with = "lax")]
     pub(crate) depth: Option<u64>,
-    /// Frontmatter fields to project into the output.
-    #[serde(deserialize_with = "lax_strings")]
-    pub(crate) fields: Option<Vec<String>>,
     #[serde(deserialize_with = "lax")]
     pub(crate) page: Option<u64>,
     #[serde(deserialize_with = "lax")]
     pub(crate) page_size: Option<u64>,
+    #[serde(deserialize_with = "lax_strings")]
+    pub(crate) meta: Option<Vec<String>>,
+    #[serde(deserialize_with = "lax_strings")]
+    pub(crate) fields: Option<Vec<String>>,
 }
 
-/// `tail` — the most recently changed notes.
+/// `tail` — most recently changed notes.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct TailParams {
-    /// Time window, e.g. `7d` or `yesterday` (reference default `7d`).
     #[serde(deserialize_with = "lax")]
     pub(crate) timeframe: Option<String>,
-    /// Maximum rows (reference `lines`, 1-100).
     #[serde(deserialize_with = "lax")]
     pub(crate) lines: Option<u64>,
-    /// Older spelling of `lines`.
-    #[serde(deserialize_with = "lax")]
-    pub(crate) count: Option<u64>,
-    /// Accepted for compatibility; a recent-notes listing has no path scope.
-    #[serde(deserialize_with = "lax")]
-    pub(crate) path: Option<String>,
 }
 
 impl TailParams {
@@ -944,26 +901,18 @@ impl TailParams {
     }
 
     pub(crate) fn lines(&self) -> u64 {
-        self.lines.or(self.count).unwrap_or(10)
+        self.lines.unwrap_or(10)
     }
 }
 
-/// `man` — the packaged manual.
+/// `man` — look up a manual page, search the manual, or render the index.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct ManParams {
-    /// Page name, such as `search-notes` or `3/search-notes`.
-    #[serde(deserialize_with = "lax")]
-    pub(crate) topic: Option<String>,
-    /// Reference spelling of `topic`.
     #[serde(deserialize_with = "lax")]
     pub(crate) page: Option<String>,
-    /// Search the manual (apropos) instead of naming one page.
     #[serde(deserialize_with = "lax")]
     pub(crate) query: Option<String>,
-    /// List the available pages instead of printing one.
-    #[serde(deserialize_with = "lax")]
-    pub(crate) list: Option<bool>,
 }
 
 #[cfg(test)]
