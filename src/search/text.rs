@@ -46,6 +46,10 @@ pub struct TextSearchOptions {
     /// The legacy `key -> value` map is accepted too: every entry becomes an exact
     /// match, which is what the pre-0.24 surface meant.
     pub metadata_filters: Vec<crate::search::filters::FieldFilter>,
+    /// Restrict to a file-path subtree (`find(meta=..., path=...)`).
+    pub file_path_prefix: Option<String>,
+    /// Whether a zero-result query retries a relaxed form (reference `search_text`).
+    pub relaxed_fallback: bool,
     /// Only rows updated after this timestamp.
     pub after_date: Option<String>,
     /// Only observations whose valid-time range covers this instant (upstream 0.24.0
@@ -74,6 +78,8 @@ impl Default for TextSearchOptions {
             tags: Vec::new(),
             status: None,
             metadata_filters: Vec::new(),
+            file_path_prefix: None,
+            relaxed_fallback: true,
             after_date: None,
             valid_at: None,
             valid_overlaps: None,
@@ -82,6 +88,24 @@ impl Default for TextSearchOptions {
             page_size: 10,
         }
     }
+}
+
+/// Normalize a `file_path_prefix` the way the reference search validator does:
+/// root spellings (`""`, `/`, `.`, `./`) mean no scope; the rest is a slash-trimmed path.
+pub fn normalize_file_path_prefix(prefix: Option<&str>) -> Option<String> {
+    let trimmed = prefix?.trim().replace('\\', "/");
+    let mut value = trimmed.as_str();
+    loop {
+        if let Some(rest) = value.strip_prefix("./") {
+            value = rest;
+        } else if let Some(rest) = value.strip_prefix('/') {
+            value = rest;
+        } else {
+            break;
+        }
+    }
+    let value = value.trim_end_matches('/');
+    (!value.is_empty() && value != ".").then(|| value.to_owned())
 }
 
 /// The implicit `entity_types` default for a query.
@@ -166,6 +190,7 @@ pub fn search_text(
         script_query,
     )?;
     if result.total == 0
+        && options.relaxed_fallback
         && let Some(input) = options.query.as_deref()
         && let Some(relaxed) = relaxed_query(input)
     {
@@ -701,6 +726,18 @@ fn build_filters_with_column(
         ));
         params.push(Value::Integer(project_id));
         params.extend(compiled.params);
+    }
+
+    if let Some(prefix) = normalize_file_path_prefix(options.file_path_prefix.as_deref()) {
+        let escaped = prefix
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        clauses.push(
+            "(search_index.file_path = ? OR search_index.file_path LIKE ? ESCAPE '\\')".to_owned(),
+        );
+        params.push(Value::Text(prefix));
+        params.push(Value::Text(format!("{escaped}/%")));
     }
 
     if let Some(title) = &options.title

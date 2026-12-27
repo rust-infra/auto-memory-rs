@@ -236,6 +236,8 @@ pub struct VectorSearchOptions {
     pub status: Option<String>,
     /// Additional frontmatter key/value filters.
     pub metadata_filters: Vec<crate::search::filters::FieldFilter>,
+    /// Restrict to a file-path subtree.
+    pub file_path_prefix: Option<String>,
     /// Only rows updated after this timestamp.
     pub after_date: Option<String>,
     /// Valid-time filters travel with the semantic legs too: the reference intersects
@@ -266,6 +268,7 @@ impl From<&TextSearchOptions> for VectorSearchOptions {
             tags: options.tags.clone(),
             status: options.status.clone(),
             metadata_filters: options.metadata_filters.clone(),
+            file_path_prefix: options.file_path_prefix.clone(),
             after_date: options.after_date.clone(),
             valid_at: options.valid_at.clone(),
             valid_overlaps: options.valid_overlaps.clone(),
@@ -306,6 +309,7 @@ impl Default for VectorSearchOptions {
             tags: Vec::new(),
             status: None,
             metadata_filters: Vec::new(),
+            file_path_prefix: None,
             after_date: None,
             valid_at: None,
             valid_overlaps: None,
@@ -330,6 +334,7 @@ impl VectorSearchOptions {
             || !self.tags.is_empty()
             || self.status.is_some()
             || !self.metadata_filters.is_empty()
+            || self.file_path_prefix.is_some()
             || self.after_date.is_some()
             || self.valid_at.is_some()
             || self.valid_overlaps.is_some()
@@ -348,6 +353,7 @@ impl VectorSearchOptions {
             tags: self.tags.clone(),
             status: self.status.clone(),
             metadata_filters: self.metadata_filters.clone(),
+            file_path_prefix: self.file_path_prefix.clone(),
             after_date: self.after_date.clone(),
             valid_at: self.valid_at.clone(),
             valid_overlaps: self.valid_overlaps.clone(),
@@ -355,6 +361,7 @@ impl VectorSearchOptions {
             page: 1,
             page_size: VECTOR_FILTER_SCAN_LIMIT,
             query: None,
+            relaxed_fallback: false,
         }
     }
 }

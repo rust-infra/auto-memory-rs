@@ -89,7 +89,7 @@ const PAGES: &[ManualPage] = &[
     },
     ManualPage {
         name: "tail",
-        summary: "The last lines of recently updated notes",
+        summary: "Recently changed notes",
         body: TAIL,
     },
     ManualPage {
@@ -302,100 +302,105 @@ const CAT: &str = r#"# cat(3)
 
 ## SYNOPSIS
 
-    cat(path=None, identifier=None, section=None, start_line=None, end_line=None,
-        max_chars=None, max_tokens=None, include_frontmatter=True)
+    cat(identifier, start_line=None, end_line=None, section=None, max_tokens=None,
+        include_frontmatter=True)
 
 ## DESCRIPTION
 
-Prints a note's body. Pass `path` or its alias `identifier`. `section` reads one heading's
-section, `start_line`/`end_line` read a range, and `max_chars` or `max_tokens` (four
-characters per token) stops after a budget. A whole-note read includes the frontmatter
-block unless `include_frontmatter=False`.
-
-Paths are project-relative. A leading segment that names a project routes there, so
-`oracle/notes/simple.md` reaches the `oracle` project's note.
+Prints a note as the read_note JSON payload. `identifier` is a title, permalink, memory://
+URL, or `<project>/path`. `section` returns one heading's section (path form `Auth/Decisions`
+or duplicate form `Heading[1]`) and cannot combine with `start_line`/`end_line`. Line
+ranges are document-absolute, frontmatter included; section and `max_tokens` slices exclude
+frontmatter. `max_tokens` truncates at a section, paragraph, or line boundary and returns
+`truncated` and `continue_line`.
 
 ## EXAMPLES
 
     cat("notes/simple.md")
-    cat("notes/simple.md", section="Open items")
-    cat("notes/simple.md", start_line=120, end_line=180)
+    cat("notes/frontmatter.md", section="Open items")
+    cat("notes/frontmatter.md", start_line=1, end_line=10)
 "#;
 
 const GREP: &str = r#"# grep(3)
 
 ## SYNOPSIS
 
-    grep(pattern, path=None, context_lines=0, max_matches=100, semantic=False)
+    grep(pattern, semantic=False, page=1, page_size=10, context_lines=None, max_matches=10)
 
 ## DESCRIPTION
 
-Finds lines containing `pattern`, case-insensitively. `context_lines` widens each match
-into a window, and overlapping windows merge so a line is never repeated.
+Searches note content with full-text keyword matching by default and returns a search
+response. `semantic=True` ranks by meaning with hybrid retrieval. With `context_lines`
+(0-10) it returns literal case-insensitive line windows with surrounding context; that mode
+cannot combine with `semantic=True`, requires a single-line pattern, and caps `page_size`
+at 100. `max_matches` (1-100) requires `context_lines`.
 
-Matching is literal by default: a pattern in no note returns no results. Pass
-`semantic=True` to rank by meaning instead, which always returns something.
+## EXAMPLES
+
+    grep("rust")
+    grep("rust", context_lines=2, max_matches=10)
 "#;
 
 const LS: &str = r#"# ls(3)
 
 ## SYNOPSIS
 
-    ls(path="/")
+    ls(path="/", page=1, page_size=10)
 
 ## DESCRIPTION
 
-Lists a directory's immediate children, directories first. `ls("/")` lists the project
-mount points, which is how a caller discovers what it can reach.
+Lists one directory level as a JSON directory listing (`nodes`, `page`, `page_size`, `total`,
+`has_more`). `ls("/")` lists the active projects as mount points when no project is named.
 
-A path whose first segment names a project routes there, and the paths this returns can be
-passed straight back to `cat`, `grep`, or `find`.
+Paths accept `<project>/path`, and the paths this returns can be passed straight back to
+`cat`, `find`, or `ls`.
 "#;
 
 const FIND: &str = r#"# find(3)
 
 ## SYNOPSIS
 
-    find(predicate=[], fields=[], path=None)
+    find(path="/", name=None, depth=10, page=1, page_size=10, meta=None, fields=None)
 
 ## DESCRIPTION
 
-Finds notes whose frontmatter satisfies every `key<op>value` predicate. The operators are
-`=`, `!=`, `>`, `>=`, `<`, `<=`; two numeric sides compare numerically, so
-`confidence>0.6` is not a string comparison that puts `0.10` above `0.9`.
-
-`fields` projects the named frontmatter values into the output.
+Without `meta`, recursively lists files as a JSON directory listing, filtered by `name` glob
+and limited by `depth` (1-10). With `meta`, runs a metadata search and returns the search
+response. Predicates support `=`, `>`, `>=`, `<`, `<=`, `in`, `has`, and `between`; values
+are JSON-scalar inferred and may be quoted. `name` and a non-default `depth` cannot combine
+with `meta`. `fields` requires `meta` and projects the named frontmatter fields per hit.
 
 ## EXAMPLES
 
-    find(predicate=["status=active"])
-    find(predicate=["status=active", "confidence>0.6"], fields=["owner"])
+    find(name="*.md", depth=2)
+    find(meta=["status=active"])
+    find(meta=["priority between 2,5"], fields=["priority"])
 "#;
 
 const TAIL: &str = r#"# tail(3)
 
 ## SYNOPSIS
 
-    tail(path=None, count=10)
+    tail(timeframe="7d", lines=10)
 
 ## DESCRIPTION
 
-Prints the last `count` lines of the most recently updated notes, newest first, with a
-`==> path <==` header per note. A `path` narrows the set the same way `grep`'s does.
+Lists the most recently changed notes, newest first, as JSON rows with `type`, `title`,
+`permalink`, `file_path`, `created_at`, and `updated_at`. `lines` is between 1 and 100.
 "#;
 
 const MAN: &str = r#"# man(3)
 
 ## SYNOPSIS
 
-    man(topic=None, list=False)
+    man(page=None, query=None)
 
 ## DESCRIPTION
 
-Prints a manual page. `man(list=True)` is apropos: it lists every page with its summary.
-
-Page references parse the way they are written: `search-notes(3)`, `3/search-notes`,
-`search_notes`, and `man3/search-notes.md` all name the same page.
+With no arguments, renders the manual index as Markdown. `page` prints one bundled page by
+any common spelling (`search-notes(3)`, `3/search-notes`, `search_notes`) or falls back to
+a note in the `manual` project. `query` searches manpage notes in the `manual` project and
+returns a search response. `page` and `query` are mutually exclusive.
 
 Read a tool's page before first use; it documents the parameters the server actually
 accepts.

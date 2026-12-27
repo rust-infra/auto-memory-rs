@@ -350,7 +350,8 @@ fn an_unconstrained_session_lists_creates_and_deletes_projects() {
     assert_eq!(created["created"], true, "{created}");
     assert!(gamma.is_dir(), "the project directory must exist");
     let deleted = common::text_payload(frame_of(&output.frames, 4));
-    assert!(deleted.contains("Project Removed"), "{deleted}");
+    assert!(deleted.contains("removed successfully"), "{deleted}");
+    assert!(deleted.contains("Note files remain on disk"), "{deleted}");
     assert!(gamma.is_dir(), "delete_project leaves note files on disk");
 }
 
@@ -423,7 +424,11 @@ fn delete_project_can_remove_the_note_files() {
     ];
     let output = Session::unconstrained(&alpha, &index).run(&requests);
     let deleted = common::text_payload(frame_of(&output.frames, 3));
-    assert!(deleted.contains("Project Removed"), "{deleted}");
+    assert!(deleted.contains("removed successfully"), "{deleted}");
+    assert!(
+        deleted.contains("Note files on disk were deleted along with the project"),
+        "{deleted}"
+    );
     assert!(
         !gamma.exists(),
         "delete_notes removes the project directory: {}",
@@ -505,13 +510,18 @@ fn mcp_cat_resolves_a_mount_qualified_path() {
                "params": {"protocolVersion": "2024-11-05", "capabilities": {}}}),
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
                "params": {"name": "cat",
-                          "arguments": {"path": "/beta/note.md"}}}),
+                          "arguments": {"identifier": "/beta/note.md"}}}),
     ];
     let output = Session::unconstrained(&alpha, &index).run(&requests);
     let text = common::text_payload(frame_of(&output.frames, 2));
     assert!(
         text.contains("Beta Note"),
         "cat must read the beta mount: {text}"
+    );
+    let payload: Value = serde_json::from_str(&text).expect("cat JSON");
+    assert_eq!(
+        payload["file_path"], "beta/note.md",
+        "a routed read re-qualifies file_path: {payload}"
     );
 }
 
@@ -524,7 +534,7 @@ fn mcp_grep_and_find_honor_a_project_mount() {
                "params": {"protocolVersion": "2024-11-05", "capabilities": {}}}),
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
                "params": {"name": "grep",
-                          "arguments": {"pattern": "shared", "path": "/beta"}}}),
+                          "arguments": {"pattern": "shared", "project": "beta"}}}),
         json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                "params": {"name": "find",
                           "arguments": {"path": "/beta", "name": "*.md"}}}),

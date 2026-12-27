@@ -1,13 +1,8 @@
 //! The POSIX-style read tools: `cat`, `grep`, `ls`, `find`, `tail`, `man`.
 //!
-//! Upstream 0.24.0 (#1398, #1501, #610) adds a second tool surface beside the rich note
-//! tools, using a vocabulary an agent already knows. Two properties make it usable rather
-//! than merely familiar:
-//!
-//! - **projects are mount points** — `ls /` lists them, and a path whose first segment names
-//!   a project routes there, so every path the tools return can be passed straight back;
-//! - **a note is addressable by heading or line range** — the `note_section` index makes
-//!   `cat` able to read one section without loading the whole file into the answer.
+//! The behavior mirrors basic-memory 0.24.1 (`mcp/tools/posix_tools.py`): read tools
+//! return JSON payloads, project prefixes mount and round-trip, and the `cat` slice
+//! coordinates are document-absolute.
 
 mod common;
 
@@ -16,7 +11,7 @@ use std::fs;
 use common::{Scratch, Session, copy_dir, fixtures_vault, frame_of};
 use serde_json::{Value, json};
 
-/// The text payload of one tool call.
+/// The `content[0].text` of one tool call.
 fn text(frame: &Value) -> String {
     frame["result"]["content"][0]["text"]
         .as_str()
@@ -37,129 +32,188 @@ fn session(tag: &str) -> (Scratch, std::path::PathBuf, Vec<Value>) {
     (dir, vault, requests)
 }
 
-/// Run one `tools/call` and return its text.
-fn call(tag: &str, name: &str, arguments: Value) -> String {
+fn call_frame(tag: &str, name: &str, arguments: Value) -> Value {
     let (dir, vault, mut requests) = session(tag);
     requests.push(json!({
         "jsonrpc": "2.0", "id": 2, "method": "tools/call",
         "params": {"name": name, "arguments": arguments}
     }));
     let output = Session::new(&vault, dir.join("memory.db")).run(&requests);
-    let frame = frame_of(&output.frames, 2);
+    frame_of(&output.frames, 2).clone()
+}
+
+fn call(tag: &str, name: &str, arguments: Value) -> String {
+    let frame = call_frame(tag, name, arguments);
     assert!(frame.get("error").is_none(), "{name} failed: {frame}");
-    text(frame)
+    text(&frame)
+}
+
+fn call_json(tag: &str, name: &str, arguments: Value) -> Value {
+    let body = call(tag, name, arguments);
+    serde_json::from_str(&body).unwrap_or_else(|error| panic!("not JSON: {error}\n{body}"))
+}
+
+fn call_error(tag: &str, name: &str, arguments: Value) -> String {
+    let frame = call_frame(tag, name, arguments);
+    frame["error"]["message"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{name} should have failed: {frame}"))
+        .to_owned()
 }
 
 #[test]
-fn cat_prints_a_note() {
-    let body = call("posix-cat", "cat", json!({ "path": "notes/simple.md" }));
-    assert!(body.contains("# Simple Note"), "{body}");
-    assert!(body.contains("baseline fixture"), "{body}");
+fn cat_prints_a_note_as_read_note_json() {
+    let payload = call_json(
+        "posix-cat",
+        "cat",
+        json!({ "identifier": "notes/simple.md" }),
+    );
+    assert_eq!(payload["title"], "simple");
+    assert!(payload["file_path"].as_str().is_some());
+    assert!(
+        payload["content"].as_str().is_some_and(
+            |content| content.contains("# Simple Note") && content.contains("baseline fixture")
+        ),
+        "{payload}"
+    );
+    assert!(payload["frontmatter"].is_null(), "{payload}");
+    assert!(payload["checksum"].as_str().is_some(), "{payload}");
+    assert!(payload.get("start_line").is_none(), "{payload}");
 }
 
 #[test]
-fn cat_reads_one_section_by_heading() {
-    // `notes/relations.md` has one `# Relations` heading and nothing after it, so the
-    // section is the whole body — the point is that the heading addresses it.
-    let body = call(
+fn cat_reads_one_section_by_heading_with_document_coordinates() {
+    let payload = call_json(
         "posix-cat-section",
         "cat",
-        json!({ "path": "notes/relations.md", "section": "Relations" }),
+        json!({ "identifier": "notes/relations.md", "section": "Relations" }),
     );
-    assert!(body.contains("Relations"), "{body}");
-    assert!(body.contains("depends_on"), "{body}");
+    assert_eq!(payload["section"], "Relations");
+    assert!(
+        payload["content"]
+            .as_str()
+            .is_some_and(|content| content.contains("depends_on")),
+        "{payload}"
+    );
+    assert!(payload["start_line"].is_u64(), "{payload}");
+    assert!(payload["end_line"].is_u64(), "{payload}");
+    assert!(payload["total_lines"].is_u64(), "{payload}");
+    assert!(payload["frontmatter"].is_null(), "{payload}");
 }
 
 #[test]
 fn cat_refuses_a_section_that_is_not_there() {
-    let (dir, vault, mut requests) = session("posix-cat-bad-section");
-    requests.push(json!({
-        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-        "params": {"name": "cat",
-                   "arguments": {"path": "notes/relations.md", "section": "Missing"}}
-    }));
-    let output = Session::new(&vault, dir.join("memory.db")).run(&requests);
-    let error = frame_of(&output.frames, 2)["error"]["message"]
-        .as_str()
-        .expect("a missing section must fail the call");
-    assert!(error.contains("section 'Missing' not found"), "{error}");
-    // The error names the sections that do exist, so the caller can correct itself.
+    let error = call_error(
+        "posix-cat-bad-section",
+        "cat",
+        json!({ "identifier": "notes/relations.md", "section": "Missing" }),
+    );
+    assert!(error.contains("Section 'Missing' not found"), "{error}");
     assert!(error.contains("Relations"), "{error}");
 }
 
 #[test]
 fn cat_reads_a_line_range() {
-    let body = call(
+    let payload = call_json(
         "posix-cat-lines",
         "cat",
-        json!({ "path": "notes/simple.md", "start_line": 1, "end_line": 2 }),
+        json!({ "identifier": "notes/simple.md", "start_line": 1, "end_line": 2 }),
     );
-    assert!(body.contains("lines 1-2 of"), "{body}");
-    // A range read is numbered, so the caller can cite what it read.
-    assert!(body.contains("   1 | # Simple Note"), "{body}");
+    assert_eq!(payload["start_line"], 1);
+    assert_eq!(payload["end_line"], 2);
+    assert!(
+        payload["total_lines"]
+            .as_u64()
+            .is_some_and(|total| total > 2)
+    );
+    assert_eq!(payload["content"], "# Simple Note\n");
 }
 
 #[test]
 fn cat_refuses_a_missing_note() {
-    let (dir, vault, mut requests) = session("posix-cat-missing");
-    requests.push(json!({
-        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-        "params": {"name": "cat", "arguments": {"path": "notes/nope.md"}}
-    }));
-    let output = Session::new(&vault, dir.join("memory.db")).run(&requests);
-    let error = frame_of(&output.frames, 2)["error"]["message"]
-        .as_str()
-        .expect("a missing note must fail the call");
-    assert!(error.contains("no such note"), "{error}");
+    let error = call_error(
+        "posix-cat-missing",
+        "cat",
+        json!({ "identifier": "notes/nope.md" }),
+    );
+    assert!(error.contains("note not found"), "{error}");
 }
 
 #[test]
 fn cat_refuses_a_path_that_climbs_out_of_the_project() {
-    let (dir, vault, mut requests) = session("posix-cat-escape");
-    requests.push(json!({
-        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-        "params": {"name": "cat", "arguments": {"path": "../../etc/passwd"}}
-    }));
-    let output = Session::new(&vault, dir.join("memory.db")).run(&requests);
-    let error = frame_of(&output.frames, 2)["error"]["message"]
-        .as_str()
-        .expect("an escaping path must fail the call");
-    assert!(error.contains("must stay within a project"), "{error}");
+    let error = call_error(
+        "posix-cat-escape",
+        "cat",
+        json!({ "identifier": "../../etc/passwd" }),
+    );
+    assert!(error.contains("note not found"), "{error}");
 }
 
 #[test]
-fn cat_accepts_the_reference_identifier_and_budget_arguments() {
-    let (dir, vault, mut requests) = session("posix-cat-reference");
-    requests.push(json!({
-        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-        "params": {"name": "cat", "arguments": {
+fn cat_truncates_max_tokens_at_a_boundary_and_returns_continue_line() {
+    let payload = call_json(
+        "posix-cat-budget",
+        "cat",
+        json!({
             "identifier": "notes/frontmatter.md",
             "max_tokens": 4,
             "include_frontmatter": false
-        }}
-    }));
-    let output = Session::new(&vault, dir.join("memory.db")).run(&requests);
-    let frame = frame_of(&output.frames, 2);
-    assert!(frame.get("error").is_none(), "cat failed: {frame}");
-    let body = text(frame);
-    assert!(
-        !body.contains("title:"),
-        "frontmatter was not stripped: {body}"
+        }),
     );
-    // Four tokens is a 16-character body budget; the note is longer than that.
-    assert!(body.contains("truncated"), "{body}");
-    assert!(body.trim_start().starts_with("# Frontmatter D"), "{body}");
+    assert_eq!(payload["truncated"], true, "{payload}");
+    assert!(payload["continue_line"].is_u64(), "{payload}");
+    assert!(payload["frontmatter"].is_null(), "{payload}");
+    let content = payload["content"].as_str().expect("content");
+    assert!(!content.contains("title:"), "{content}");
+    assert!(content.contains("truncated at max_tokens=4"), "{content}");
+    assert_eq!(payload["start_line"], 11, "{payload}");
 }
 
 #[test]
 fn cat_includes_frontmatter_by_default() {
-    let body = call(
+    let payload = call_json(
         "posix-cat-frontmatter",
         "cat",
         json!({ "identifier": "notes/frontmatter.md" }),
     );
-    assert!(body.starts_with("---"), "{body}");
-    assert!(body.contains("title: Frontmatter Demo"), "{body}");
+    let content = payload["content"].as_str().expect("content");
+    assert!(content.starts_with("---"), "{content}");
+    assert_eq!(payload["frontmatter"]["title"], "Frontmatter Demo");
+}
+
+#[test]
+fn cat_refuses_conflicting_slice_arguments() {
+    let error = call_error(
+        "posix-cat-conflict",
+        "cat",
+        json!({
+            "identifier": "notes/simple.md",
+            "section": "A",
+            "start_line": 1
+        }),
+    );
+    assert!(
+        error.contains("'section' cannot be combined with start_line/end_line"),
+        "{error}"
+    );
+    let error = call_error(
+        "posix-cat-bad-budget",
+        "cat",
+        json!({ "identifier": "notes/simple.md", "max_tokens": 0 }),
+    );
+    assert!(error.contains("max_tokens must be >= 1"), "{error}");
+}
+
+#[test]
+fn cat_resolves_a_title_and_a_memory_url() {
+    let by_title = call_json("posix-cat-title", "cat", json!({ "identifier": "simple" }));
+    assert_eq!(by_title["title"], "simple");
+    let by_url = call_json(
+        "posix-cat-url",
+        "cat",
+        json!({ "identifier": "memory://notes/simple.md" }),
+    );
+    assert_eq!(by_url["title"], "simple");
 }
 
 #[test]
@@ -176,27 +230,24 @@ fn posix_tool_schemas_advertise_every_accepted_argument() {
         (
             "cat",
             &[
-                "path",
                 "identifier",
-                "section",
                 "start_line",
                 "end_line",
-                "max_chars",
+                "section",
                 "max_tokens",
                 "include_frontmatter",
             ],
-            &[],
+            &["identifier"],
         ),
         (
             "grep",
             &[
                 "pattern",
-                "path",
-                "context_lines",
-                "max_matches",
                 "semantic",
                 "page",
                 "page_size",
+                "context_lines",
+                "max_matches",
             ],
             &["pattern"],
         ),
@@ -205,18 +256,17 @@ fn posix_tool_schemas_advertise_every_accepted_argument() {
             "find",
             &[
                 "path",
-                "predicate",
-                "meta",
                 "name",
                 "depth",
-                "fields",
                 "page",
                 "page_size",
+                "meta",
+                "fields",
             ],
             &[],
         ),
-        ("tail", &["timeframe", "lines", "path", "count"], &[]),
-        ("man", &["topic", "page", "query", "list"], &[]),
+        ("tail", &["timeframe", "lines"], &[]),
+        ("man", &["page", "query"], &[]),
     ];
     for (name, properties, required) in expected {
         let tool = tools
@@ -233,7 +283,7 @@ fn posix_tool_schemas_advertise_every_accepted_argument() {
             properties.iter().copied().collect();
         assert_eq!(
             actual, expected_properties,
-            "{name} schema properties drifted from the arguments it accepts"
+            "{name} schema properties drifted"
         );
         let actual_required: std::collections::BTreeSet<&str> = tool["inputSchema"]["required"]
             .as_array()
@@ -245,147 +295,293 @@ fn posix_tool_schemas_advertise_every_accepted_argument() {
             required.iter().copied().collect();
         assert_eq!(
             actual_required, expected_required,
-            "{name} schema required list drifted"
+            "{name} required drifted"
         );
     }
 }
 
 #[test]
-fn grep_finds_matching_lines_with_numbers() {
-    let out = call("posix-grep", "grep", json!({ "pattern": "rust" }));
-    assert!(!out.is_empty(), "the fixture mentions rust");
-    // `path:line: text` is the shape a shell user expects.
+fn grep_returns_a_search_response() {
+    let payload = call_json("posix-grep", "grep", json!({ "pattern": "rust" }));
+    let results = payload["results"].as_array().expect("results");
+    assert!(!results.is_empty(), "{payload}");
+    assert!(payload["total"].as_u64().is_some(), "{payload}");
+    assert!(payload["current_page"].is_u64(), "{payload}");
     assert!(
-        out.lines()
-            .any(|line| line.contains(":") && line.contains("rust")),
-        "{out}"
+        results.iter().any(|row| row["file_path"]
+            .as_str()
+            .is_some_and(|path| path.contains("simple.md"))),
+        "{payload}"
     );
 }
 
 #[test]
-fn grep_is_case_insensitive() {
-    let lower = call("posix-grep-lower", "grep", json!({ "pattern": "rust" }));
-    let upper = call("posix-grep-upper", "grep", json!({ "pattern": "RUST" }));
-    assert_eq!(lower, upper);
+fn grep_upper_case_query_still_matches() {
+    let payload = call_json("posix-grep-upper", "grep", json!({ "pattern": "RUST" }));
+    assert!(
+        payload["results"]
+            .as_array()
+            .is_some_and(|results| !results.is_empty()),
+        "{payload}"
+    );
 }
 
 #[test]
-fn grep_with_no_match_returns_no_results() {
-    // Upstream 0.24.0 (#1685): grep matches keywords by default, so a pattern found in no
-    // note returns nothing rather than a nearest-neighbour list.
-    let out = call(
+fn grep_with_no_match_returns_an_empty_search_page() {
+    let payload = call_json(
         "posix-grep-miss",
         "grep",
         json!({ "pattern": "zzzz-not-in-any-note" }),
     );
-    assert!(out.contains("No matches"), "{out}");
+    assert_eq!(payload["results"], json!([]));
+    assert_eq!(payload["total"], 0);
 }
 
 #[test]
-fn grep_scopes_to_a_directory() {
-    let out = call(
-        "posix-grep-scope",
-        "grep",
-        json!({ "pattern": "rust", "path": "notes" }),
-    );
-    for line in out.lines() {
-        assert!(
-            line.starts_with("notes/"),
-            "every hit must be under notes/: {line}"
-        );
-    }
-}
-
-#[test]
-fn grep_context_lines_do_not_repeat_a_line() {
-    let out = call(
+fn grep_context_lines_returns_literal_windows() {
+    let payload = call_json(
         "posix-grep-context",
         "grep",
         json!({ "pattern": "rust", "context_lines": 3 }),
     );
-    let mut seen: Vec<String> = Vec::new();
-    for line in out.lines() {
-        assert!(
-            !seen.contains(&line.to_owned()),
-            "a line repeated: {line}\n{out}"
-        );
-        seen.push(line.to_owned());
-    }
+    assert_eq!(payload["pagination_scope"], "search_candidates");
+    let results = payload["results"].as_array().expect("results");
+    assert!(!results.is_empty(), "{payload}");
+    let row = &results[0];
+    assert!(row["external_id"].is_string(), "{row}");
+    assert!(row["total_lines"].is_u64(), "{row}");
+    assert!(
+        row["match_count"].as_u64().is_some_and(|count| count > 0),
+        "{row}"
+    );
+    assert!(
+        row["windows"]
+            .as_array()
+            .is_some_and(|windows| !windows.is_empty()),
+        "{row}"
+    );
+}
+
+#[test]
+fn grep_validates_its_arguments() {
+    let error = call_error("posix-grep-empty", "grep", json!({ "pattern": " " }));
+    assert!(error.contains("pattern must not be empty"), "{error}");
+    let error = call_error(
+        "posix-grep-mtc",
+        "grep",
+        json!({ "pattern": "rust", "max_matches": 20 }),
+    );
+    assert!(
+        error.contains("max_matches requires context_lines"),
+        "{error}"
+    );
+    let error = call_error(
+        "posix-grep-semantic-mix",
+        "grep",
+        json!({ "pattern": "rust", "semantic": true, "context_lines": 1 }),
+    );
+    assert!(
+        error.contains("context_lines cannot be combined with semantic=True"),
+        "{error}"
+    );
+}
+
+#[test]
+fn grep_paginates() {
+    let first = call_json(
+        "posix-grep-page",
+        "grep",
+        json!({ "pattern": "e", "page": 1, "page_size": 1 }),
+    );
+    assert_eq!(
+        first["results"].as_array().map(Vec::len),
+        Some(1),
+        "{first}"
+    );
+    assert_eq!(first["page_size"], 1, "{first}");
 }
 
 #[test]
 fn ls_of_the_root_lists_project_mounts() {
-    let out = call("posix-ls-root", "ls", json!({ "path": "/" }));
-    assert!(out.contains("oracle"), "{out}");
-}
-
-#[test]
-fn ls_of_a_directory_lists_its_children() {
-    let out = call("posix-ls-dir", "ls", json!({ "path": "notes" }));
-    let lines: Vec<&str> = out.lines().collect();
-    assert!(lines.contains(&"simple.md"), "{out}");
-    // A directory child is marked with a trailing slash.
-    assert!(lines.iter().any(|line| line.ends_with('/')), "{out}");
-}
-
-#[test]
-fn find_matches_a_metadata_predicate() {
-    let out = call(
-        "posix-find",
-        "find",
-        json!({ "predicate": ["status=active"] }),
+    let (dir, vault, mut requests) = session("posix-ls-root");
+    requests.push(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "ls", "arguments": {}}
+    }));
+    let output = Session::unconstrained(&vault, dir.join("memory.db")).run(&requests);
+    let frame = frame_of(&output.frames, 2);
+    assert!(frame.get("error").is_none(), "ls failed: {frame}");
+    let payload: Value = serde_json::from_str(&text(frame)).expect("listing JSON");
+    let nodes = payload["nodes"].as_array().expect("nodes");
+    assert!(
+        nodes.iter().any(|node| node["type"] == "directory"
+            && node["directory_path"]
+                .as_str()
+                .is_some_and(|path| path.starts_with('/'))),
+        "{payload}"
     );
-    assert!(!out.contains("No notes match"), "{out}");
-    assert!(out.contains("frontmatter.md"), "{out}");
+}
+
+#[test]
+fn ls_of_the_root_in_a_constrained_session_lists_project_dirs() {
+    let payload = call_json("posix-ls-root-constrained", "ls", json!({}));
+    let nodes = payload["nodes"].as_array().expect("nodes");
+    assert!(
+        nodes
+            .iter()
+            .any(|node| node["name"] == "notes" && node["directory_path"] == "/notes"),
+        "{payload}"
+    );
+}
+
+#[test]
+fn ls_of_a_directory_returns_listing_nodes() {
+    let payload = call_json("posix-ls-dir", "ls", json!({ "path": "notes" }));
+    let nodes = payload["nodes"].as_array().expect("nodes");
+    assert!(
+        nodes.iter().any(|node| node["name"] == "simple.md"
+            && node["type"] == "file"
+            && node["directory_path"] == "/notes/simple.md"),
+        "{payload}"
+    );
+    assert!(
+        nodes.iter().any(|node| node["type"] == "directory"),
+        "{payload}"
+    );
+}
+
+#[test]
+fn ls_paginates_its_entries() {
+    let all = call_json(
+        "posix-ls-all",
+        "ls",
+        json!({ "path": "notes", "page_size": 100 }),
+    );
+    let first = call_json(
+        "posix-ls-page",
+        "ls",
+        json!({ "path": "notes", "page": 1, "page_size": 1 }),
+    );
+    assert_eq!(first["nodes"].as_array().map(Vec::len), Some(1), "{first}");
+    assert!(
+        all["nodes"]
+            .as_array()
+            .is_some_and(|nodes| !nodes.is_empty()),
+        "{all}"
+    );
+    assert_eq!(all["total"], first["total"], "{all} {first}");
+}
+
+#[test]
+fn find_without_meta_is_a_recursive_directory_listing() {
+    let payload = call_json(
+        "posix-find-listing",
+        "find",
+        json!({ "path": "notes", "name": "*.md", "depth": 2 }),
+    );
+    assert!(payload["nodes"].is_array(), "{payload}");
+    assert!(payload["total"].as_u64().is_some(), "{payload}");
+}
+
+#[test]
+fn find_with_meta_returns_a_search_response() {
+    let payload = call_json(
+        "posix-find-meta",
+        "find",
+        json!({ "meta": ["status=active"] }),
+    );
+    assert!(
+        payload["results"]
+            .as_array()
+            .is_some_and(|results| results.iter().any(|row| row["file_path"]
+                .as_str()
+                .is_some_and(|path| path.contains("frontmatter.md")))),
+        "{payload}"
+    );
 }
 
 #[test]
 fn find_projects_requested_fields() {
-    let out = call(
+    let payload = call_json(
         "posix-find-fields",
         "find",
-        json!({ "predicate": ["status=active"], "fields": ["status"] }),
+        json!({ "meta": ["status=active"], "fields": ["status"] }),
     );
-    assert!(out.contains("status=active"), "{out}");
+    let row = payload["results"]
+        .as_array()
+        .and_then(|results| {
+            results.iter().find(|row| {
+                row["file_path"]
+                    .as_str()
+                    .is_some_and(|path| path.contains("frontmatter.md"))
+            })
+        })
+        .unwrap_or_else(|| panic!("no frontmatter hit: {payload}"));
+    assert_eq!(row["fields"]["status"], "active", "{row}");
+    assert!(row.get("content").is_none(), "{row}");
 }
 
 #[test]
-fn find_compares_numbers_numerically() {
-    // `priority: 3` — a string comparison would put "3" below "20", the numeric one does
-    // not.
-    let hit = call(
+fn find_compares_numbers_numerically_and_supports_operators() {
+    let hit = call_json(
         "posix-find-numeric-hit",
         "find",
-        json!({ "predicate": ["priority>2"] }),
+        json!({ "meta": ["priority>2"] }),
     );
-    assert!(hit.contains("frontmatter.md"), "{hit}");
-    let miss = call(
+    assert!(
+        hit["results"]
+            .as_array()
+            .is_some_and(|results| !results.is_empty()),
+        "{hit}"
+    );
+    let miss = call_json(
         "posix-find-numeric-miss",
         "find",
-        json!({ "predicate": ["priority>5"] }),
+        json!({ "meta": ["priority>5"] }),
     );
-    assert!(miss.contains("No notes match"), "{miss}");
+    assert_eq!(miss["total"], 0, "{miss}");
+    let between = call_json(
+        "posix-find-between",
+        "find",
+        json!({ "meta": ["priority between 2,5"] }),
+    );
+    assert!(
+        between["results"]
+            .as_array()
+            .is_some_and(|results| !results.is_empty()),
+        "{between}"
+    );
 }
 
 #[test]
 fn find_refuses_a_malformed_predicate() {
-    let (dir, vault, mut requests) = session("posix-find-bad");
-    requests.push(json!({
-        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-        "params": {"name": "find", "arguments": {"predicate": ["status"]}}
-    }));
-    let output = Session::new(&vault, dir.join("memory.db")).run(&requests);
-    let error = frame_of(&output.frames, 2)["error"]["message"]
-        .as_str()
-        .expect("a malformed predicate must fail the call");
-    assert!(error.contains("must be key<op>value"), "{error}");
+    let error = call_error("posix-find-bad", "find", json!({ "meta": ["status"] }));
+    assert!(error.contains("unsupported predicate operator"), "{error}");
+    let error = call_error("posix-find-empty-meta", "find", json!({ "meta": [] }));
+    assert!(
+        error.contains("must carry at least one predicate"),
+        "{error}"
+    );
+    let error = call_error(
+        "posix-find-meta-name",
+        "find",
+        json!({ "meta": ["status=active"], "name": "*.md" }),
+    );
+    assert!(
+        error.contains("'name' cannot combine with 'meta'"),
+        "{error}"
+    );
+    let error = call_error(
+        "posix-find-fields-meta",
+        "find",
+        json!({ "fields": ["status"] }),
+    );
+    assert!(error.contains("'fields' requires 'meta'"), "{error}");
 }
 
 #[test]
-fn tail_lists_recently_changed_notes() {
+fn tail_returns_recently_changed_note_rows() {
     let (dir, vault, mut requests) = session("posix-tail");
-    // `fs::copy` preserves source mtimes on macOS, so a fresh checkout's notes can all
-    // predate `tail`'s 7-day window. Touch one note so there is a recent change to list.
     let recent = vault.join("notes/simple.md");
     fs::write(&recent, fs::read(&recent).expect("read note")).expect("touch note");
     requests.push(json!({
@@ -395,15 +591,35 @@ fn tail_lists_recently_changed_notes() {
     let output = Session::new(&vault, dir.join("memory.db")).run(&requests);
     let frame = frame_of(&output.frames, 2);
     assert!(frame.get("error").is_none(), "tail failed: {frame}");
-    let out = text(frame);
-    assert!(out.contains("file_path"), "{out}");
-    assert!(out.contains("updated_at"), "{out}");
-    assert!(!out.contains("==>"), "{out}");
+    let rows: Value = serde_json::from_str(&text(frame)).expect("rows JSON");
+    let rows = rows.as_array().expect("rows");
+    assert!(!rows.is_empty(), "{rows:?}");
+    assert!(rows.len() <= 2, "{rows:?}");
+    for row in rows {
+        for key in [
+            "type",
+            "title",
+            "permalink",
+            "file_path",
+            "created_at",
+            "updated_at",
+        ] {
+            assert!(row.get(key).is_some(), "missing {key}: {row}");
+        }
+    }
+}
+
+#[test]
+fn tail_validates_lines() {
+    let error = call_error("posix-tail-zero", "tail", json!({ "lines": 0 }));
+    assert!(error.contains("lines must be >= 1"), "{error}");
+    let error = call_error("posix-tail-high", "tail", json!({ "lines": 101 }));
+    assert!(error.contains("lines must be <= 100"), "{error}");
 }
 
 #[test]
 fn man_lists_every_page() {
-    let out = call("posix-man-list", "man", json!({ "list": true }));
+    let out = call("posix-man-index", "man", json!({}));
     for page in [
         "search-notes",
         "read-note",
@@ -426,7 +642,7 @@ fn man_prints_a_page_by_any_spelling() {
         "3/search-notes",
         "search_notes",
     ] {
-        let out = call("posix-man-page", "man", json!({ "topic": spelling }));
+        let out = call("posix-man-page", "man", json!({ "page": spelling }));
         assert!(
             out.contains("# search-notes(3)"),
             "spelling {spelling:?} failed: {out}"
@@ -436,15 +652,35 @@ fn man_prints_a_page_by_any_spelling() {
 }
 
 #[test]
-fn man_of_an_unknown_topic_says_so() {
-    let out = call(
+fn man_of_an_unknown_page_says_so() {
+    let error = call_error(
         "posix-man-missing",
         "man",
-        json!({ "topic": "no-such-tool" }),
+        json!({ "page": "no-such-tool" }),
     );
-    assert!(out.contains("No manual entry"), "{out}");
-    // It points at the way out rather than dead-ending.
-    assert!(out.contains("man(list=True)"), "{out}");
+    assert!(
+        error.contains("No manual entry for no-such-tool"),
+        "{error}"
+    );
+}
+
+#[test]
+fn man_refuses_page_and_query_together() {
+    let error = call_error(
+        "posix-man-both",
+        "man",
+        json!({ "page": "search-notes(3)", "query": "search" }),
+    );
+    assert!(error.contains("pass either 'page' or 'query'"), "{error}");
+}
+
+#[test]
+fn man_query_without_a_manual_project_says_so() {
+    let error = call_error("posix-man-query", "man", json!({ "query": "search" }));
+    assert!(
+        error.contains("query mode searches the 'manual' project"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -464,71 +700,4 @@ fn every_posix_tool_is_advertised() {
             "{name} must be advertised: {tools:?}"
         );
     }
-}
-
-#[test]
-fn find_accepts_the_reference_meta_name_depth_and_paging() {
-    let out = call(
-        "posix-find-reference",
-        "find",
-        json!({
-            "meta": ["status=active"],
-            "name": "*.md",
-            "depth": 2,
-            "page": 1,
-            "page_size": 5,
-        }),
-    );
-    assert!(!out.contains("No notes match"), "{out}");
-    assert!(out.contains("frontmatter.md"), "{out}");
-}
-
-#[test]
-fn ls_paginates_its_entries() {
-    let all = call(
-        "posix-ls-all",
-        "ls",
-        json!({ "path": "notes", "page_size": 100 }),
-    );
-    let first = call(
-        "posix-ls-page",
-        "ls",
-        json!({ "path": "notes", "page": 1, "page_size": 1 }),
-    );
-    assert_eq!(first.lines().count(), 1, "{first}");
-    assert!(all.lines().count() >= first.lines().count(), "{all}");
-}
-
-#[test]
-fn man_accepts_the_reference_page_and_query_arguments() {
-    let page = call(
-        "posix-man-page-arg",
-        "man",
-        json!({ "page": "search-notes(3)" }),
-    );
-    assert!(page.contains("## SYNOPSIS"), "{page}");
-    let hits = call("posix-man-query", "man", json!({ "query": "search" }));
-    assert!(hits.contains("search-notes"), "{hits}");
-}
-
-#[test]
-fn grep_paginates_and_reports_missing_semantic_runtime() {
-    let first = call(
-        "posix-grep-page",
-        "grep",
-        json!({ "pattern": "e", "page": 1, "page_size": 1 }),
-    );
-    assert!(!first.contains("No matches"), "{first}");
-    assert_eq!(first.lines().count(), 1, "{first}");
-
-    let (dir, vault, mut requests) = session("posix-grep-semantic");
-    requests.push(json!({
-        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-        "params": {"name": "grep", "arguments": {"pattern": "rust", "semantic": true}}
-    }));
-    let output = Session::new(&vault, dir.join("memory.db")).run(&requests);
-    let error = frame_of(&output.frames, 2)["error"]["message"]
-        .as_str()
-        .expect("semantic grep without a runtime must fail");
-    assert!(error.contains("embedding runtime"), "{error}");
 }
