@@ -33,7 +33,9 @@ use auto_memory::application::schema_tools;
 use auto_memory::application::search::{
     RerankOptions, Retrieval, SearchRequest, SemanticMode, SemanticRequest, search_project,
 };
-use auto_memory::config::{UserConfig, load_user_config, resolve_index, resolve_project};
+use auto_memory::config::{
+    UserConfig, load_user_config, resolve_index, resolve_project, set_default_project,
+};
 use auto_memory::domain::permalink::generate_permalink;
 use auto_memory::domain::search::SearchItemType;
 use auto_memory::domain::timeframe;
@@ -2648,27 +2650,6 @@ async fn project_add_command(args: ProjectAddArgs) -> ExitCode {
         }
         ExitCode::SUCCESS
     }
-}
-
-/// Write `default_project` into the user config file, preserving the rest.
-///
-/// Shared by `project add --default` and `project default <permalink>`, so the
-/// two cannot disagree about which key they write or how a broken file is
-/// treated.
-fn set_default_project(permalink: &str) -> std::result::Result<PathBuf, String> {
-    let mut config = match auto_memory::config::load_user_config() {
-        auto_memory::config::UserConfig::Loaded { config, .. } => config,
-        auto_memory::config::UserConfig::Absent { .. } => auto_memory::config::Config::default(),
-        auto_memory::config::UserConfig::Malformed { path, error } => {
-            return Err(format!(
-                "refusing to rewrite {}: {error} (fix or remove it, then retry)",
-                path.display()
-            ));
-        }
-    };
-    config.default_project = Some(permalink.to_owned());
-    auto_memory::config::save_user_config(&config)
-        .map_err(|error| format!("failed to write config: {error}"))
 }
 
 /// `project default [<permalink>]` — print or set the default project.

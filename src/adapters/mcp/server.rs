@@ -3625,10 +3625,24 @@ impl<'a> McpServer<'a> {
 
     async fn list_memory_projects(&mut self, params: &ListMemoryProjectsParams) -> Result<Value> {
         let projects = self.store.projects().await?;
+        let configured_default = match crate::config::load_user_config() {
+            crate::config::UserConfig::Loaded { config, .. } => config.default_project,
+            _ => None,
+        };
+        let default_permalink = if self.constrained {
+            Some(self.permalink.clone())
+        } else if configured_default
+            .as_ref()
+            .is_some_and(|permalink| projects.iter().any(|p| &p.permalink == permalink))
+        {
+            configured_default
+        } else {
+            Some(self.permalink.clone())
+        };
         let merged = projects
             .iter()
             .map(|project| {
-                let is_default = project.id == self.project_id;
+                let is_default = default_permalink.as_deref() == Some(project.permalink.as_str());
                 json!({
                     "name": project.name,
                     "external_id": project.external_id,
@@ -3654,7 +3668,7 @@ impl<'a> McpServer<'a> {
             .collect::<Vec<_>>();
         let default_project = projects
             .iter()
-            .find(|project| project.id == self.project_id)
+            .find(|project| default_permalink.as_deref() == Some(project.permalink.as_str()))
             .map(|project| project.name.clone());
         if params.output_format().is_json() {
             return json_result(json!({
@@ -3733,12 +3747,24 @@ impl<'a> McpServer<'a> {
         );
         let report = service.reconcile().await?;
         drop(service);
+        let set_default = params.set_default.unwrap_or(false);
+        if set_default {
+            crate::config::set_default_project(&permalink)
+                .map_err(|message| Error::InvalidArgument { message })?;
+        }
+        let is_default = set_default
+            || match crate::config::load_user_config() {
+                crate::config::UserConfig::Loaded { config, .. } => {
+                    config.default_project.as_deref() == Some(permalink.as_str())
+                }
+                _ => false,
+            };
         if params.output_format().is_json() {
             return json_result(json!({
                 "name": project_name,
                 "path": project_path,
                 "permalink": permalink,
-                "is_default": false,
+                "is_default": is_default,
                 "created": !already_exists,
                 "already_exists": already_exists,
                 "indexed": report,
@@ -3769,7 +3795,36 @@ impl<'a> McpServer<'a> {
             )));
         };
         let permalink = row.permalink.clone();
+        let delete_notes = params.delete_notes.unwrap_or(false);
+        let project_path = std::path::PathBuf::from(&row.path);
+        if delete_notes && !project_path.is_absolute() {
+            return Err(Error::InvalidArgument {
+                message: format!(
+                    "refusing to delete the relative vault path {}; re-register the \
+                     project with an absolute path first",
+                    project_path.display()
+                ),
+            });
+        }
         self.store.delete_project(&permalink).await?;
+        if delete_notes {
+            let path = project_path.canonicalize().unwrap_or(project_path);
+            match std::fs::remove_dir_all(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(Error::InvalidArgument {
+                        message: format!(
+                            "removed the project, but could not delete {}: {error}",
+                            path.display()
+                        ),
+                    });
+                }
+            }
+            return Ok(text_result(format!(
+                "# Project Removed\n\n- name: {project_name}\n- permalink: {permalink}\n\nThe note files were deleted."
+            )));
+        }
         Ok(text_result(format!(
             "# Project Removed\n\n- name: {project_name}\n- permalink: {permalink}\n\nThe note files were left on disk."
         )))

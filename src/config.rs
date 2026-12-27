@@ -312,6 +312,26 @@ pub fn save_user_config_at(path: &Path, config: &Config) -> Result<PathBuf> {
     Ok(path.to_path_buf())
 }
 
+/// Write `default_project` into the user config file, preserving the rest.
+///
+/// Shared by the CLI (`project add --default`, `project default`) and the MCP
+/// `create_memory_project(set_default=true)`, so every writer agrees on the key
+/// and on the refusal to rewrite a malformed file.
+pub fn set_default_project(permalink: &str) -> std::result::Result<PathBuf, String> {
+    let mut config = match load_user_config() {
+        UserConfig::Loaded { config, .. } => config,
+        UserConfig::Absent { .. } => Config::default(),
+        UserConfig::Malformed { path, error } => {
+            return Err(format!(
+                "refusing to rewrite {}: {error} (fix or remove it, then retry)",
+                path.display()
+            ));
+        }
+    };
+    config.default_project = Some(permalink.to_owned());
+    save_user_config(&config).map_err(|error| format!("failed to write config: {error}"))
+}
+
 // --- Resolution chains ---
 
 /// Which step of a resolution chain produced a value.

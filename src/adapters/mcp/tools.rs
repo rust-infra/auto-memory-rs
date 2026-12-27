@@ -246,6 +246,8 @@ impl ToolName {
                     "context_lines": { "type": "integer" },
                     "max_matches": { "type": "integer" },
                     "semantic": { "type": "boolean" },
+                    "page": { "type": "integer" },
+                    "page_size": { "type": "integer" },
                 }),
             ),
             Self::Ls => (
@@ -253,6 +255,8 @@ impl ToolName {
                 &[],
                 json!({
                     "path": { "type": "string" },
+                    "page": { "type": "integer" },
+                    "page_size": { "type": "integer" },
                 }),
             ),
             Self::Find => (
@@ -261,13 +265,20 @@ impl ToolName {
                 json!({
                     "path": { "type": "string" },
                     "predicate": { "type": "array", "items": { "type": "string" } },
+                    "meta": { "type": "array", "items": { "type": "string" } },
+                    "name": { "type": "string" },
+                    "depth": { "type": "integer" },
                     "fields": { "type": "array", "items": { "type": "string" } },
+                    "page": { "type": "integer" },
+                    "page_size": { "type": "integer" },
                 }),
             ),
             Self::Tail => (
-                "Print the last lines of recently updated notes.",
+                "List recently changed notes, newest first.",
                 &[],
                 json!({
+                    "timeframe": { "type": "string" },
+                    "lines": { "type": "integer" },
                     "path": { "type": "string" },
                     "count": { "type": "integer" },
                 }),
@@ -277,6 +288,8 @@ impl ToolName {
                 &[],
                 json!({
                     "topic": { "type": "string" },
+                    "page": { "type": "string" },
+                    "query": { "type": "string" },
                     "list": { "type": "boolean" },
                 }),
             ),

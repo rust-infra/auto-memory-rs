@@ -163,8 +163,8 @@ fn cat_includes_frontmatter_by_default() {
 }
 
 #[test]
-fn cat_schema_advertises_every_accepted_argument() {
-    let (dir, vault, mut requests) = session("posix-cat-schema");
+fn posix_tool_schemas_advertise_every_accepted_argument() {
+    let (dir, vault, mut requests) = session("posix-tool-schemas");
     requests.push(json!({
         "jsonrpc": "2.0", "id": 2, "method": "tools/list"
     }));
@@ -172,33 +172,82 @@ fn cat_schema_advertises_every_accepted_argument() {
     let tools = frame_of(&output.frames, 2)["result"]["tools"]
         .as_array()
         .expect("tools");
-    let cat = tools
-        .iter()
-        .find(|tool| tool["name"] == "cat")
-        .expect("cat advertised");
-    let properties = cat["inputSchema"]["properties"]
-        .as_object()
-        .expect("cat properties");
-    for name in [
-        "path",
-        "identifier",
-        "section",
-        "start_line",
-        "end_line",
-        "max_chars",
-        "max_tokens",
-        "include_frontmatter",
-    ] {
-        assert!(properties.contains_key(name), "cat schema omits {name}");
+    let expected: &[(&str, &[&str], &[&str])] = &[
+        (
+            "cat",
+            &[
+                "path",
+                "identifier",
+                "section",
+                "start_line",
+                "end_line",
+                "max_chars",
+                "max_tokens",
+                "include_frontmatter",
+            ],
+            &[],
+        ),
+        (
+            "grep",
+            &[
+                "pattern",
+                "path",
+                "context_lines",
+                "max_matches",
+                "semantic",
+                "page",
+                "page_size",
+            ],
+            &["pattern"],
+        ),
+        ("ls", &["path", "page", "page_size"], &[]),
+        (
+            "find",
+            &[
+                "path",
+                "predicate",
+                "meta",
+                "name",
+                "depth",
+                "fields",
+                "page",
+                "page_size",
+            ],
+            &[],
+        ),
+        ("tail", &["timeframe", "lines", "path", "count"], &[]),
+        ("man", &["topic", "page", "query", "list"], &[]),
+    ];
+    for (name, properties, required) in expected {
+        let tool = tools
+            .iter()
+            .find(|tool| tool["name"].as_str() == Some(name))
+            .unwrap_or_else(|| panic!("{name} advertised"));
+        let actual: std::collections::BTreeSet<&str> = tool["inputSchema"]["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{name} properties"))
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let expected_properties: std::collections::BTreeSet<&str> =
+            properties.iter().copied().collect();
+        assert_eq!(
+            actual, expected_properties,
+            "{name} schema properties drifted from the arguments it accepts"
+        );
+        let actual_required: std::collections::BTreeSet<&str> = tool["inputSchema"]["required"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{name} required"))
+            .iter()
+            .filter_map(|value| value.as_str())
+            .collect();
+        let expected_required: std::collections::BTreeSet<&str> =
+            required.iter().copied().collect();
+        assert_eq!(
+            actual_required, expected_required,
+            "{name} schema required list drifted"
+        );
     }
-    // Both `path` and `identifier` name the note, so neither is required on its own.
-    let required = cat["inputSchema"]["required"]
-        .as_array()
-        .expect("cat required");
-    assert!(
-        required.is_empty(),
-        "cat schema requires a single path spelling: {required:?}"
-    );
 }
 
 #[test]

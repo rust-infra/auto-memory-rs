@@ -355,6 +355,92 @@ fn an_unconstrained_session_lists_creates_and_deletes_projects() {
 }
 
 #[test]
+fn create_memory_project_can_set_the_default_project() {
+    let (dir, alpha, beta) = two_projects("projects-set-default");
+    let index = register(&dir, &alpha, &beta);
+    let gamma = dir.join("gamma-vault");
+    let home = dir.join("home");
+    let requests = vec![
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+               "params": {"protocolVersion": "2024-11-05", "capabilities": {}}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+               "params": {"name": "create_memory_project",
+                          "arguments": {"project_name": "gamma",
+                                        "project_path": gamma.to_string_lossy(),
+                                        "set_default": true,
+                                        "output_format": "json"}}}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+               "params": {"name": "list_memory_projects",
+                          "arguments": {"output_format": "json"}}}),
+    ];
+    let output = Session::unconstrained(&alpha, &index)
+        .with_home(&home)
+        .run(&requests);
+    let created = payload(frame_of(&output.frames, 2));
+    assert_eq!(created["is_default"], true, "{created}");
+    let config_path = home.join(".config/auto-memory/config.json");
+    let config: Value = serde_json::from_str(
+        &std::fs::read_to_string(&config_path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", config_path.display())),
+    )
+    .expect("config json");
+    assert_eq!(config["default_project"], "gamma", "{config}");
+
+    let listed = payload(frame_of(&output.frames, 3));
+    assert_eq!(listed["default_project"], "gamma", "{listed}");
+    let projects = listed["projects"].as_array().expect("projects");
+    let gamma_row = projects
+        .iter()
+        .find(|project| project["name"] == "gamma")
+        .expect("gamma listed");
+    assert_eq!(gamma_row["is_default"], true, "{gamma_row}");
+    let alpha_row = projects
+        .iter()
+        .find(|project| project["name"] == "oracle")
+        .expect("oracle listed");
+    assert_eq!(alpha_row["is_default"], false, "{alpha_row}");
+}
+
+#[test]
+fn delete_project_can_remove_the_note_files() {
+    let (dir, alpha, beta) = two_projects("projects-delete-notes");
+    let index = register(&dir, &alpha, &beta);
+    let gamma = dir.join("gamma-vault");
+    let requests = vec![
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+               "params": {"protocolVersion": "2024-11-05", "capabilities": {}}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+               "params": {"name": "create_memory_project",
+                          "arguments": {"project_name": "gamma",
+                                        "project_path": gamma.to_string_lossy()}}}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+               "params": {"name": "delete_project",
+                          "arguments": {"project_name": "gamma",
+                                        "delete_notes": true}}}),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+               "params": {"name": "list_memory_projects",
+                          "arguments": {"output_format": "json"}}}),
+    ];
+    let output = Session::unconstrained(&alpha, &index).run(&requests);
+    let deleted = common::text_payload(frame_of(&output.frames, 3));
+    assert!(deleted.contains("Project Removed"), "{deleted}");
+    assert!(
+        !gamma.exists(),
+        "delete_notes removes the project directory: {}",
+        gamma.display()
+    );
+    let listed = payload(frame_of(&output.frames, 4));
+    assert!(
+        !listed["projects"]
+            .as_array()
+            .expect("projects")
+            .iter()
+            .any(|project| project["name"] == "gamma"),
+        "the project is unregistered: {listed}"
+    );
+}
+
+#[test]
 fn a_per_call_project_wins_over_the_all_projects_flag() {
     let (dir, alpha, beta) = two_projects("projects-route-search");
     let index = register(&dir, &alpha, &beta);

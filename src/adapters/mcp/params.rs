@@ -788,6 +788,9 @@ pub(crate) struct CreateMemoryProjectParams {
     /// The path the refusal echoes.
     #[serde(deserialize_with = "lax")]
     pub(crate) project_path: Option<String>,
+    /// Whether the new project becomes the user's default project.
+    #[serde(deserialize_with = "lax")]
+    pub(crate) set_default: Option<bool>,
     #[serde(deserialize_with = "lax")]
     pub(crate) output_format: Option<String>,
 }
@@ -805,6 +808,9 @@ pub(crate) struct DeleteProjectParams {
     /// Required: the project name the refusal echoes.
     #[serde(deserialize_with = "lax")]
     pub(crate) project_name: Option<String>,
+    /// Delete the project's note files on disk as well as unregistering it.
+    #[serde(deserialize_with = "lax")]
+    pub(crate) delete_notes: Option<bool>,
 }
 
 /// `cat` — read a note by path, section, or line range (upstream 0.24.0 #1398).
