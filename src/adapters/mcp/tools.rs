@@ -223,14 +223,18 @@ impl ToolName {
                 }),
             ),
             Self::Cat => (
-                "Print a note's body, or one section, line range, or budget of it.",
-                &["path"],
+                "Print a note's body, or one section, line range, or budget of it. Pass \
+                 `path` or its alias `identifier`.",
+                &[],
                 json!({
                     "path": { "type": "string" },
+                    "identifier": { "type": "string" },
                     "section": { "type": "string" },
                     "start_line": { "type": "integer" },
                     "end_line": { "type": "integer" },
                     "max_chars": { "type": "integer" },
+                    "max_tokens": { "type": "integer" },
+                    "include_frontmatter": { "type": "boolean" },
                 }),
             ),
             Self::Grep => (

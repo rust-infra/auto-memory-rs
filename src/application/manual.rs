@@ -302,12 +302,15 @@ const CAT: &str = r#"# cat(3)
 
 ## SYNOPSIS
 
-    cat(path, section=None, start_line=None, end_line=None, max_chars=None)
+    cat(path=None, identifier=None, section=None, start_line=None, end_line=None,
+        max_chars=None, max_tokens=None, include_frontmatter=True)
 
 ## DESCRIPTION
 
-Prints a note's body. `section` reads one heading's section, `start_line`/`end_line` read a
-range, and `max_chars` stops after a budget.
+Prints a note's body. Pass `path` or its alias `identifier`. `section` reads one heading's
+section, `start_line`/`end_line` read a range, and `max_chars` or `max_tokens` (four
+characters per token) stops after a budget. A whole-note read includes the frontmatter
+block unless `include_frontmatter=False`.
 
 Paths are project-relative. A leading segment that names a project routes there, so
 `oracle/notes/simple.md` reaches the `oracle` project's note.

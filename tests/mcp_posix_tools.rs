@@ -128,6 +128,80 @@ fn cat_refuses_a_path_that_climbs_out_of_the_project() {
 }
 
 #[test]
+fn cat_accepts_the_reference_identifier_and_budget_arguments() {
+    let (dir, vault, mut requests) = session("posix-cat-reference");
+    requests.push(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "cat", "arguments": {
+            "identifier": "notes/frontmatter.md",
+            "max_tokens": 4,
+            "include_frontmatter": false
+        }}
+    }));
+    let output = Session::new(&vault, dir.join("memory.db")).run(&requests);
+    let frame = frame_of(&output.frames, 2);
+    assert!(frame.get("error").is_none(), "cat failed: {frame}");
+    let body = text(frame);
+    assert!(
+        !body.contains("title:"),
+        "frontmatter was not stripped: {body}"
+    );
+    // Four tokens is a 16-character body budget; the note is longer than that.
+    assert!(body.contains("truncated"), "{body}");
+    assert!(body.trim_start().starts_with("# Frontmatter D"), "{body}");
+}
+
+#[test]
+fn cat_includes_frontmatter_by_default() {
+    let body = call(
+        "posix-cat-frontmatter",
+        "cat",
+        json!({ "identifier": "notes/frontmatter.md" }),
+    );
+    assert!(body.starts_with("---"), "{body}");
+    assert!(body.contains("title: Frontmatter Demo"), "{body}");
+}
+
+#[test]
+fn cat_schema_advertises_every_accepted_argument() {
+    let (dir, vault, mut requests) = session("posix-cat-schema");
+    requests.push(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/list"
+    }));
+    let output = Session::new(&vault, dir.join("memory.db")).run(&requests);
+    let tools = frame_of(&output.frames, 2)["result"]["tools"]
+        .as_array()
+        .expect("tools");
+    let cat = tools
+        .iter()
+        .find(|tool| tool["name"] == "cat")
+        .expect("cat advertised");
+    let properties = cat["inputSchema"]["properties"]
+        .as_object()
+        .expect("cat properties");
+    for name in [
+        "path",
+        "identifier",
+        "section",
+        "start_line",
+        "end_line",
+        "max_chars",
+        "max_tokens",
+        "include_frontmatter",
+    ] {
+        assert!(properties.contains_key(name), "cat schema omits {name}");
+    }
+    // Both `path` and `identifier` name the note, so neither is required on its own.
+    let required = cat["inputSchema"]["required"]
+        .as_array()
+        .expect("cat required");
+    assert!(
+        required.is_empty(),
+        "cat schema requires a single path spelling: {required:?}"
+    );
+}
+
+#[test]
 fn grep_finds_matching_lines_with_numbers() {
     let out = call("posix-grep", "grep", json!({ "pattern": "rust" }));
     assert!(!out.is_empty(), "the fixture mentions rust");
