@@ -216,9 +216,13 @@ degradations, is in [pdf-ingestion.md](pdf-ingestion.md).
 - **SSE is the legacy compatibility transport.** `--transport sse` serves `GET /sse` plus
   `POST /messages/?session_id=…`; stdio and Streamable HTTP remain the default and the
   recommended transport.
-- **Cloud, workspace and Web surfaces stay out of scope.** `list_workspaces`,
-  `bm cloud *`, `bm workspace`, and `ci` are not implemented, by the project's original
-  scope decision.
+- **Cloud and workspace CLI surfaces are ported (2026-12-28).** `cloud *` (login, logout,
+  status, setup, promo, api-key, workspace, snapshot, restore, share, upload, pull, push,
+  prune, check, sync, bisync, bisync-reset, sync-setup), `workspace` (redirect stub),
+  `project set-cloud` / `project set-local`, and `tool list-workspaces` are implemented
+  against the same HTTP endpoints and config keys as the reference. The MCP tool
+  `list_workspaces` is still not advertised (the pinned 26-tool inventory stays unchanged);
+  Web UI, `ci`, and cloud routing of MCP tool calls remain out of scope.
 
 ### Resolved gap: vector refresh is write-triggered when a runtime is attached
 

@@ -62,6 +62,85 @@ pub struct Config {
     pub formatter_command: Option<String>,
     /// Per-extension formatter commands, keyed by extension without the dot.
     pub formatters: BTreeMap<String, String>,
+    /// OAuth client id for Basic Memory Cloud (`cloud_client_id`).
+    pub cloud_client_id: String,
+    /// OAuth AuthKit domain for Basic Memory Cloud (`cloud_domain`).
+    pub cloud_domain: String,
+    /// Basic Memory Cloud host URL (`cloud_host`). `AUTO_MEMORY_CLOUD_HOST`
+    /// overrides this when it is set.
+    pub cloud_host: String,
+    /// Whether CLI cloud promo messages are disabled.
+    pub cloud_promo_opt_out: bool,
+    /// Whether the first-run initialization line has already been shown.
+    pub cloud_promo_first_run_shown: bool,
+    /// The CLI version a cloud promo was last shown for.
+    pub cloud_promo_last_version_shown: Option<String>,
+    /// Account-level cloud API key (`bmc_` prefixed).
+    pub cloud_api_key: Option<String>,
+    /// Default cloud workspace tenant id.
+    pub default_workspace: Option<String>,
+    /// Per-project routing and sync state, keyed by project name or permalink.
+    pub projects: BTreeMap<String, ProjectEntry>,
+}
+
+/// The default Basic Memory Cloud host.
+pub const DEFAULT_CLOUD_HOST: &str = "https://cloud.basicmemory.com";
+/// The default Basic Memory Cloud OAuth client id.
+pub const DEFAULT_CLOUD_CLIENT_ID: &str = "client_01K6KWQPW6J1M8VV7R3TZP5A6M";
+/// The default Basic Memory Cloud OAuth AuthKit domain.
+pub const DEFAULT_CLOUD_DOMAIN: &str = "https://eloquent-lotus-05.authkit.app";
+
+/// Per-project routing mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProjectMode {
+    /// Local indexing and MCP use the on-disk vault.
+    #[default]
+    Local,
+    /// Project requests route through the cloud proxy.
+    Cloud,
+}
+
+impl ProjectMode {
+    /// The lowercase wire spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Cloud => "cloud",
+        }
+    }
+
+    /// Whether this is the default local mode (elided from the written file).
+    pub fn is_local(&self) -> bool {
+        matches!(self, Self::Local)
+    }
+}
+
+/// Per-project routing, workspace and local sync state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectEntry {
+    /// Local filesystem path (empty for a cloud-only project).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub path: String,
+    /// Routing mode.
+    #[serde(default, skip_serializing_if = "ProjectMode::is_local")]
+    pub mode: ProjectMode,
+    /// Cloud workspace tenant id associated with this project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    /// Local directory synced with the cloud project.
+    #[serde(
+        default,
+        alias = "cloud_sync_path",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub local_sync_path: Option<String>,
+    /// Whether a bisync baseline has been established.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bisync_initialized: bool,
+    /// Timestamp of the last successful sync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync: Option<String>,
 }
 
 impl Default for Config {
@@ -82,6 +161,18 @@ impl Default for Config {
             default_project: None,
             formatter_command: None,
             formatters: BTreeMap::new(),
+            cloud_client_id: DEFAULT_CLOUD_CLIENT_ID.to_owned(),
+            cloud_domain: DEFAULT_CLOUD_DOMAIN.to_owned(),
+            cloud_host: std::env::var("AUTO_MEMORY_CLOUD_HOST")
+                .ok()
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| DEFAULT_CLOUD_HOST.to_owned()),
+            cloud_promo_opt_out: false,
+            cloud_promo_first_run_shown: false,
+            cloud_promo_last_version_shown: None,
+            cloud_api_key: None,
+            default_workspace: None,
+            projects: BTreeMap::new(),
         }
     }
 }
@@ -161,6 +252,54 @@ impl Config {
                 Value::String(command.clone()),
             );
         }
+        // Cloud keys are written only when they differ from the defaults, so a
+        // fresh config stays a two-line file.
+        if self.cloud_client_id != DEFAULT_CLOUD_CLIENT_ID {
+            object.insert(
+                "cloud_client_id".to_owned(),
+                Value::String(self.cloud_client_id.clone()),
+            );
+        }
+        if self.cloud_domain != DEFAULT_CLOUD_DOMAIN {
+            object.insert(
+                "cloud_domain".to_owned(),
+                Value::String(self.cloud_domain.clone()),
+            );
+        }
+        if self.cloud_host
+            != std::env::var("AUTO_MEMORY_CLOUD_HOST")
+                .unwrap_or_else(|_| DEFAULT_CLOUD_HOST.to_owned())
+        {
+            object.insert(
+                "cloud_host".to_owned(),
+                Value::String(self.cloud_host.clone()),
+            );
+        }
+        if self.cloud_promo_opt_out {
+            object.insert("cloud_promo_opt_out".to_owned(), Value::Bool(true));
+        }
+        if self.cloud_promo_first_run_shown {
+            object.insert("cloud_promo_first_run_shown".to_owned(), Value::Bool(true));
+        }
+        if let Some(version) = &self.cloud_promo_last_version_shown {
+            object.insert(
+                "cloud_promo_last_version_shown".to_owned(),
+                Value::String(version.clone()),
+            );
+        }
+        if let Some(key) = &self.cloud_api_key {
+            object.insert("cloud_api_key".to_owned(), Value::String(key.clone()));
+        }
+        if let Some(workspace) = &self.default_workspace {
+            object.insert(
+                "default_workspace".to_owned(),
+                Value::String(workspace.clone()),
+            );
+        }
+        if !self.projects.is_empty() {
+            object.insert("projects".to_owned(), serde_json::to_value(&self.projects)?);
+        }
+
         if !self.formatters.is_empty() {
             object.insert(
                 "formatters".to_owned(),
@@ -207,6 +346,7 @@ pub fn default_index_path() -> PathBuf {
 /// refuses to guess. Keeping the distinction here is what lets both read the same
 /// chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum UserConfig {
     /// No file at this path.
     Absent {
