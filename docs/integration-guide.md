@@ -552,7 +552,8 @@ checksum: unknown
 所有笔记工具的 `output_format` 默认 `text`，要结构化数据传 `"json"`
 （`build_context` 相反：默认 JSON，传 `"text"` 拿 Markdown）。
 MCP 服务始终被约束在**一个项目**内，项目生命周期（建/删）用 CLI。
-`list_workspaces` 是唯一没实现的参考工具（Web/Cloud 面不在范围内）。
+`list_workspaces` 仍不由 MCP 暴露（MCP 工具清单固定为 26 个）；云端能力通过 CLI
+的 `auto-memory cloud …` / `auto-memory workspace` 子命令提供。
 
 调用示例（可直接粘进 stdio）：
 
@@ -602,7 +603,8 @@ $BIN reindex --vault "$VAULT" --index "$INDEX" --project "$PROJECT" --full --emb
 
 ## 11. 与参考实现（0.24.1 本地面）的差异摘要
 
-- 无 Web UI / 云同步 / 账号 / `list_workspaces` / 远程 MCP；
+- 无 Web UI / 账号体系；云同步与工作区管理在 CLI（`auto-memory cloud …`）；
+  MCP 不暴露 `list_workspaces` / 远程 MCP；
 - 索引**从不改写 vault**：参考实现会给缺 frontmatter 的文件注入
   `title`/`type`/`permalink`，这里由编辑器（Obsidian）负责文件内容；
 - `read_content` 原样返回图片字节（参考实现会经 Pillow 重编码）；

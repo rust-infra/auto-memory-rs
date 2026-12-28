@@ -193,8 +193,10 @@ accepted internal difference, or a known gap — each is recorded in the executi
   type, valid-time semantic filters, parse semantics, directory lock preflight, journal
   edit/move, status readiness, `embed: false`) and what remains. This list supersedes any
   "every reference tool is ported" wording.
-- **Web/Cloud surfaces** — `list_workspaces` and everything else that needs a workspace or cloud
-  route, which the project scoped out from the start (no Web UI, no cloud sync).
+- **MCP `list_workspaces`** — the CLI (`cloud`, `workspace`, `tool list-workspaces`) has the
+  cloud surface, but the MCP tool inventory stays at the pinned 26 tools; exposing
+  `list_workspaces` over MCP is a separate interface decision. Web UI, `ci`, and cloud
+  routing of MCP tool calls remain out of scope.
 - **`update`** — self-update of the Python distribution has no meaning for this Rust binary.
 
 ### 6a. CLI surface against the reference
@@ -217,7 +219,7 @@ outputs.
 | `import` | yes | `document` extracts CSV/text, PDFs through the bundled `pdf-inspector` engine in a bounded `__pdf-worker` child (per-page markers, OCR flags, extraction-identity provenance, and a page map on the run note), and Office opportunistically through `markitdown`/`pandoc`/`textutil`; a malformed PDF is an error, an unchanged identity is a no-op, a changed source/engine refreshes a pristine sidecar, and a missing Office converter produces the explicit "not extracted" sidecar. `document-enrich` applies bounded structured agent output to a raw PDF sidecar, emitting page-cited `sources`/footnotes and a `ready` or `needs_review` revision while preserving `derived_from`. `chatgpt`, `memory-json`, `claude conversations` and `claude projects` are ported. |
 | `reindex` | yes | Same verb. The port adds `--vault`/`--index` and keeps `--full`/`--embeddings`. |
 | `mcp` | yes | stdio, Streamable HTTP, and the legacy SSE transport (`--transport sse`: `GET /sse`, `POST /messages/`). |
-| `project` | partial | Port: `add`, `list`, `remove`, `default`, `index`, `ls`, `info`, `move`. The cloud pair `set-cloud`/`set-local` is out of scope. |
+| `project` | partial | Port: `add`, `list`, `remove`, `default`, `index`, `ls`, `info`, `move`, `set-cloud`, `set-local`. `add --cloud` is not ported (local add only). |
 | `schema` | yes | `validate`, `infer`, `diff` — all three. |
 | `hook` | yes | `session-start`, `pre-compact`, `stop`, `flush`, `status`, `install`, `remove`; SPEC-55 envelope/inbox WAL and Claude/Pi extractive checkpoints included. `install`/`remove` wire the user-level Claude and Codex configs; see `docs/hooks.md` §8. |
 | `doctor` | different | Same name, different check. The port reports what is usable on this machine (index, model cache, ONNX Runtime); the reference checks file↔database consistency. |
@@ -225,11 +227,13 @@ outputs.
 | `orphans` | yes | Entities with no incoming or outgoing relation, as JSON (`GraphNode` fields) or text. |
 | `format` | different | Runs `formatter_command` and per-extension `formatters.<ext>` commands over `.md`/`.json`/`.canvas`; supports `{file}`, extension skips and `--dry-run`. The reference's built-in Python `mdformat` fallback is not bundled; configure `formatters.md`/`formatter_command` to an installed formatter. |
 | `reset` | different | Clears every derived row while keeping project registrations (the reference re-reads projects from `config.json`), then recreates the schema. `--reindex` rebuilds every project; `--yes` skips confirmation. |
-| `config` | different | Same name, different file. `show`/`set`/`unset` manage this port's own `~/.config/auto-memory/config.json`: routing keys plus `formatter_command` and `formatters.<ext>`. The reference's `config.json` behavior knobs are still pinned to their defaults. |
-| `tool` | yes | The reference's named wrappers (`write-note`, `read-note`, `delete-note`, `edit-note`, `build-context`, `recent-activity`, `search-notes`, `list-projects`, `list-workspaces`, `schema-*`) plus `tool list`/`tool call` for any MCP tool. `list-workspaces` is empty locally. |
+| `config` | different | Same name, different file. `show`/`set`/`unset` manage this port's own `~/.config/auto-memory/config.json`: routing keys, `formatter_command`, `formatters.<ext>`, and the cloud keys (`cloud_host`, `cloud_api_key`, `default_workspace`, …). The reference's `config.json` behavior knobs are still pinned to their defaults. |
+| `tool` | yes | The reference's named wrappers (`write-note`, `read-note`, `delete-note`, `edit-note`, `build-context`, `recent-activity`, `search-notes`, `list-projects`, `list-workspaces`, `schema-*`) plus `tool list`/`tool call` for any MCP tool. `list-workspaces` queries the cloud workspaces (falling back to the `personal` workspace). |
 | `man` | yes | `auto-memory man [topic]`/`--list` prints the packaged manual; `man install [--dir DIR]` writes `man1/auto-memory.1` and one `man3/auto-memory-<topic>.3` per tool page, then warns when the root is absent from `manpath`. |
 | `update` | n/a | Self-update of the Python distribution; meaningless for a Rust binary. |
-| `workspace`, `cloud`, `ci` | no — out of scope | Cloud/Web surfaces, scoped out from the start. |
+| `cloud` | yes | Ported 2026-12-28: `login`, `logout`, `status`, `setup`, `promo`, `api-key`, `workspace`, `snapshot`, `restore`, `share`, `upload`, `pull`, `push`, `prune`, `check`, `sync`, `bisync`, `bisync-reset`, `sync-setup`. Talks to the same cloud endpoints; WebDAV and rclone transports are implemented. |
+| `workspace` | yes | Redirect stub to `cloud workspace`, matching the reference. |
+| `ci` | no — out of scope | Not part of the local core. |
 
 Port-only verbs, with no reference counterpart: `parse` (dump the parse layer), `watch` (the OS
 watcher — the reference watches inside its server process), and `context` / `search` (native CLI

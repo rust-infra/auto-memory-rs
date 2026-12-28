@@ -457,7 +457,9 @@ link-before-target paths; `tests/incremental_golden.rs` pins incremental/full co
   refuses a `--vault` that is not a directory; the reference expects the first to exist and
   silently indexes nothing for the second.
 
-- No Web UI, no cloud sync, no `list_workspaces` — this is the local core only.
+- No Web UI; cloud sync and workspace management live in the CLI (`auto-memory cloud …`,
+  `auto-memory workspace`) and require cloud credentials. The MCP tool `list_workspaces` is
+  not advertised by this port.
 - The vault is never rewritten during indexing. The reference injects `title`/`type`/`permalink`
   into files that lack frontmatter (`ensure_frontmatter_on_sync`); here Obsidian owns the files,
   so the index records what is on disk.

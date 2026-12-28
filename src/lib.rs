@@ -13,6 +13,7 @@
 
 pub mod adapters;
 pub mod application;
+pub mod cloud;
 pub mod config;
 pub mod domain;
 pub mod error;

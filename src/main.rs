@@ -60,6 +60,8 @@ use auto_memory::search::vector::{VectorSearchOptions, search_hybrid, search_vec
 use auto_memory::storage::{Counts, Store};
 use tracing_subscriber::EnvFilter;
 
+mod cloud_cli;
+
 // One subcommand per verb. `clap` owns parsing, required arguments, `--help`, and the
 // exit-2 usage error; the dispatched functions receive typed values instead of the
 // untyped `--key value` bag this binary used to carry.
@@ -144,6 +146,11 @@ enum Command {
     /// Read or write the user configuration file.
     #[command(subcommand)]
     Config(ConfigCommand),
+    /// Access Basic Memory Cloud (workspaces, sync, snapshot, share, upload).
+    #[command(subcommand)]
+    Cloud(cloud_cli::CloudCommand),
+    /// Workspace verbs live under `cloud workspace`.
+    Workspace(cloud_cli::WorkspaceStubArgs),
 }
 
 /// `auto-memory prune`.
@@ -1100,6 +1107,30 @@ enum ProjectCommand {
     Move(ProjectMoveArgs),
     /// Reindex one project's vault.
     Index(ProjectIndexArgs),
+    /// Route a project through Basic Memory Cloud.
+    SetCloud(ProjectSetCloudArgs),
+    /// Revert a project to local mode.
+    SetLocal(ProjectSetLocalArgs),
+}
+
+/// `project set-cloud <name> [--workspace W]`.
+#[derive(Args)]
+struct ProjectSetCloudArgs {
+    /// Name of the project to route through cloud.
+    name: String,
+    /// Cloud workspace name, slug, type, or tenant_id to associate with this project.
+    #[arg(long, value_name = "WORKSPACE")]
+    workspace: Option<String>,
+}
+
+/// `project set-local <name> [--local-path P]`.
+#[derive(Args)]
+struct ProjectSetLocalArgs {
+    /// Name of the project to revert to local mode.
+    name: String,
+    /// Local filesystem path for this project.
+    #[arg(long, value_name = "DIR")]
+    local_path: Option<String>,
 }
 
 /// `project ls --name <name> [path]`.
@@ -1453,6 +1484,8 @@ fn main() -> ExitCode {
         Command::Watch(args) => async_command(watch_command(args)),
         Command::Mcp(args) => async_command(mcp_command(args)),
         Command::Config(command) => config_command(command),
+        Command::Cloud(command) => async_command(cloud_cli::cloud_command(command)),
+        Command::Workspace(args) => cloud_cli::workspace_stub(&args),
     }
 }
 
@@ -2149,6 +2182,9 @@ fn config_show_command(args: ConfigShowArgs) -> ExitCode {
             "index": config.index.as_ref().map(|p| p.to_string_lossy().into_owned()),
             "default_project": config.default_project,
             "default_search_type": config.default_search_type,
+            "cloud_host": config.cloud_host,
+            "cloud_api_key": config.cloud_api_key.as_ref().map(|_| "********"),
+            "default_workspace": config.default_workspace,
         });
         let _ = print_json(&payload);
         return ExitCode::SUCCESS;
@@ -2180,6 +2216,19 @@ fn config_show_command(args: ConfigShowArgs) -> ExitCode {
         "  default_search_type {}",
         config.default_search_type.as_deref().unwrap_or("(unset)")
     );
+    println!("  cloud_host      {}", config.cloud_host);
+    println!(
+        "  cloud_api_key   {}",
+        if config.cloud_api_key.is_some() {
+            "configured"
+        } else {
+            "(unset)"
+        }
+    );
+    println!(
+        "  default_workspace {}",
+        config.default_workspace.as_deref().unwrap_or("(unset)")
+    );
     ExitCode::SUCCESS
 }
 
@@ -2191,10 +2240,12 @@ fn config_show_command(args: ConfigShowArgs) -> ExitCode {
 fn config_key_error(key: &str) -> String {
     format!(
         "unknown config key: {key} (expected `index`, `default_project`, \
-         `default_search_type`, `formatter_command`, `formatters.<ext>`, or a boolean \
-         behavior key: `permalinks_include_project`, `ensure_frontmatter_on_sync`, \
-         `index_changes`, `update_permalinks_on_move`, `kebab_filenames`, \
-         `write_note_overwrite_default`, `enable_posix_tools`, `format_on_save`)"
+         `default_search_type`, `formatter_command`, `formatters.<ext>`, \
+         `cloud_host`, `cloud_client_id`, `cloud_domain`, `cloud_api_key`, \
+         `default_workspace`, or a boolean behavior key: `permalinks_include_project`, \
+         `ensure_frontmatter_on_sync`, `index_changes`, `update_permalinks_on_move`, \
+         `kebab_filenames`, `write_note_overwrite_default`, `enable_posix_tools`, \
+         `format_on_save`, `cloud_promo_opt_out`)"
     )
 }
 
@@ -2238,6 +2289,21 @@ fn config_set_command(args: ConfigSetArgs) -> ExitCode {
             config.default_search_type = Some(search_type);
         }
         "formatter_command" => config.formatter_command = Some(value),
+        "cloud_host" => config.cloud_host = value,
+        "cloud_client_id" => config.cloud_client_id = value,
+        "cloud_domain" => config.cloud_domain = value,
+        "cloud_api_key" => config.cloud_api_key = Some(value),
+        "default_workspace" => config.default_workspace = Some(value),
+        "cloud_promo_opt_out" => {
+            let parsed = match config_bool(key.as_str(), &value) {
+                Ok(parsed) => parsed,
+                Err(message) => {
+                    eprintln!("{message}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            config.cloud_promo_opt_out = parsed;
+        }
         "disable_permalinks" => {
             eprintln!(
                 "`disable_permalinks` is a stale reference key (permalinks are always \
@@ -2315,6 +2381,16 @@ fn config_unset_command(args: ConfigUnsetArgs) -> ExitCode {
         "default_project" => config.default_project = None,
         "default_search_type" => config.default_search_type = None,
         "formatter_command" => config.formatter_command = None,
+        "cloud_host" => config.cloud_host = auto_memory::config::DEFAULT_CLOUD_HOST.to_owned(),
+        "cloud_client_id" => {
+            config.cloud_client_id = auto_memory::config::DEFAULT_CLOUD_CLIENT_ID.to_owned();
+        }
+        "cloud_domain" => {
+            config.cloud_domain = auto_memory::config::DEFAULT_CLOUD_DOMAIN.to_owned();
+        }
+        "cloud_api_key" => config.cloud_api_key = None,
+        "default_workspace" => config.default_workspace = None,
+        "cloud_promo_opt_out" => config.cloud_promo_opt_out = false,
         "permalinks_include_project" => config.permalinks_include_project = true,
         "ensure_frontmatter_on_sync" => config.ensure_frontmatter_on_sync = true,
         "index_changes" => config.index_changes = true,
@@ -2362,6 +2438,12 @@ async fn project_command(command: ProjectCommand) -> ExitCode {
         ProjectCommand::Info(args) => project_info_command(args).await,
         ProjectCommand::Move(args) => project_move_command(args).await,
         ProjectCommand::Index(args) => project_index_command(args).await,
+        ProjectCommand::SetCloud(args) => {
+            cloud_cli::project_set_cloud(&args.name, args.workspace.as_deref()).await
+        }
+        ProjectCommand::SetLocal(args) => {
+            cloud_cli::project_set_local(&args.name, args.local_path.as_deref()).await
+        }
     }
 }
 
@@ -5880,10 +5962,7 @@ async fn tool_command(command: ToolCommand) -> ExitCode {
             )
             .await
         }
-        ToolCommand::ListWorkspaces(_) => {
-            println!("[]");
-            ExitCode::SUCCESS
-        }
+        ToolCommand::ListWorkspaces(_) => cloud_cli::tool_list_workspaces().await,
         ToolCommand::SchemaValidate(args) => {
             let mut arguments = json!({"output_format": "json"});
             if let Some(target) = args.target {
