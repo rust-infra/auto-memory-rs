@@ -480,8 +480,9 @@ link-before-target paths; `tests/incremental_golden.rs` pins incremental/full co
   `set-cloud`/`set-local` pair.
   The `hook` group is ported, but its `install`/`remove` commands wire direct Claude
   (`~/.claude/settings.json`) and Codex hook configuration. The dedicated `plugins/claude`
-  package is installed with Claude Code's native `claude plugin` commands; no Pi plugin package
-  is shipped. `config` manages this port's user config file, not the reference's.
+  package is installed with Claude Code's native `claude plugin` commands; the separate
+  `plugins/pi` package is installed with Pi's `pi install` command, and `plugins/omp` with
+  `omp plugin install`/`link`. `config` manages this port's user config file, not the reference's.
   `man install --dir DIR` writes the generated man pages; `mcp` supports stdio,
   Streamable HTTP and SSE.
   `status` shares the reference's name but reports readiness per stage rather than the

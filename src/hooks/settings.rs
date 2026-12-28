@@ -13,9 +13,10 @@
 //! `settings.json` file but also uses the `autoMemory` block. Tact and DeepSeek
 //! each use their own directory and `autoMemory` block; Antigravity uses
 //! `~/.gemini/config/auto-memory.json` at user level and `.agents/auto-memory.json`
-//! at project level, the same block under different roots. The mapping sources
-//! never overlap, which is what keeps one host's settings from steering another
-//! host's session.
+//! at project level, the same block under different roots. Pi and omp use
+//! project-local `.pi/auto-memory.json` and `.omp/auto-memory.json` top-level
+//! mappings. The mapping sources never overlap, which is what keeps one host's
+//! settings from steering another host's session.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -93,6 +94,7 @@ pub fn load_harness_settings(harness: Harness, directory: &Path) -> (Settings, b
         }
         Harness::Codex => load_codex_settings(directory, home.as_deref()),
         Harness::Pi => load_pi_settings(directory),
+        Harness::Omp => load_omp_settings(directory),
         Harness::Tact => load_tact_settings(directory, home.as_deref()),
         Harness::Deepseek => load_deepseek_settings(directory, home.as_deref()),
         Harness::Antigravity => load_antigravity_settings(directory, home.as_deref()),
@@ -409,26 +411,33 @@ fn claude_config_dir(home: Option<&Path>) -> PathBuf {
     }
 }
 
-// --- Pi ---
+// --- Pi / omp ---
 
-fn load_pi_settings(directory: &Path) -> (Settings, bool) {
-    let profile = Harness::Pi.profile();
-    // Pi package automation defaults off for privacy.
+/// Load one project-local, top-level mapping shared by Pi and omp.
+///
+/// Both packages keep their mapping in `<root>/.<host>/auto-memory.json` and
+/// default lifecycle-event capture off unless the project opts in with
+/// `captureEvents: true`. The host directory is a parameter so their files
+/// never overlap.
+fn load_project_mapping_settings(
+    profile: &HarnessProfile,
+    directory: &Path,
+    host_dir: &str,
+) -> (Settings, bool) {
     let mut settings = Settings::defaults(profile, profile.default_capture_folder.to_owned());
     settings.recall_timeframe = profile.default_recall_timeframe.to_owned();
 
-    let project = project_dir(directory, |dir| {
-        dir.join(".pi").join("auto-memory.json").is_file()
-    });
-    let path = project.join(".pi").join("auto-memory.json");
+    let mapping_file = |dir: &Path| dir.join(host_dir).join("auto-memory.json");
+    let project = project_dir(directory, |dir| mapping_file(dir).is_file());
+    let path = mapping_file(&project);
     let Some(data) = read_json_object(&path) else {
         return (settings, false);
     };
     let Some(data) = data else {
         return (settings, true);
     };
-    // The Pi config names routes `project` / `projectId`; the engine keeps the
-    // `primaryProject` shape internally.
+    // The project config names routes `project` / `projectId`; the engine keeps
+    // the `primaryProject` shape internally.
     for key in ["projectId", "project_id", "project"] {
         if let Some(value) = data.get(key).and_then(Value::as_str)
             && !value.is_empty()
@@ -447,6 +456,14 @@ fn load_pi_settings(directory: &Path) -> (Settings, bool) {
         settings.capture_events = value;
     }
     (settings, true)
+}
+
+fn load_pi_settings(directory: &Path) -> (Settings, bool) {
+    load_project_mapping_settings(Harness::Pi.profile(), directory, ".pi")
+}
+
+fn load_omp_settings(directory: &Path) -> (Settings, bool) {
+    load_project_mapping_settings(Harness::Omp.profile(), directory, ".omp")
 }
 
 // --- Shared ---

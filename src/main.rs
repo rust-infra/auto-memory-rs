@@ -1335,7 +1335,7 @@ struct HookArgs {
     /// `install`, or `remove`.
     verb: String,
     /// Harness emitting the hook (`claude`, `codex`, `pi`, `tact`, `deepseek`,
-    /// or `antigravity`).
+    /// `antigravity`, or `omp`).
     #[arg(long, value_name = "NAME")]
     harness: Option<String>,
     /// Index database (defaults to `AUTO_MEMORY_INDEX`, the user config file, then
@@ -1847,7 +1847,7 @@ async fn hook_command(args: HookArgs) -> ExitCode {
                 // same sentence twice.
                 tracing::warn!(
                     "hook {}: unknown harness: {value} (expected claude, codex, pi, tact, \
-                     deepseek, or antigravity)",
+                     deepseek, antigravity, or omp)",
                     args.verb
                 );
                 return ExitCode::SUCCESS;
@@ -1910,14 +1910,20 @@ async fn run_hook(verb: &str, harness: Harness, args: &HookArgs) -> Result<(), S
 
     // Codex, Tact, and the DeepSeek Harness ignore PreCompact stdout and ask for
     // the checkpoint from the post-compaction SessionStart instead, so there is
-    // nothing to print here. Claude and Pi take the extractive checkpoint path.
-    // Antigravity never emits this event at all.
+    // nothing to print here. Claude, Pi, and omp take the extractive checkpoint
+    // path. Antigravity never emits this event at all.
     if matches!(hook_event, HookEvent::CompactionImminent) {
-        if !harness.profile().checkpoint_after_compaction
-            && let Err(message) = auto_checkpoint(harness, args, &event, &settings, &mapping).await
-        {
-            tracing::warn!("hook pre-compact checkpoint failed: {message}");
-            eprintln!("auto-memory hook pre-compact: checkpoint write failed: {message}");
+        if !harness.profile().checkpoint_after_compaction {
+            match auto_checkpoint(harness, args, &event, &settings, &mapping, &payload).await {
+                Ok(Some(title)) if matches!(harness, Harness::Pi | Harness::Omp) => {
+                    println!("Captured checkpoint: {title}");
+                }
+                Ok(_) => {}
+                Err(message) => {
+                    tracing::warn!("hook pre-compact checkpoint failed: {message}");
+                    eprintln!("auto-memory hook pre-compact: checkpoint write failed: {message}");
+                }
+            }
         }
         return Ok(());
     }
@@ -1980,7 +1986,7 @@ async fn run_hook(verb: &str, harness: Harness, args: &HookArgs) -> Result<(), S
     };
 
     // Codex, Tact, and DeepSeek deliver the checkpoint request from the
-    // post-compaction SessionStart; Claude and Pi have no checkpoint path, and
+    // post-compaction SessionStart; Claude, Pi, and omp have no such prompt, and
     // Antigravity has no compaction event, so it never sets this.
     let checkpoint = if harness.profile().checkpoint_after_compaction
         && event.trigger.as_deref() == Some("compact")
@@ -2008,26 +2014,36 @@ async fn run_hook(verb: &str, harness: Harness, args: &HookArgs) -> Result<(), S
 }
 
 /// Write the extractive checkpoint for a harness whose `PreCompact` output is
-/// delivered to the model (Claude Code and Pi).
+/// delivered to the model (Claude Code, Pi, and omp).
 async fn auto_checkpoint(
     harness: Harness,
     args: &HookArgs,
     event: &auto_memory::hooks::event::NormalizedHookEvent,
     settings: &auto_memory::hooks::settings::Settings,
     mapping: &Path,
-) -> Result<(), String> {
+    payload: &serde_json::Value,
+) -> Result<Option<String>, String> {
     let Some(permalink) = args
         .project
         .clone()
         .or_else(|| settings.primary_project.clone())
     else {
         // A checkpoint must land somewhere intentional; never the default graph.
-        return Ok(());
+        return Ok(None);
     };
 
-    let conversation = checkpoint_note::transcript_turns(&event.transcript_path, harness);
+    let conversation = if matches!(harness, Harness::Pi | Harness::Omp) {
+        let turns = checkpoint_note::payload_turns(payload);
+        if turns.is_empty() {
+            checkpoint_note::transcript_turns(&event.transcript_path, harness)
+        } else {
+            turns
+        }
+    } else {
+        checkpoint_note::transcript_turns(&event.transcript_path, harness)
+    };
     if conversation.is_empty() || !conversation.iter().any(|(role, _)| role == "user") {
-        return Ok(());
+        return Ok(None);
     }
 
     let working_directory = if event.cwd.is_empty() {
@@ -2056,7 +2072,14 @@ async fn auto_checkpoint(
     else {
         return Err(format!("project not found: {permalink}"));
     };
-    checkpoint_note::write_checkpoint(&mut store, &project, &draft).await
+    checkpoint_note::write_checkpoint(
+        &mut store,
+        &project,
+        &draft,
+        matches!(harness, Harness::Pi | Harness::Omp),
+    )
+    .await?;
+    Ok(Some(draft.title))
 }
 
 /// Read the harness hook payload from stdin; junk or an interactive shell
@@ -6009,20 +6032,18 @@ async fn tool_write_note(args: ToolWriteNoteArgs) -> ExitCode {
         posix,
     } = args;
     let content = content.unwrap_or_else(read_stdin_text);
-    tool_call(
-        "write_note",
-        json!({
-            "title": title,
-            "directory": folder,
-            "content": content,
-            "tags": tags,
-            "note_type": note_type,
-            "overwrite": overwrite,
-        }),
-        json,
-        posix,
-    )
-    .await
+    let mut arguments = json!({
+        "title": title,
+        "directory": folder,
+        "content": content,
+        "tags": tags,
+        "note_type": note_type,
+        "overwrite": overwrite,
+    });
+    if json {
+        arguments["output_format"] = Value::String("json".to_owned());
+    }
+    tool_call("write_note", arguments, json, posix).await
 }
 
 async fn tool_read_note(args: ToolReadNoteArgs) -> ExitCode {

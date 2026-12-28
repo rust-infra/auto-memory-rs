@@ -33,11 +33,11 @@ impl HookEvent {
 }
 
 /// One harness lifecycle event, normalized across Claude Code, Codex, Pi,
-/// Tact, the DeepSeek Harness, and Antigravity.
+/// Tact, the DeepSeek Harness, Antigravity, and omp.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NormalizedHookEvent {
     /// SPEC-55 source id (`claude-code`, `codex`, `pi`, `tact`, `deepseek`,
-    /// `antigravity`).
+    /// `antigravity`, `omp`).
     pub source: &'static str,
     /// The normalized event.
     pub event: HookEvent,
@@ -144,6 +144,16 @@ mod tests {
         let event = normalize(Harness::Pi, HookEvent::CompactionImminent, &payload);
         assert_eq!(event.turn_id.as_deref(), Some("b1"));
         assert_eq!(event.model.as_deref(), Some("m"));
+    }
+
+    #[test]
+    fn omp_reads_its_own_source_and_branch_id() {
+        let payload = json!({"session_id": "o1", "branch_id": "ob1", "model": "omp-model"});
+        let event = normalize(Harness::Omp, HookEvent::CompactionImminent, &payload);
+        assert_eq!(event.source, "omp");
+        assert_eq!(event.session_id, "o1");
+        assert_eq!(event.turn_id.as_deref(), Some("ob1"));
+        assert_eq!(event.model.as_deref(), Some("omp-model"));
     }
 
     /// Tact's real payload, field for field (`build_payload` in
@@ -271,6 +281,7 @@ mod tests {
             Harness::Tact,
             Harness::Deepseek,
             Harness::Antigravity,
+            Harness::Omp,
         ] {
             assert_eq!(Harness::parse(harness.as_str()), Some(harness));
         }
@@ -289,6 +300,7 @@ mod tests {
             Harness::Tact,
             Harness::Deepseek,
             Harness::Antigravity,
+            Harness::Omp,
         ]
         .map(|harness| harness.profile().source);
         let mut unique = sources.to_vec();
@@ -310,6 +322,7 @@ mod tests {
         assert!(Harness::Deepseek.profile().checkpoint_after_compaction);
         assert!(!Harness::Claude.profile().checkpoint_after_compaction);
         assert!(!Harness::Pi.profile().checkpoint_after_compaction);
+        assert!(!Harness::Omp.profile().checkpoint_after_compaction);
         // Antigravity has no compaction event at all, so no automatic request.
         assert!(!Harness::Antigravity.profile().checkpoint_after_compaction);
     }
@@ -343,6 +356,7 @@ mod tests {
             Harness::Pi,
             Harness::Tact,
             Harness::Deepseek,
+            Harness::Omp,
         ] {
             assert_eq!(
                 harness.profile().session_start_output.render("BRIEF"),

@@ -299,6 +299,20 @@ fn cli_session_start_prints_a_brief_for_each_codex_shaped_harness() {
             ],
             forbidden: &[".codex/", ".tact/"],
         },
+        SessionStartCase {
+            harness: "pi",
+            tag: "hook-cli-pi",
+            payload_fields: r#""session_id":"p1","branch_id":"b1","source":"startup""#,
+            expected: &["**Project:** oracle", "Auto Memory — session context"],
+            forbidden: &[".codex/", ".tact/"],
+        },
+        SessionStartCase {
+            harness: "omp",
+            tag: "hook-cli-omp",
+            payload_fields: r#""session_id":"o1","branch_id":"ob1","source":"startup""#,
+            expected: &["**Project:** oracle", "Auto Memory — session context"],
+            forbidden: &[".codex/", ".tact/", ".pi/"],
+        },
     ];
 
     for case in cases {
@@ -541,6 +555,259 @@ fn cli_unknown_harness_fails_open() {
         stdout.is_empty(),
         "an unknown harness must not print a brief: {stdout}"
     );
+}
+
+/// Pi reads the project-local `.pi/auto-memory.json` top-level keys and never
+/// inherits a Codex mapping from the same checkout.
+#[test]
+fn cli_pi_session_start_reads_its_own_mapping_and_ignores_codex() {
+    let (scratch, index) = file_index("hook-pi-mapping");
+    let home = scratch.join("home");
+    std::fs::create_dir_all(home.join(".codex")).expect("codex dir");
+    std::fs::write(
+        home.join(".codex/auto-memory.json"),
+        r#"{"autoMemory": {"primaryProject": "codex-only"}}"#,
+    )
+    .expect("write codex mapping");
+    let stdin = format!(
+        r#"{{"hook_event_name":"SessionStart","session_id":"p1","cwd":"{}","source":"startup"}}"#,
+        scratch.path().display()
+    );
+    let (code, stdout, stderr) = run_hook(
+        &[
+            "hook",
+            "session-start",
+            "--harness",
+            "pi",
+            "--index",
+            index.to_str().expect("utf8"),
+        ],
+        &stdin,
+        &home,
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stdout.contains(".pi/auto-memory.json"),
+        "the nudge names Pi's mapping file: {stdout}"
+    );
+    assert!(
+        !stdout.contains("codex-only"),
+        "a Codex mapping must not steer a Pi session: {stdout}"
+    );
+
+    let mapping = scratch.join(".pi/auto-memory.json");
+    std::fs::create_dir_all(mapping.parent().expect("parent")).expect("pi dir");
+    std::fs::write(mapping, r#"{"project": "oracle"}"#).expect("write pi mapping");
+    let (code, stdout, stderr) = run_hook(
+        &[
+            "hook",
+            "session-start",
+            "--harness",
+            "pi",
+            "--index",
+            index.to_str().expect("utf8"),
+        ],
+        &stdin,
+        &home,
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("**Project:** oracle"), "{stdout}");
+    assert!(stdout.contains("Auto Memory — session context"), "{stdout}");
+    assert!(!stdout.contains(".codex/"), "{stdout}");
+}
+
+/// Pi's PreCompact path writes one extractive checkpoint from the extension's
+/// `turns` payload, keyed by a stable session/branch identity, and overwrites
+/// that note on later settled captures instead of creating a trail of copies.
+#[test]
+fn cli_pi_pre_compact_writes_one_stable_checkpoint_from_payload_turns() {
+    let (scratch, index) = file_index("hook-pi-checkpoint");
+    let home = scratch.join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    let mapping = scratch.join(".pi/auto-memory.json");
+    std::fs::create_dir_all(mapping.parent().expect("parent")).expect("pi dir");
+    std::fs::write(mapping, r#"{"project": "oracle"}"#).expect("write pi mapping");
+
+    let run = |assistant: &str| {
+        let stdin = format!(
+            r#"{{"hook_event_name":"PreCompact","session_id":"pi-session","branch_id":"pi-branch","cwd":"{}","trigger":"auto","turns":[{{"role":"user","text":"Implement Pi support"}},{{"role":"assistant","text":"{}"}}]}}"#,
+            scratch.path().display(),
+            assistant
+        );
+        run_hook(
+            &[
+                "hook",
+                "pre-compact",
+                "--harness",
+                "pi",
+                "--index",
+                index.to_str().expect("utf8"),
+                "--project-dir",
+                scratch.path().to_str().expect("utf8"),
+            ],
+            &stdin,
+            &home,
+        )
+    };
+
+    let (code, stdout, stderr) = run("first pass");
+    assert_eq!(code, 0, "{stderr}");
+    let digest = {
+        use sha2::{Digest, Sha256};
+        let identity = r#"["pi-session","pi-branch"]"#;
+        Sha256::digest(identity.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let title = format!("Pi session {digest}");
+    assert_eq!(stdout.trim(), format!("Captured checkpoint: {title}"));
+
+    let note = scratch
+        .join("vault/pi/sessions")
+        .join(format!("{title}.md"));
+    let first = std::fs::read_to_string(&note).expect("checkpoint note");
+    assert!(first.contains("type: pi_session"), "{first}");
+    assert!(first.contains("session_id: pi-session"), "{first}");
+    assert!(first.contains("pi_branch_id: pi-branch"), "{first}");
+    assert!(first.contains("- **assistant:** first pass"), "{first}");
+    assert!(
+        first.contains("Opening request: Implement Pi support"),
+        "{first}"
+    );
+
+    let (code, stdout, stderr) = run("second pass");
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stdout.trim(), format!("Captured checkpoint: {title}"));
+    let second = std::fs::read_to_string(&note).expect("overwritten checkpoint note");
+    assert!(second.contains("- **assistant:** second pass"), "{second}");
+    assert!(!second.contains("first pass"), "{second}");
+    let count = std::fs::read_dir(note.parent().expect("parent"))
+        .expect("checkpoint dir")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "md"))
+        .count();
+    assert_eq!(count, 1, "settled captures overwrite one branch checkpoint");
+}
+
+/// omp reads its own project-local `.omp/auto-memory.json`; a Pi mapping in the
+/// same checkout never configures an omp session.
+#[test]
+fn cli_omp_session_start_reads_its_own_mapping_and_ignores_pi() {
+    let (scratch, index) = file_index("hook-omp-mapping");
+    let home = scratch.join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    let pi_mapping = scratch.join(".pi/auto-memory.json");
+    std::fs::create_dir_all(pi_mapping.parent().expect("parent")).expect("pi dir");
+    std::fs::write(pi_mapping, r#"{"project": "pi-only"}"#).expect("write pi mapping");
+    let stdin = format!(
+        r#"{{"session_id":"o1","branch_id":"ob1","cwd":"{}","source":"startup"}}"#,
+        scratch.path().display()
+    );
+    let (code, stdout, stderr) = run_hook(
+        &[
+            "hook",
+            "session-start",
+            "--harness",
+            "omp",
+            "--index",
+            index.to_str().expect("utf8"),
+        ],
+        &stdin,
+        &home,
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains(".omp/auto-memory.json"), "{stdout}");
+    assert!(!stdout.contains("pi-only"), "{stdout}");
+
+    let mapping = scratch.join(".omp/auto-memory.json");
+    std::fs::create_dir_all(mapping.parent().expect("parent")).expect("omp dir");
+    std::fs::write(mapping, r#"{"project": "oracle"}"#).expect("write omp mapping");
+    let (code, stdout, stderr) = run_hook(
+        &[
+            "hook",
+            "session-start",
+            "--harness",
+            "omp",
+            "--index",
+            index.to_str().expect("utf8"),
+        ],
+        &stdin,
+        &home,
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("**Project:** oracle"), "{stdout}");
+    assert!(!stdout.contains(".pi/"), "{stdout}");
+}
+
+/// omp's PreCompact path consumes the extension's `turns` and overwrites one
+/// stable session/branch checkpoint under `omp/sessions` with `omp_session`.
+#[test]
+fn cli_omp_pre_compact_writes_one_stable_checkpoint_from_payload_turns() {
+    let (scratch, index) = file_index("hook-omp-checkpoint");
+    let home = scratch.join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    let mapping = scratch.join(".omp/auto-memory.json");
+    std::fs::create_dir_all(mapping.parent().expect("parent")).expect("omp dir");
+    std::fs::write(mapping, r#"{"project": "oracle"}"#).expect("write omp mapping");
+
+    let run = |assistant: &str| {
+        let stdin = format!(
+            r#"{{"session_id":"omp-session","branch_id":"omp-branch","cwd":"{}","trigger":"auto","turns":[{{"role":"user","text":"Implement omp support"}},{{"role":"assistant","text":"{}"}}]}}"#,
+            scratch.path().display(),
+            assistant
+        );
+        run_hook(
+            &[
+                "hook",
+                "pre-compact",
+                "--harness",
+                "omp",
+                "--index",
+                index.to_str().expect("utf8"),
+                "--project-dir",
+                scratch.path().to_str().expect("utf8"),
+            ],
+            &stdin,
+            &home,
+        )
+    };
+
+    let (code, stdout, stderr) = run("first pass");
+    assert_eq!(code, 0, "{stderr}");
+    let digest = {
+        use sha2::{Digest, Sha256};
+        let identity = r#"["omp-session","omp-branch"]"#;
+        Sha256::digest(identity.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let title = format!("OMP session {digest}");
+    assert_eq!(stdout.trim(), format!("Captured checkpoint: {title}"));
+
+    let note = scratch
+        .join("vault/omp/sessions")
+        .join(format!("{title}.md"));
+    let first = std::fs::read_to_string(&note).expect("checkpoint note");
+    assert!(first.contains("type: omp_session"), "{first}");
+    assert!(first.contains("agent: omp"), "{first}");
+    assert!(first.contains("session_id: omp-session"), "{first}");
+    assert!(first.contains("omp_branch_id: omp-branch"), "{first}");
+    assert!(first.contains("- **assistant:** first pass"), "{first}");
+
+    let (code, stdout, stderr) = run("second pass");
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stdout.trim(), format!("Captured checkpoint: {title}"));
+    let second = std::fs::read_to_string(&note).expect("overwritten checkpoint note");
+    assert!(second.contains("- **assistant:** second pass"), "{second}");
+    assert!(!second.contains("first pass"), "{second}");
+    let count = std::fs::read_dir(note.parent().expect("parent"))
+        .expect("checkpoint dir")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "md"))
+        .count();
+    assert_eq!(count, 1, "settled captures overwrite one branch checkpoint");
 }
 
 /// The first-run nudge names the file Tact actually reads — auto-memory's own

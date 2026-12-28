@@ -178,6 +178,5 @@ graph notes. Tact keeps only the hook's `control` from `PreCompact`, so an
 authored checkpoint is requested by the post-compaction `SessionStart` instead
 of writing an extractive note on the spot. `hook install|remove` target the
 user-level Codex and Claude configs; Tact installs this package through its
-plugin marketplace and trusts the hooks with `tact-ui hooks trust`. The Pi
-plugin package is not part of this port; the Claude Code package lives in
-`plugins/claude`.
+plugin marketplace and trusts the hooks with `tact-ui hooks trust`. The Claude
+Code package lives in `plugins/claude`; the Pi package lives in `plugins/pi`.

@@ -6,10 +6,11 @@ start, and expose the `am-*` skills so decisions, tasks, and handoffs survive
 across sessions.
 
 This is the **Antigravity** package. Its siblings are `plugins/agents` (Codex),
-`plugins/claude` (Claude Code), `plugins/tact` (Tact), and `plugins/deepseek`
-(DeepSeek Harness) — same workflow skills, different harness identity
-(`.agents/` + `~/.gemini/config/` mapping paths, `--harness antigravity`,
-`antigravity_session` note type). Install one package per host.
+`plugins/claude` (Claude Code), `plugins/tact` (Tact), `plugins/deepseek`
+(DeepSeek Harness), `plugins/pi` (Pi), and `plugins/omp` (omp) — same workflow
+skills, different harness identity (`.agents/` + `~/.gemini/config/` mapping
+paths, `--harness antigravity`, `antigravity_session` note type). Install one
+package per host.
 
 ## What Antigravity supports today
 

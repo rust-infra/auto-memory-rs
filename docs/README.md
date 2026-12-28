@@ -12,6 +12,7 @@ Project specs and plans are stored outside the user-documentation tree in `../sp
 |---|---|
 | [auto-memory-rs-spec.md](../specs/auto-memory-rs-spec.md) | High-level spec: scope, architecture, Rust organization, DoD |
 | [auto-memory-rs-execution-plan.md](../plans/auto-memory-rs-execution-plan.md) | Phased execution plan (Phase 0–15, milestones, risks) |
+| [saas-control-plane-plan.md](../plans/saas-control-plane-plan.md) | Proposed plan for the hosted multi-tenant control plane (separate repo; the core stays AGPL) |
 | [reference.md](reference.md) | **Pinned reference baseline** — 0.23.2, source paths, verified constants, corrections. Behavior now tracks 0.24.1; see [alignment-0.24.md](alignment-0.24.md) for the delta and for which golden values are still 0.23.2. |
 | [data-format.md](data-format.md) | Markdown/knowledge format contract (frontmatter, observations, relations, permalinks, FTS row model) |
 | [search-spec.md](../specs/search-spec.md) | Search behavior contract (FTS5, vector, hybrid fusion, filters, pagination) |
@@ -171,6 +172,28 @@ Project specs and plans are stored outside the user-documentation tree in `../sp
   - **`plugins/antigravity/`** is a native Antigravity package (root `plugin.json`, root
     `hooks.json`, `mcp_config.json`) installed with `agy plugin install …`;
     `docs/hooks.md` §4c and `docs/integration-guide.md` §7.4c document the wiring.
+- Pi integration pass (2026-12-21) — native Pi package `plugins/pi`:
+  - `package.json` loads a TypeScript extension and the eight canonical `am-*` skills;
+    `/am-status`, `/am-recall`, `/am-capture`, and the `am_recall`/`am_capture` tools bridge to
+    `auto-memory hook --harness pi`.
+  - Mapping is the nearest project `.pi/auto-memory.json` (top-level keys, isolated from other
+    hosts); checkpoints use `pi_session` notes under `pi/sessions`, and automatic recall/capture
+    require explicit workspace trust via Pi project trust or `AUTO_MEMORY_PI_TRUST_WORKSPACE=1`.
+  - The Pi `pre-compact` path consumes the extension's normalized `turns`, keys extractive
+    checkpoints by a stable `session_id`/`branch_id` title, and overwrites the branch note;
+    `tool write-note --json` now returns structured JSON for direct capture.
+  - The extension registers Pi's native MCP server `auto-memory` with
+    `pi.registerMcpServer()` when the project is trusted and `mcpEnabled` is on (default);
+    `mcpExposure` defaults to `deferred`, and a same-named `.pi/mcp.json` entry overrides it.
+- omp integration pass (2026-12-21) — native omp plugin `plugins/omp`:
+  - `package.json#omp.extensions` loads the omp extension, `skills/` supplies the eight
+    `am-*` skills, and `.mcp.json` declares the native `auto-memory` MCP server.
+  - `before_agent_start`, `session_before_compact`, and terminal `agent_end` bridge to
+    `auto-memory hook --harness omp`; `.omp/auto-memory.json` top-level mapping is isolated
+    from Pi's `.pi/`, and checkpoints use `omp_session` notes under `omp/sessions`.
+  - `Harness::Omp` (`source: omp`) uses the same payload-turn checkpoint contract as Pi:
+    stable `OMP session <sha256(session_id, branch_id)>` title, overwrite-on-recapture, and
+    `Captured checkpoint:` stdout for the extension to surface.
 - **Final local-surface sweep:** `recent`, every `import` format, `project ls/info/move/reset`,
   `format` (external `formatter_command`/`formatters.<ext>`), `orphans`, `inspect chunks/query`,
   the reference's named `tool` wrappers plus a generic `tool call`, `man install`, and

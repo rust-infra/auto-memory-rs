@@ -445,6 +445,89 @@ fn antigravity_and_the_other_harnesses_keep_their_mappings_apart() {
 }
 
 #[test]
+fn pi_defaults_disable_event_capture_until_the_mapping_opts_in() {
+    let project = tempfile::tempdir().expect("project");
+    let (settings, found) = load_pi_settings(project.path());
+    assert!(!found);
+    assert_eq!(settings.primary_project, None);
+    assert_eq!(settings.capture_folder, "pi/sessions");
+    assert_eq!(settings.recall_timeframe, "7d");
+    assert!(!settings.capture_events);
+
+    write(
+        &project.path().join(".pi/auto-memory.json"),
+        r#"{"project":"project-name","projectId":"project-id","captureFolder":"handoffs","recallTimeframe":"3d","captureEvents":true}"#,
+    );
+    let (settings, found) = load_pi_settings(project.path());
+    assert!(found);
+    assert_eq!(settings.primary_project.as_deref(), Some("project-id"));
+    assert_eq!(settings.capture_folder, "handoffs");
+    assert_eq!(settings.recall_timeframe, "3d");
+    assert!(settings.capture_events);
+}
+
+#[test]
+fn pi_ignores_other_hosts_mapping_files() {
+    let project = tempfile::tempdir().expect("project");
+    write(
+        &project.path().join(".codex/auto-memory.json"),
+        r#"{"autoMemory": {"primaryProject": "codex-only"}}"#,
+    );
+    write(
+        &project.path().join(".pi/basic-memory.json"),
+        r#"{"project": "reference-only"}"#,
+    );
+    let (settings, found) = load_pi_settings(project.path());
+    assert!(!found, "only .pi/auto-memory.json configures Pi");
+    assert_eq!(settings.primary_project, None);
+}
+
+#[test]
+fn omp_defaults_disable_event_capture_until_the_mapping_opts_in() {
+    let project = tempfile::tempdir().expect("project");
+    let (settings, found) = load_omp_settings(project.path());
+    assert!(!found);
+    assert_eq!(settings.primary_project, None);
+    assert_eq!(settings.capture_folder, "omp/sessions");
+    assert_eq!(settings.recall_timeframe, "7d");
+    assert!(!settings.capture_events);
+
+    write(
+        &project.path().join(".omp/auto-memory.json"),
+        r#"{"project":"project-name","projectId":"project-id","captureFolder":"handoffs","recallTimeframe":"3d","captureEvents":true}"#,
+    );
+    let (settings, found) = load_omp_settings(project.path());
+    assert!(found);
+    assert_eq!(settings.primary_project.as_deref(), Some("project-id"));
+    assert_eq!(settings.capture_folder, "handoffs");
+    assert_eq!(settings.recall_timeframe, "3d");
+    assert!(settings.capture_events);
+}
+
+#[test]
+fn omp_and_pi_keep_their_mapping_files_apart() {
+    let project = tempfile::tempdir().expect("project");
+    write(
+        &project.path().join(".pi/auto-memory.json"),
+        r#"{"project": "pi-only"}"#,
+    );
+    let (settings, found) = load_omp_settings(project.path());
+    assert!(!found, "a Pi mapping must not configure omp");
+    assert_eq!(settings.primary_project, None);
+
+    write(
+        &project.path().join(".omp/auto-memory.json"),
+        r#"{"project": "omp-only"}"#,
+    );
+    let (settings, found) = load_pi_settings(project.path());
+    assert!(found);
+    assert_eq!(settings.primary_project.as_deref(), Some("pi-only"));
+    let (settings, found) = load_omp_settings(project.path());
+    assert!(found);
+    assert_eq!(settings.primary_project.as_deref(), Some("omp-only"));
+}
+
+#[test]
 fn mapping_dir_prefers_override_then_event_cwd() {
     let override_dir = PathBuf::from("/override");
     assert_eq!(

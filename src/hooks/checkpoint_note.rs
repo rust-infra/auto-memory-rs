@@ -1,17 +1,19 @@
 //! Extractive pre-compaction checkpoints and transcript parsing.
 //!
 //! Ported from `basic_memory.cli.commands.hook._checkpoint_note` and
-//! `_transcript_turns`. Claude Code and Pi deliver `PreCompact` stdout to the
-//! model, so a session with a mapped project gets an extractive note before the
-//! transcript is summarized. No model call is made: the opening request and the
-//! last few user turns are lifted verbatim.
+//! `_transcript_turns`. Claude Code, Pi, and omp deliver `PreCompact` stdout to
+//! the model, so a session with a mapped project gets an extractive note before
+//! the transcript is summarized. No model call is made: the opening request and
+//! the last few user turns (or the host-supplied turn list) are lifted verbatim.
 
+use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Command;
 
 use chrono::{SecondsFormat, Utc};
 use serde_json::{Map, Value};
 use serde_yaml_ng::Value as YamlValue;
+use sha2::{Digest, Sha256};
 
 use crate::application::note::{NoteMetadata, NoteService};
 use crate::indexing::IndexOptions;
@@ -24,6 +26,41 @@ use super::settings::Settings;
 
 /// One real human or assistant turn from a JSONL transcript.
 pub type TranscriptTurn = (String, String);
+
+/// Extract the Pi extension's normalized turns from the hook payload.
+///
+/// Pi's packaged extension sends `turns: [{role, text}, …]` directly instead
+/// of relying on a stable transcript JSONL layout. Empty or malformed entries
+/// are skipped, matching the fail-open hook contract.
+pub fn payload_turns(payload: &Value) -> Vec<TranscriptTurn> {
+    let Some(turns) = payload.get("turns").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    turns
+        .iter()
+        .filter_map(|turn| {
+            let object = turn.as_object()?;
+            let role = object.get("role").and_then(Value::as_str)?;
+            if !matches!(role, "user" | "assistant") {
+                return None;
+            }
+            let text = object.get("text").and_then(Value::as_str)?.trim();
+            if text.is_empty() {
+                return None;
+            }
+            Some((role.to_owned(), text.to_owned()))
+        })
+        .collect()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
 
 /// Extract `(role, text)` turns from a harness JSONL transcript.
 ///
@@ -173,16 +210,53 @@ pub fn build_checkpoint(
     let opening = user_messages
         .first()
         .ok_or_else(|| "transcript has no user turn".to_owned())?;
-    let recent_user: Vec<&str> = user_messages.iter().rev().take(3).rev().copied().collect();
+    let is_turn_payload = matches!(profile.source, "pi" | "omp");
+    let recent_thread: Vec<String> = if is_turn_payload {
+        conversation
+            .iter()
+            .map(|(role, message)| format!("**{role}:** {message}"))
+            .collect()
+    } else {
+        user_messages
+            .iter()
+            .rev()
+            .take(3)
+            .rev()
+            .map(|message| clip(message, 200))
+            .collect()
+    };
 
     let now = Utc::now();
     let iso = now.to_rfc3339_opts(SecondsFormat::Secs, false);
-    let title = format!(
-        "{} {} — {}",
-        profile.checkpoint_title_prefix,
-        now.format("%Y-%m-%d %H:%M:%S"),
-        clip(opening, 40)
-    );
+    let title = if is_turn_payload {
+        // Pi and omp reuse one stable title per session branch and overwrite it
+        // on each settled/compaction checkpoint, so the same thread never leaves
+        // a trail of near-identical extractive notes.
+        let label = if profile.source == "omp" { "OMP" } else { "Pi" };
+        let identity_error = format!("{label} checkpoints require session and branch identity");
+        let branch_id = event
+            .turn_id
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| identity_error.clone())?;
+        if event.session_id.is_empty() {
+            return Err(identity_error);
+        }
+        let identity = serde_json::to_string(&[event.session_id.as_str(), branch_id])
+            .expect("a pair of strings always serializes");
+        format!(
+            "{} {}",
+            profile.checkpoint_title_prefix,
+            sha256_hex(identity.as_bytes())
+        )
+    } else {
+        format!(
+            "{} {} — {}",
+            profile.checkpoint_title_prefix,
+            now.format("%Y-%m-%d %H:%M:%S"),
+            clip(opening, 40)
+        )
+    };
 
     let coding = if settings.is_coding() {
         Some(coding_context(settings, working_directory)?)
@@ -278,8 +352,8 @@ pub fn build_checkpoint(
         String::new(),
         "## Recent thread".to_owned(),
     ];
-    for message in recent_user {
-        body.push(format!("- {}", clip(message, 200)));
+    for message in recent_thread {
+        body.push(format!("- {message}"));
     }
     if let Some(coding) = &coding {
         body.extend([
@@ -337,6 +411,7 @@ pub async fn write_checkpoint(
     store: &mut Store,
     project: &ProjectRow,
     draft: &CheckpointDraft,
+    overwrite: bool,
 ) -> Result<(), String> {
     let mut notes = NoteService::new(
         store,
@@ -357,7 +432,7 @@ pub async fn write_checkpoint(
             &draft.body,
             &metadata,
             Some(&draft.note_type),
-            false,
+            overwrite,
         )
         .await
         .map(|_| ())
@@ -572,6 +647,139 @@ mod tests {
     }
 
     #[test]
+    fn pi_payload_turns_keep_human_and_assistant_text() {
+        let payload = json!({
+            "turns": [
+                {"role": "user", "text": "  Implement Pi support  "},
+                {"role": "tool", "text": "ignored"},
+                {"role": "assistant", "text": "Added the extension"},
+                {"role": "user", "text": "   "},
+            ]
+        });
+        assert_eq!(
+            payload_turns(&payload),
+            vec![
+                ("user".to_owned(), "Implement Pi support".to_owned()),
+                ("assistant".to_owned(), "Added the extension".to_owned()),
+            ]
+        );
+        assert!(payload_turns(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn pi_checkpoint_uses_stable_branch_identity_and_full_thread() {
+        let event = normalize(
+            Harness::Pi,
+            HookEvent::CompactionImminent,
+            &json!({"session_id": "p1", "branch_id": "b7", "cwd": "/tmp/repo"}),
+        );
+        let draft = build_checkpoint(
+            Harness::Pi.profile(),
+            &event,
+            &[
+                ("user".to_owned(), "Implement Pi support".to_owned()),
+                ("assistant".to_owned(), "Added the extension".to_owned()),
+            ],
+            "oracle",
+            "/tmp/repo",
+            &settings(),
+        )
+        .expect("draft");
+        let identity = serde_json::to_string(&["p1", "b7"]).expect("json");
+        assert_eq!(
+            draft.title,
+            format!("Pi session {}", sha256_hex(identity.as_bytes()))
+        );
+        assert!(draft.body.contains("- **assistant:** Added the extension"));
+        assert_eq!(draft.tags, vec!["pi", "session", "checkpoint"]);
+        assert_eq!(draft.note_type, "pi_session");
+    }
+
+    #[test]
+    fn pi_checkpoint_requires_session_and_branch_identity() {
+        let event = normalize(
+            Harness::Pi,
+            HookEvent::CompactionImminent,
+            &json!({"session_id": "p1", "cwd": "/tmp/repo"}),
+        );
+        let error = build_checkpoint(
+            Harness::Pi.profile(),
+            &event,
+            &[("user".to_owned(), "Implement Pi support".to_owned())],
+            "oracle",
+            "/tmp/repo",
+            &settings(),
+        )
+        .expect_err("missing branch identity must not invent a title");
+        assert!(
+            error.contains("Pi checkpoints require session and branch identity"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn omp_checkpoint_uses_its_own_stable_identity_and_tags() {
+        let event = normalize(
+            Harness::Omp,
+            HookEvent::CompactionImminent,
+            &json!({"session_id": "o1", "branch_id": "ob7", "cwd": "/tmp/repo"}),
+        );
+        let draft = build_checkpoint(
+            Harness::Omp.profile(),
+            &event,
+            &[
+                ("user".to_owned(), "Implement omp support".to_owned()),
+                ("assistant".to_owned(), "Added the package".to_owned()),
+            ],
+            "oracle",
+            "/tmp/repo",
+            &settings(),
+        )
+        .expect("draft");
+        let identity = serde_json::to_string(&["o1", "ob7"]).expect("json");
+        assert_eq!(
+            draft.title,
+            format!("OMP session {}", sha256_hex(identity.as_bytes()))
+        );
+        assert_eq!(draft.note_type, "omp_session");
+        assert_eq!(draft.tags, vec!["omp", "session", "checkpoint"]);
+        let metadata = draft
+            .metadata
+            .as_pairs()
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.clone()))
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(metadata["agent"], YamlValue::String("omp".to_owned()));
+        assert_eq!(
+            metadata["omp_branch_id"],
+            YamlValue::String("ob7".to_owned())
+        );
+        assert!(draft.body.contains("- **assistant:** Added the package"));
+    }
+
+    #[test]
+    fn omp_checkpoint_requires_session_and_branch_identity() {
+        let event = normalize(
+            Harness::Omp,
+            HookEvent::CompactionImminent,
+            &json!({"session_id": "o1", "cwd": "/tmp/repo"}),
+        );
+        let error = build_checkpoint(
+            Harness::Omp.profile(),
+            &event,
+            &[("user".to_owned(), "Implement omp support".to_owned())],
+            "oracle",
+            "/tmp/repo",
+            &settings(),
+        )
+        .expect_err("missing branch identity must not invent a title");
+        assert!(
+            error.contains("OMP checkpoints require session and branch identity"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn extractive_checkpoint_uses_the_harness_turn_key() {
         let event = normalize(
             Harness::Pi,
@@ -607,5 +815,6 @@ mod tests {
         assert!(Harness::Codex.profile().checkpoint_after_compaction);
         assert!(!Harness::Claude.profile().checkpoint_after_compaction);
         assert!(!Harness::Pi.profile().checkpoint_after_compaction);
+        assert!(!Harness::Omp.profile().checkpoint_after_compaction);
     }
 }

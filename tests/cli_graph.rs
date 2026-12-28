@@ -163,6 +163,9 @@ fn named_tool_commands_write_and_read_a_note() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     assert!(scratch.join("vault/notes/Named Note.md").is_file());
+    let payload: serde_json::Value = serde_json::from_slice(&output.stdout).expect("write json");
+    assert_eq!(payload["title"], "Named Note");
+    assert_eq!(payload["action"], "created");
 
     let output = run(
         &scratch,

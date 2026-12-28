@@ -1,0 +1,47 @@
+{
+  "name": "@rust-infra/auto-memory-pi",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Auto Memory package for Pi — local-first session briefings and checkpoints",
+  "license": "AGPL-3.0-or-later",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/rust-infra/auto-memory-rs.git",
+    "directory": "plugins/pi"
+  },
+  "keywords": [
+    "pi-package",
+    "pi",
+    "auto-memory",
+    "memory",
+    "mcp",
+    "checkpoints"
+  ],
+  "files": [
+    "extensions/",
+    "skills/",
+    "schemas/",
+    "README.md"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/index.ts"
+    ],
+    "skills": [
+      "./skills/am-checkpoint",
+      "./skills/am-decide",
+      "./skills/am-orient",
+      "./skills/am-remember",
+      "./skills/am-setup",
+      "./skills/am-share",
+      "./skills/am-status",
+      "./skills/am-writing"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts"
+  }
+}

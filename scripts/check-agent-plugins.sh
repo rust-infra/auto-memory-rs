@@ -1,5 +1,5 @@
 #!/bin/sh
-# Validate the five agent plugin packages against the engine they wrap.
+# Validate the seven agent plugin packages against the engine they wrap.
 #
 # Cargo never sees these files, yet each package is the host-facing contract:
 # eight skills, four schemas, one hook config, and a manifest. The packages are
@@ -139,6 +139,32 @@ check_pkg tact tact tact tact_session tact-session.md \
   .codex-plugin/plugin.json hooks/hooks.json .tact/auto-memory.json
 check_pkg antigravity antigravity agy antigravity_session antigravity-session.md \
   plugin.json hooks.json .agents/auto-memory.json .gemini/config/auto-memory.json
+check_pkg pi pi pi pi_session pi-session.md \
+  package.json package.json .pi/auto-memory.json
+check_pkg omp omp omp omp_session omp-session.md \
+  package.json package.json .omp/auto-memory.json
+
+# Pi ships a package-loaded TypeScript extension rather than shell hook
+# launchers; pin its harness directly in the extension entry point.
+if [ -d plugins/pi ]; then
+  if ! grep -rqF -- '"--harness", "pi"' plugins/pi/extensions; then
+    bad "pi: extensions/ never passes --harness pi"
+  fi
+  if grep -rqE -- '"--harness", "(claude|codex|tact|deepseek|antigravity|omp)"' plugins/pi/extensions; then
+    bad "pi: extensions/ passes a sibling harness"
+  fi
+  if ! grep -rqF -- 'registerMcpServer' plugins/pi/extensions; then
+    bad "pi: extensions/ never registers Pi's native MCP server"
+  fi
+fi
+if [ -d plugins/omp ]; then
+  if ! grep -rqF -- '"--harness", "omp"' plugins/omp/extensions; then
+    bad "omp: extensions/ never passes --harness omp"
+  fi
+  if grep -rqE -- '"--harness", "(claude|codex|tact|deepseek|antigravity|pi)"' plugins/omp/extensions; then
+    bad "omp: extensions/ passes a sibling harness"
+  fi
+fi
 
 # 7. Remnants that are never legitimate, wherever they appear.
 if grep -rq 'Antigravity_HOME' plugins; then

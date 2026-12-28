@@ -1,0 +1,39 @@
+{
+  "name": "@rust-infra/auto-memory-omp",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Auto Memory plugin for omp (Oh My Pi) — local-first session briefings and checkpoints",
+  "license": "AGPL-3.0-or-later",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/rust-infra/auto-memory-rs.git",
+    "directory": "plugins/omp"
+  },
+  "keywords": [
+    "omp-plugin",
+    "omp",
+    "oh-my-pi",
+    "auto-memory",
+    "memory",
+    "mcp",
+    "checkpoints"
+  ],
+  "files": [
+    "extensions/",
+    "skills/",
+    "schemas/",
+    ".mcp.json",
+    "README.md"
+  ],
+  "omp": {
+    "extensions": [
+      "./extensions/index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@oh-my-pi/pi-coding-agent": "*"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts"
+  }
+}

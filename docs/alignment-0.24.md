@@ -313,8 +313,8 @@ window:
   literary analysis, and onboarding. The cloud/CI-only skills (`memory-agents`,
   `memory-quest`, `memory-comark`, `memory-ci-capture`) are intentionally absent.
 - The Claude plugin also gained the optional `auto-memory` output style and the opt-in
-  `manpage` schema seed from the reference plugin. The step-by-step installation of the
-  reference's Pi integration is not ported; the engine still supports `--harness pi`.
+  `manpage` schema seed from the reference plugin. The reference's Pi integration is ported
+  as `plugins/pi`; the engine supports `--harness pi`.
 
 `scripts/check-skills.sh` (wired into `scripts/check-rust.sh`) pins the generic library's
 structural contract: every directory has a `SKILL.md`, its frontmatter `name` matches the

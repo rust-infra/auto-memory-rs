@@ -200,5 +200,5 @@ The package uses the full `auto-memory hook` front end: `session-start`,
 SPEC-55 envelope inbox; `hook flush` archives them locally and they never become
 graph notes. Codex ignores `PreCompact` stdout, so an authored checkpoint is
 requested by the post-compaction `SessionStart` instead of writing an extractive
-note on the spot. The Pi plugin package is not part of this port; the Claude
-Code package lives in `plugins/claude`.
+note on the spot. The Claude Code package lives in `plugins/claude`; the Pi
+package lives in `plugins/pi`.

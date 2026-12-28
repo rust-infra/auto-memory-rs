@@ -50,6 +50,7 @@ jobs:
         run: |
           sh scripts/check-dsh-plugin.sh
           sh scripts/check-claude-plugin.sh
+          sh scripts/check-agent-plugins.sh
 
   # The bundle's real contract is "DSH can install and resolve it", which the
   # shell check above can only approximate. This job proves it end to end: pack

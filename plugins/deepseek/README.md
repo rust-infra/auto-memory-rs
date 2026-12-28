@@ -4,11 +4,12 @@ A DeepSeek Harness (DSH) package that wires a local `auto-memory-rs` index into 
 agent lifecycle: **orient** a session from the knowledge graph, and write an
 **authored checkpoint** so a later session can resume.
 
-This is the **DSH** package. Its siblings are `plugins/agents` (Codex) and
-`plugins/tact` (Tact) — same skills and schemas, different harness identity
-(`.dsh/` config paths, `--harness deepseek`, `deepseek_session` note type). The
-three are deliberately isolated: installing one never changes what the others
-read, recall, or write. See [Isolation](#isolation).
+This is the **DSH** package. Its siblings are `plugins/agents` (Codex),
+`plugins/tact` (Tact), `plugins/pi` (Pi), and `plugins/omp` (omp) — same skills
+and schemas, different harness identity (`.dsh/` config paths,
+`--harness deepseek`, `deepseek_session` note type). They are deliberately
+isolated: installing one never changes what the others read, recall, or write.
+See [Isolation](#isolation).
 
 The skills and schemas are derived from the Codex package, which was ported from
 the reference implementation's `plugins/codex` (MIT). The hook engine lives in the
@@ -289,5 +290,5 @@ graph notes. DSH keeps only the hook's `control` from `PreCompact`, so an
 authored checkpoint is requested by the post-compaction `SessionStart` instead
 of writing an extractive note on the spot. `hook install|remove` target the
 user-level Codex and Claude configs; DSH needs a hook host before any of this
-runs automatically. The Pi plugin package is not part of this port; the Claude
-Code package lives in `plugins/claude`.
+runs automatically. The Claude Code package lives in `plugins/claude`; the Pi
+package lives in `plugins/pi`.

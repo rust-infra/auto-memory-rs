@@ -1,7 +1,7 @@
 //! Harness lifecycle hooks (`auto-memory hook ...`).
 //!
-//! Agents (Codex, Claude Code, Pi, Tact, the DeepSeek Harness, and Antigravity)
-//! call a hook command at session boundaries: `SessionStart` on
+//! Agents (Codex, Claude Code, Pi, Tact, the DeepSeek Harness, Antigravity, and
+//! omp) call a hook command at session boundaries: `SessionStart` on
 //! startup/resume/after-compaction, `PreCompact` before the transcript is
 //! summarized. The hook is *advisory*: it reads the index and prints context, and
 //! **every failure path is fail-open** — a hook must never disrupt a session, so
@@ -19,7 +19,7 @@
 //! plugin packages themselves remain separate from the binary. See
 //! `docs/hooks.md`.
 //!
-//! Contract (identical for Claude Code, Codex, Pi, Tact, and DeepSeek plugins):
+//! Contract (identical for Claude Code, Codex, Pi, Tact, DeepSeek, and omp plugins):
 //!
 //! ```text
 //! stdin : one JSON object  (hook_event_name, session_id, cwd, transcript_path, …)

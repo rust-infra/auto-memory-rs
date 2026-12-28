@@ -53,6 +53,8 @@ bearer token (`--auth-token-file`); see [`docs/release-checklist.md`](docs/relea
 | `plugins/tact/` | the Tact plugin package (same skills/schemas, `.tact/` config, `--harness tact`) |
 | `plugins/deepseek/` | the DeepSeek Harness package (same skills/schemas, `$DSH_HOME`/`.dsh/` config, `--harness deepseek`) |
 | `plugins/antigravity/` | the Antigravity CLI package (same skills/schemas, `.agents/` + `~/.gemini/config/` config, strict `injectSteps` hook, `--harness antigravity`) |
+| `plugins/pi/` | the Pi package (`package.json` extension, `am-*` skills/schemas, `.pi/auto-memory.json`, `--harness pi`, `/am-*` commands, `am_recall`/`am_capture` tools, and native `pi.registerMcpServer` registration with `mcpEnabled`/`mcpExposure`) |
+| `plugins/omp/` | the omp (Oh My Pi) plugin (`package.json#omp` extension, `am-*` skills/schemas, `.mcp.json`, `.omp/auto-memory.json`, `--harness omp`, `/am-*` commands and `am_recall`/`am_capture` tools) |
 | `skills/` | the generic, harness-agnostic `memory-*` skill library (local-first subset of the reference's `skills/`) |
 | `dsh-plugin/` | the installable DSH **bundle** (`dsh plugin --profile desktop add …`): skills + MCP row |
 

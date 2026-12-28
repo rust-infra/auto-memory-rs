@@ -1,14 +1,14 @@
 # 和 hook 结合
 
 `auto-memory-rs` 不负责启动后台 hook 脚本；它提供 **被 hook 调用的一方**：一个
-内建的 `auto-memory hook` 前端（见 §8）和按 host 分开的插件包（Codex `plugins/agents`、Claude Code `plugins/claude`、Tact `plugins/tact`、DeepSeek Harness `plugins/deepseek`、Antigravity CLI `plugins/antigravity`）。可以结合的有四层，
+内建的 `auto-memory hook` 前端（见 §8）和按 host 分开的插件包（Codex `plugins/agents`、Claude Code `plugins/claude`、Tact `plugins/tact`、DeepSeek Harness `plugins/deepseek`、Antigravity CLI `plugins/antigravity`、Pi `plugins/pi`、omp `plugins/omp`）。可以结合的有四层，
 按"可靠性 / 成本"排序：
 
 | 层 | 谁触发 | 用来做什么 | 代价 |
 |---|---|---|---|
 | 文件系统 | `watch` 守护进程（notify + 1000 ms 去抖） | Obsidian/编辑器一改文件就更新索引 | 已经内建，无需配置 |
 | git | `post-commit` / `post-merge` / `post-checkout` | "提交即索引"，兜住 watch 没跑的场景 | 一行 shell，本地即用 |
-| agent 会话 | 内建 `auto-memory hook` + `plugins/agents`（Codex）/ `plugins/claude`（Claude Code）/ `plugins/tact` / `plugins/deepseek` / `plugins/antigravity` 的 command hook | SessionStart briefing；compact 后按 host 做 checkpoint | 插件目录；引擎已内建。Claude Code 的 PreCompact 直接写 extractive checkpoint；Codex/Tact/DSH 在 compact 后 SessionStart 请求 authored checkpoint。Tact 的 `SessionStart` 会采纳 `additionalContext`（§1）。DSH 仍没有命令 hook 宿主，见 §4b；Antigravity 有 SessionStart 但没有压缩事件，见 §4c |
+| agent 会话 | 内建 `auto-memory hook` + `plugins/agents`（Codex）/ `plugins/claude`（Claude Code）/ `plugins/tact` / `plugins/deepseek` / `plugins/antigravity` / `plugins/pi` / `plugins/omp` 的 hook 前端 | SessionStart briefing；compact 后按 host 做 checkpoint | 插件目录；引擎已内建。Claude Code 的 PreCompact 直接写 extractive checkpoint；Codex/Tact/DSH 在 compact 后 SessionStart 请求 authored checkpoint。Tact 的 `SessionStart` 会采纳 `additionalContext`（§1）。Pi 扩展在 `before_agent_start` 注入 brief，并在 compact/settle 时写 `pi_session` extractive checkpoint；omp 插件用同一事件契约写 `omp_session` extractive checkpoint。DSH 仍没有命令 hook 宿主，见 §4b；Antigravity 有 SessionStart 但没有压缩事件，见 §4c |
 | agent 进程内 | Tact 的 `Hook` trait（Rust） | 同上，但同进程直调，无子进程 | 要改 Tact 代码；要共享句柄得自己捕获 `Arc<Mutex<Store>>`（§6） |
 
 三层可以并存：它们最终都只是"读 vault、写同一个 SQLite 索引"。索引的写由 SQLite
@@ -464,7 +464,7 @@ agent = agent.with_user_prompt_submit(move |_agent, prompt: &mut String| {
 
 ```
 auto-memory hook <session-start|pre-compact|stop|flush|status|install|remove> \
-    [--harness <claude|codex|pi|tact|deepseek|antigravity>] \
+    [--harness <claude|codex|pi|tact|deepseek|antigravity|omp>] \
     [--index <db>] [--project <permalink>] [--project-dir <dir>]
 ```
 
@@ -476,13 +476,13 @@ stdout 是 `injectSteps` 包络，见 §4c），**任何失败都 exit 0**
 |---|---|
 | `src/hooks/profiles.rs` | 每 harness 的默认值/文案（recall 窗口、capture 目录、session note type、checkpoint 提示） |
 | `src/hooks/event.rs` | 把各 harness 的 stdin JSON 归一成 `NormalizedHookEvent` |
-| `src/hooks/settings.rs` | 合并 user / project 配置（`.codex/auto-memory.json`、`~/.claude/settings.json` 与 `<repo>/.claude/settings.json`、`.tact/auto-memory.json`、`$DSH_HOME/auto-memory.json`，都读 `autoMemory` 块；`.pi/auto-memory.json` 读顶层键）；坏文件 **fail-closed** |
+| `src/hooks/settings.rs` | 合并 user / project 配置（`.codex/auto-memory.json`、`~/.claude/settings.json` 与 `<repo>/.claude/settings.json`、`.tact/auto-memory.json`、`$DSH_HOME/auto-memory.json`，都读 `autoMemory` 块；`.pi/auto-memory.json` 与 `.omp/auto-memory.json` 读顶层键）；坏文件 **fail-closed** |
 | `src/hooks/brief.rs` | 组装 SessionStart brief（fenced 数据 + 截断边界 + 写作指引） |
 | `src/hooks/checkpoint.rs` | 压缩后的 checkpoint 提示（附 host 元数据；按 harness 选提示文本，元数据键沿用 skill 的 `codex_turn_id`） |
 | `src/hooks/envelope.rs` | SPEC-55 envelope：UUIDv7 id、分钟级幂等键、严格反序列化 |
 | `src/hooks/inbox.rs` | append-only 本地 WAL：原子写、`processed/` 归档、保留期、非阻塞 flush 锁 |
 | `src/hooks/archive.rs` | `flush` 的分类与归档；损坏/未来版本的 envelope 留在原地 |
-| `src/hooks/checkpoint_note.rs` | JSONL transcript 抽取与 Claude/Pi 的 extractive checkpoint 笔记 |
+| `src/hooks/checkpoint_note.rs` | JSONL transcript / Pi 与 omp `turns` 抽取与 Claude/Pi/omp 的 extractive checkpoint 笔记（Pi/omp 按 session/branch 稳定标题覆盖） |
 | `src/hooks/install.rs` | `install`/`remove`/`status`：按命令形状识别自己的 hook，原子改 harness 配置 |
 
 **`tact` 和 `deepseek` 是 port 自己加的 harness**（参考实现没有）：两者的 hook 契约都和
@@ -520,11 +520,17 @@ echo '{"hook_event_name":"SessionStart","cwd":"/abs/repo","source":"startup"}' \
 
 echo '{"conversationId":"c1","cwd":"/abs/repo","hookEventName":"SessionStart","modelName":"gemini-4-neon-high","transcriptPath":""}' \
     | auto-memory hook session-start --harness antigravity --index "$INDEX" --project oracle
+
+echo '{"session_id":"p1","branch_id":"b1","cwd":"/abs/repo","source":"startup"}' \
+    | auto-memory hook session-start --harness pi --index "$INDEX" --project oracle
+
+echo '{"session_id":"o1","branch_id":"ob1","cwd":"/abs/repo","source":"startup"}' \
+    | auto-memory hook session-start --harness omp --index "$INDEX" --project oracle
 ```
 
 `plugins/` 下是配套的插件包，**每个 host 一个**：`plugins/agents`（Codex）、
 `plugins/claude`（Claude Code）、`plugins/tact`（Tact）、`plugins/deepseek`（DeepSeek Harness）、
-`plugins/antigravity`（Antigravity CLI）。
+`plugins/antigravity`（Antigravity CLI）、`plugins/pi`（Pi）、`plugins/omp`（omp）。
 各包共享工作流技能，但分别维护 manifest、hook shim、Claude-specific session schema 和
 host 配置说明；见各包 README。Claude Code 的 PreCompact hook 写 extractive checkpoint；
 Codex/Tact/DSH 忽略 PreCompact stdout，因此 compact 后由 `SessionStart(trigger=compact)` 请求
@@ -552,8 +558,11 @@ MCP server 读写同一个索引和项目（`CLAUDE_PLUGIN_OPTION_*` 是 Claude 
   `agy plugin install`，见 §4c），写入 user-level
   `~/.claude/settings.json` / `~/.codex/hooks.json`；用 `hook <verb> --harness <name>`
   命令形状做所有权标记，删除时保留用户自己的 hook。原生 Claude Code 插件安装由
-  `claude plugin` 管理（见 `plugins/claude/README.md`），不需要 `hook install`。Pi hook engine
-  已能接收事件，但本仓库尚未提供 Pi 插件包。旧的 `tools/auto-memory-hook.py` 仍可用（§2）。
+  `claude plugin` 管理（见 `plugins/claude/README.md`），不需要 `hook install`。Pi 由
+  `pi install ./plugins/pi` 安装 native package（见 `plugins/pi/README.md`），扩展在生命周期
+  事件里调用 `auto-memory hook --harness pi`；`omp plugin install ./plugins/omp` 安装 omp
+  plugin（见 `plugins/omp/README.md`），同样调用 `auto-memory hook --harness omp`。它们都
+  不需要 `hook install`。旧的 `tools/auto-memory-hook.py` 仍可用（§2）。
 
 ---
 
